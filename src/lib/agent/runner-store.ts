@@ -5,6 +5,46 @@
 export const agentSignals = new Map<string, AbortController>();
 export const activeAgents = agentSignals;
 
+/**
+ * Atomically claim an agent session for execution by transitioning its status
+ * from a "claimable" state (idle/error/completed) to "thinking". Returns true
+ * iff this caller won the claim (exactly one concurrent caller can).
+ *
+ * This is the single shared mutual-exclusion point for all three agent-launch
+ * entrypoints (messages route, execute route, run-task). Each must call this
+ * BEFORE invoking runAgentExecution, so two intersecting launches can't both
+ * pass their guards and double-run the same session. The orchestrator still
+ * re-asserts `thinking` itself, but by then the row is already claimed.
+ *
+ * If the session is already thinking/executing (live), `agentSessionAlreadyRun`
+ * is returned so the caller can surface a 409 instead of clobbering it.
+ */
+export type SessionClaimResult =
+  | { claimed: true }
+  | { claimed: false; reason: "already_running" | "not_found" };
+
+export async function claimAgentSessionForRun(
+  sessionId: string,
+): Promise<SessionClaimResult> {
+  const { prisma } = await import("@/lib/prisma");
+  try {
+    const result = await prisma.agentSession.updateMany({
+      where: { id: sessionId, status: { in: ["idle", "error", "completed"] } },
+      data: { status: "thinking", errorMessage: null, completedAt: null },
+    });
+    if (result.count > 0) return { claimed: true };
+    // Count was 0: either already running, or the row doesn't exist.
+    const existing = await prisma.agentSession.findUnique({
+      where: { id: sessionId },
+      select: { id: true },
+    });
+    if (!existing) return { claimed: false, reason: "not_found" };
+    return { claimed: false, reason: "already_running" };
+  } catch {
+    return { claimed: false, reason: "not_found" };
+  }
+}
+
 export async function resetStuckSessions(): Promise<number> {
   const { prisma } = await import("@/lib/prisma");
   const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);

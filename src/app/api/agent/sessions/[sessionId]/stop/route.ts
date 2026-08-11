@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { resolveAuthContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { activeAgents, agentSignals } from "@/lib/agent/runner-store";
+import { agentSignals } from "@/lib/agent/runner-store";
 import { requireCsrfHeader } from "@/lib/csrf";
 
 /**
@@ -32,20 +32,26 @@ export async function POST(
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 
-    // Abort the in-flight LLM stream if any
+    // Abort the in-flight LLM stream if any. The orchestrator's own abort
+    // branch is the single source of truth for the final session status
+    // (idle + "[Session stopped by user.]" notice + running-tool cleanup), so
+    // we do NOT set the session status here — that would race the
+    // orchestrator and double-write / clobber the persisted assistant message.
     const ac = agentSignals.get(sessionId);
     if (ac) {
       ac.abort();
-      agentSignals.delete(sessionId);
+      // Don't delete from agentSignals here: the orchestrator's finally block
+      // owns cleanup. Deleting early would let a concurrent launch re-claim.
     }
 
-    // Mark session as idle so clients know it stopped
-    await prisma.agentSession.update({
-      where: { id: sessionId },
-      data: { status: "idle", errorMessage: "Stopped by user", completedAt: new Date() },
-    });
-
-    activeAgents.delete(sessionId);
+    // Mark any "running" tool calls as cancelled immediately so the client UI
+    // reflects the stop without waiting for the orchestrator's abort branch
+    // (which may be blocked on an in-flight LLM stream that hasn't yet
+    // honoured the abort). Idempotent with the orchestrator's own cleanup.
+    await prisma.agentToolCall.updateMany({
+      where: { sessionId, status: "running" },
+      data: { status: "error", error: "Cancelled (session stopped)" },
+    }).catch(() => undefined);
 
     return NextResponse.json({ stopped: true });
   } catch (error) {

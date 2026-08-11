@@ -63,6 +63,11 @@ const envSchema = z.object({
   AGENT_ENABLED: boolLike.default(true),
   AGENT_SANDBOX_URL: z.string().default("http://127.0.0.1:18080"),
   AGENT_MAX_TOOL_CALLS: z.coerce.number().int().positive().default(50),
+  // Aggregate token budget for a single agent run (prompt+completion across
+  // all turns). 0 = unlimited. Stops the run when exceeded so a runaway loop
+  // cannot burn unbounded provider cost. Surfaced to the client via the final
+  // status + a marker in the assistant message.
+  AGENT_MAX_TOKENS_PER_RUN: z.coerce.number().int().nonnegative().default(0),
   AGENT_IMAGE_ANALYZE_MAX_BATCH: z.coerce.number().int().positive().default(15),
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: z.coerce.number().int().positive().default(2),
   AGENT_WORKSPACE_DIR: z.string().default("data/agent-workspaces"),
@@ -127,6 +132,7 @@ export const env = envSchema.parse({
   AGENT_ENABLED: process.env.AGENT_ENABLED,
   AGENT_SANDBOX_URL: process.env.AGENT_SANDBOX_URL,
   AGENT_MAX_TOOL_CALLS: process.env.AGENT_MAX_TOOL_CALLS,
+  AGENT_MAX_TOKENS_PER_RUN: process.env.AGENT_MAX_TOKENS_PER_RUN,
   AGENT_IMAGE_ANALYZE_MAX_BATCH: process.env.AGENT_IMAGE_ANALYZE_MAX_BATCH,
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: process.env.AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY,
   AGENT_WORKSPACE_DIR: process.env.AGENT_WORKSPACE_DIR,

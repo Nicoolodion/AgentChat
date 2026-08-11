@@ -1045,11 +1045,15 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     const userMsg = stream.messages[userIdx]!;
     const userAtts = decodeUserAttachmentsPayload(userMsg.toolPayload);
 
-    // Remove the assistant message from local state and server
-    const newMsgs = stream.messages.filter((_, i) => i !== index);
+    // Remove BOTH the assistant message AND its preceding user message from local
+    // state and the server. stream.send() below appends a fresh optimistic user
+    // message (and the server persists a fresh one), so keeping the old user
+    // message here would show the user's text twice.
+    const newMsgs = stream.messages.filter((_, i) => i !== index && i !== userIdx);
     stream.reset(newMsgs);
     try {
       await apiFetch(`/api/chats/${activeChat.id}/messages/${target.id}`, { method: "DELETE" });
+      await apiFetch(`/api/chats/${activeChat.id}/messages/${userMsg.id}`, { method: "DELETE" });
     } catch {
       // ignore
     }

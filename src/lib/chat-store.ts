@@ -146,10 +146,22 @@ export async function createChatForUser(input: {
   return chatToListItem(chat, input.userKey);
 }
 
-export async function listChatsForUser(userId: string, userKey: Buffer): Promise<ChatListItem[]> {
+export async function listChatsForUser(
+  userId: string,
+  userKey: Buffer,
+  opts?: { limit?: number; cursorUpdatedAt?: Date },
+): Promise<ChatListItem[]> {
+  // Cap the sidebar list so a heavy user's many chats don't decrypt/sort
+  // unbounded. The client currently loads the first page; a cursor can be
+  // passed for future pagination. Default 100 matches the existing UI.
+  const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 200);
   const chats = await prisma.chat.findMany({
-    where: { userId },
+    where: {
+      userId,
+      ...(opts?.cursorUpdatedAt ? { updatedAt: { lt: opts.cursorUpdatedAt } } : {}),
+    },
     orderBy: { updatedAt: "desc" },
+    take: limit + 1,
     include: {
       messages: {
         orderBy: { createdAt: "desc" },
@@ -157,6 +169,9 @@ export async function listChatsForUser(userId: string, userKey: Buffer): Promise
       },
     },
   });
+  // Drop the extra row used only to detect "has more".
+  const hasMore = chats.length > limit;
+  if (hasMore) chats.pop();
 
   return chats
     .map((chat) => {

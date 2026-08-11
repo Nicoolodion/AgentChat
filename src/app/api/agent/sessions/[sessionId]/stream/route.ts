@@ -20,15 +20,17 @@ const querySchema = z.object({
 
 const encoder = new TextEncoder();
 
+const POLL_INTERVAL_MS = 2000;
+const MAX_STREAM_DURATION_MS = 15 * 60 * 1000;
+
+// Backpressure: when the ReadableStream queue is over this high-water mark of
+// *bytes*, drop non-live (replay) events and let the client tail the DB on
+// reconnect rather than buffering unbounded output for a slow reader.
+const BACKPRESSURE_BYTES = 1 * 1024 * 1024;
+
 function sse(controller: ReadableStreamDefaultController, event: string, data: unknown) {
   const encoded = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-    void Promise.resolve().then(() => {
-      try { controller.enqueue(encoded); } catch { /* stream closed */ }
-    });
-  } else {
-    try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
-  }
+  try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
 }
 
 export async function GET(
@@ -63,39 +65,86 @@ export async function GET(
   const fromTs = parsed.success && parsed.data.fromCreatedAt ? new Date(parsed.data.fromCreatedAt).getTime() : 0;
 
   // Replay persisted tool calls so the UI can rebuild its timeline on refresh.
+  // Tools that existed *before* `fromTs` are still replayed when they are still
+  // `running` — otherwise a tool created before re-attach whose output arrived
+  // later would never get its replay_tool_output/done and the timeline would be
+  // stuck "running" forever. Completed historical tools are excluded only when a
+  // `fromCreatedAt` watermark is present.
   const toolCalls = await prisma.agentToolCall.findMany({
     where: {
       sessionId,
-      ...(fromTs > 0 ? { createdAt: { gt: new Date(fromTs) } } : {}),
+      ...(fromTs > 0 ? { OR: [{ createdAt: { gt: new Date(fromTs) } }, { status: "running" }] } : {}),
     },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
 
   const isLive = session.status === "thinking" || session.status === "executing";
 
   const stream = new ReadableStream({
     async start(controller) {
+      let closed = false;
+
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try { controller.close(); } catch {}
+      };
+
+      // Best-effort backpressure guard: if the reader is far behind, drop
+      // non-live (replay) events so we never buffer unbounded output for a slow
+      // reader on a long run. Live transitions are still emitted.
+      const backpressured = () => {
+        try { return controller.desiredSize !== null && controller.desiredSize <= -BACKPRESSURE_BYTES / 1024; } catch { return false; }
+      };
+
+      // Timers are declared up-front so the abort/cap handlers can clear them
+      // before the poll loop assigns them (they fire after the poll starts).
+      let pollTimer: ReturnType<typeof setTimeout> | undefined;
+
+      // Abort handler: close the *stream* (do NOT abort the agent — the agent
+      // runs server-side and must keep going so a refresh can re-attach).
+      const onAbort = () => {
+        if (pollTimer) clearTimeout(pollTimer);
+        if (capTimer) clearTimeout(capTimer);
+        safeClose();
+      };
+      request.signal.addEventListener("abort", onAbort, { once: true });
+
+      // Safety: cap connection at MAX_STREAM_DURATION_MS. The client can simply
+      // re-open /stream (it replays all persisted transitions) to keep tailing.
+      const capTimer = setTimeout(() => {
+        if (pollTimer) clearTimeout(pollTimer);
+        safeClose();
+      }, MAX_STREAM_DURATION_MS);
+
       try {
         // 1. Hand the client back the current session state.
         sse(controller, "session", { session });
 
         // Transition tracker: emits each tool-call lifecycle event AT MOST ONCE
-        // per connection. This fixes two holes in the previous model (which
-        // fetched tool calls `notIn seenIds` only):
-        //   - A tool that was still running when the client re-attached never
-        //     got its completed output/done emitted (its id was already in the
-        //     "seen" set, so the poll never fetched it again).
-        //   - A tool completed before re-attach could be replayed AND later
-        //     re-emitted.
-        // Now each id gets start (once), output (once, when a result first
-        // appears) and done (once, when it reaches a terminal status),
-        // regardless of when the client connected.
+        // per connection, keyed by toolCallId. This fixes:
+        //   - a tool still running when the client re-attached never got its
+        //     completed output/done emitted (its id was already "seen");
+        //   - a tool completed before re-attach could be replayed AND re-emitted.
         const emittedStart = new Set<string>();
         const emittedOutput = new Set<string>();
         const emittedDone = new Set<string>();
+        // High-water mark cursor for incremental polling: we only fetch tools
+        // created after the last-seen timestamp (with id tiebreaker). This turns
+        // the per-poll O(n) re-fetch into O(new) for long sessions.
+        let lastSeenTs = session.createdAt.getTime();
+        let lastSeenId = "";
+        const seenIds = new Set<string>();
 
-        const emitTransitions = (list: typeof toolCalls) => {
+        const emitTransitions = (list: typeof toolCalls, isReplay = false) => {
+          if (isReplay && backpressured()) return;
           for (const tc of list) {
+            // Skip tools strictly before the watermark that already completed
+            // (avoid replaying old completed tools on every reconnect).
+            if (fromTs > 0 && tc.createdAt.getTime() <= fromTs && tc.status !== "running" && !seenIds.has(tc.id)) {
+              seenIds.add(tc.id);
+              continue;
+            }
             if (!emittedStart.has(tc.id)) {
               emittedStart.add(tc.id);
               sse(controller, "replay_tool_start", {
@@ -125,15 +174,21 @@ export async function GET(
               });
             }
           }
+          // Advance the incremental cursor.
+          for (const tc of list) {
+            const t = tc.createdAt.getTime();
+            if (t > lastSeenTs || (t === lastSeenTs && tc.id > lastSeenId)) {
+              lastSeenTs = t;
+              lastSeenId = tc.id;
+            }
+          }
         };
 
         // Only replay persisted tool calls when the session is still running.
         // For completed/error/idle sessions the assistant message already
-        // carries its tool calls (incl. arguments + output) — they are loaded
-        // from the chat detail endpoint, so replaying here would only
-        // duplicate them on the wrong message.
+        // carries its tool calls — replaying here would duplicate them.
         if (isLive) {
-          emitTransitions(toolCalls);
+          emitTransitions(toolCalls, true);
         }
 
         // 2. If the session is no longer running, we're done.
@@ -143,75 +198,60 @@ export async function GET(
             orderBy: { createdAt: "asc" },
           });
           sse(controller, "done", { session, artifacts: artifacts.map(toClientArtifact) });
-          controller.close();
+          safeClose();
           return;
         }
 
-        // 3. Otherwise, poll for tool-call state transitions + status changes
-        // every 1.5s while the session is running. The orchestrator continues
-        // to write to the database, so this gives us a real-time tail. We
-        // re-fetch ALL in-scope tool calls (not just unseen ids) so that a tool
-        // which transitions running→completed between polls gets its output
-        // and done events emitted exactly once.
-        let closed = false;
-
-        const safeClose = () => {
+        // 3. Poll for tool-call state transitions + status changes while the
+        // session is running. Uses a self-scheduling timeout so a slow DB poll
+        // never overlaps the next tick (setInterval with an async callback can).
+        let lastEmittedStatus: string | undefined;
+        const poll = async () => {
           if (closed) return;
-          closed = true;
-          try { controller.close(); } catch {}
-        };
-
-        const interval = setInterval(async () => {
-          if (closed) {
-            clearInterval(interval);
-            return;
-          }
           try {
+            // Incremental fetch: only tools newer than the cursor (or still
+            // running). Keeps per-poll fetch bounded for long sessions.
             const fresh = await prisma.agentToolCall.findMany({
               where: {
                 sessionId,
-                ...(fromTs > 0 ? { createdAt: { gt: new Date(fromTs) } } : {}),
+                OR: [
+                  { createdAt: { gt: new Date(lastSeenTs) } },
+                  { status: "running" },
+                ],
               },
-              orderBy: { createdAt: "asc" },
+              orderBy: [{ createdAt: "asc" }, { id: "asc" }],
             });
-            emitTransitions(fresh);
+            emitTransitions(fresh, false);
 
             const cur = await prisma.agentSession.findUnique({ where: { id: sessionId } });
-            if (!cur) return;
-            if (cur.status !== session.status) {
-              sse(controller, "status", { status: cur.status, step: cur.errorMessage ?? undefined });
-            }
-            if (cur.status !== "thinking" && cur.status !== "executing") {
-              const artifacts = await prisma.agentArtifact.findMany({
-                where: { sessionId },
-                orderBy: { createdAt: "asc" },
-              });
-              sse(controller, "done", { session: cur, artifacts: artifacts.map(toClientArtifact) });
-              clearInterval(interval);
-              safeClose();
+            if (cur) {
+              if (cur.status !== lastEmittedStatus && cur.status !== session.status) {
+                lastEmittedStatus = cur.status;
+                sse(controller, "status", { status: cur.status, step: cur.errorMessage ?? undefined });
+              }
+              if (cur.status !== "thinking" && cur.status !== "executing") {
+                const artifacts = await prisma.agentArtifact.findMany({
+                  where: { sessionId },
+                  orderBy: { createdAt: "asc" },
+                });
+                sse(controller, "done", { session: cur, artifacts: artifacts.map(toClientArtifact) });
+                safeClose();
+                return;
+              }
             }
           } catch (err) {
-            // ignore — keep polling
             console.warn("[Agent Stream] poll error", err);
           }
-        }, 2000);
-
-        // Safety: cap connection at 15 minutes
-        setTimeout(() => {
-          clearInterval(interval);
-          safeClose();
-        }, 15 * 60 * 1000);
-
-        // Close on client disconnect
-        request.signal.addEventListener("abort", () => {
-          clearInterval(interval);
-          safeClose();
-        });
+          if (!closed) {
+            pollTimer = setTimeout(() => { void poll(); }, POLL_INTERVAL_MS);
+          }
+        };
+        pollTimer = setTimeout(() => { void poll(); }, POLL_INTERVAL_MS);
       } catch (err) {
         console.error("[Agent Stream Error]", err);
         try {
           sse(controller, "error", { message: err instanceof Error ? err.message : "Stream failed" });
-          controller.close();
+          safeClose();
         } catch {}
       }
     },

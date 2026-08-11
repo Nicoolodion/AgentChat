@@ -69,6 +69,8 @@ export type AgentSseEvent =
   | { type: "reasoning"; data: { text: string } }
   | { type: "artifact"; data: { artifact: AgentArtifact } }
   | { type: "error"; data: { message: string } }
+  | { type: "budget_exceeded"; data: { used: number; budget: number } }
+  | { type: "retry_marker"; data: { reason: string; contentTruncatedTo: number } }
   | { type: "done"; data: { session: AgentSession; artifacts: AgentArtifact[]; meta?: { totalToolCalls: number; totalDurationMs: number } } };
 
 export type SandboxFileInfo = {

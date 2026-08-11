@@ -584,6 +584,10 @@ export async function runAgentExecution(input: {
   reasoningEffort?: ReasoningEffort;
   modelContextLength?: number;
   taskSource?: "mobile" | "email" | "desktop";
+  /** Extra persona/instructions from a user-defined Custom Agent, applied on
+   *  top of the base agent system prompt. The agent path previously ignored
+   *  the bound custom agent's system prompt entirely. */
+  customAgentInstructions?: string;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -693,6 +697,7 @@ export async function runAgentExecution(input: {
   const systemPrompt = buildSystemPrompt(skillContent, {
     taskSource: input.taskSource,
     userProfile: await loadUserProfileSafe(input.sessionId),
+    customAgentInstructions: input.customAgentInstructions,
   });
 
   const messages: ChatCompletionMessageParam[] = [
@@ -729,6 +734,9 @@ export async function runAgentExecution(input: {
   // truncation ("length") so the client can offer "Continue generating".
   let lastFinishReason: string | undefined;
   const maxToolCalls = env.AGENT_MAX_TOOL_CALLS;
+  // Aggregate token budget guard (B.4). 0 = unlimited.
+  const tokenBudget = env.AGENT_MAX_TOKENS_PER_RUN;
+  let budgetExceeded = false;
 
   // Real usage + energy totals from the provider (Neuralwatt reports them on
   // the final chunk of each streamed turn). Summed across every LLM turn in
@@ -808,7 +816,7 @@ export async function runAgentExecution(input: {
   const ocrActive = ocrStatus.active === true;
   const toolSchemas = getAgentToolSchemas(ocrActive);
 
-  for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls; iteration++) {
+  for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
     const accumulatedToolCalls: Array<{
       id: string;
@@ -876,6 +884,10 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      // Emit a retry marker so the client can discard the partial content it
+      // already rendered for this turn and resync to the truncated length.
+      // Without this the client kept the rolled-back text on screen (desync).
+      sendEvent({ type: "retry_marker", data: { reason: msg.slice(0, 500), contentTruncatedTo: finalContentStartLen } });
       await updateSessionStatus(sessionId, "executing");
       sendEvent({ type: "status", data: { status: "executing", step: "Recovering from a stream error" } });
       messages.push({ role: "user", content: malformedArgsGuidance(msg) });
@@ -996,6 +1008,10 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      // Emit a retry marker so the client can discard the partial content it
+      // already rendered for this turn and resync to the truncated length.
+      // Without this the client kept the rolled-back text on screen (desync).
+      sendEvent({ type: "retry_marker", data: { reason: msg.slice(0, 500), contentTruncatedTo: finalContentStartLen } });
       await updateSessionStatus(sessionId, "executing");
       sendEvent({ type: "status", data: { status: "executing", step: "Recovering from a stream error" } });
       messages.push({ role: "user", content: malformedArgsGuidance(msg) });
@@ -1004,6 +1020,23 @@ export async function runAgentExecution(input: {
 
     // Validate and finalize tool calls
     const validToolCalls = accumulatedToolCalls.filter((tc) => tc?.function?.name);
+
+    // ── Aggregate token/cost budget guard (B.4) ────────────────────────────
+    // Checked once per turn after the provider's usage for this turn is
+    // final. If the run has exceeded its configured token budget, stop here
+    // (before executing any new tool calls) and surface a marker so the client
+    // knows why the run ended. A budget of 0 means unlimited.
+    if (tokenBudget > 0 && usageTotalTokens > tokenBudget) {
+      budgetExceeded = true;
+      flushSegments();
+      const notice = `\n\n[Stopped: token budget exceeded (${usageTotalTokens} > ${tokenBudget}).]`;
+      finalContent += notice;
+      currentContentSeg += notice;
+      await updateSessionStatus(sessionId, "completed");
+      sendEvent({ type: "status", data: { status: "completed", step: "Token budget exceeded" } });
+      sendEvent({ type: "budget_exceeded", data: { used: usageTotalTokens, budget: tokenBudget } });
+      break;
+    }
 
     // Recovery: if the provider rejected the tool call's JSON arguments and
     // returned the JSON-parse error as plain content (no tool calls), do not
@@ -1031,6 +1064,7 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       currentContentSeg = "";
       contentBuffer = "";
+      sendEvent({ type: "retry_marker", data: { reason: "malformed tool-call arguments", contentTruncatedTo: finalContentStartLen } });
       continue;
     }
     // A clean iteration (tool calls produced or a normal final answer) resets
@@ -1134,7 +1168,7 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          });
+          }, signal);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
@@ -1208,6 +1242,12 @@ export async function runAgentExecution(input: {
   }
 
   if (signal?.aborted) {
+    // Cancel any tool-call rows still marked "running" so the client timeline
+    // doesn't get stuck on a tool that was interrupted mid-execution (B.9).
+    await prisma.agentToolCall.updateMany({
+      where: { sessionId, status: "running" },
+      data: { status: "error", error: "Cancelled (session stopped)" },
+    }).catch(() => undefined);
     await updateSessionStatus(sessionId, "idle");
     sendEvent({ type: "status", data: { status: "idle", step: "Stopped by user" } });
     const notice = "\n\n[Session stopped by user.]";
@@ -1236,7 +1276,8 @@ async function executeSandboxTool(
   toolName: string,
   args: Record<string, unknown>,
   model: string,
-  streamCtx?: { sendEvent: (event: AgentSseEvent) => void; toolCallId: string }
+  streamCtx?: { sendEvent: (event: AgentSseEvent) => void; toolCallId: string },
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
   switch (toolName) {
     // ── File Tools ──────────────────────────────────────────────────────────
@@ -1279,10 +1320,11 @@ async function executeSandboxTool(
     case "ipython": {
       const code = String(args.code ?? "");
       const timeout = Number(args.timeout ?? 60);
-      const compileCheck = await sandboxExecPython(sessionId, `compile(${JSON.stringify(code)}, '<string>', 'exec')`, 10);
-      if (compileCheck.error) {
-        return { ok: false, error: `Syntax error: ${compileCheck.stderr || compileCheck.error}`, result: null };
-      }
+      // A separate up-front `compile()` check was removed: it doubled the
+      // sandbox round-trip for every ipython call and the real execution
+      // already surfaces syntax errors in `res.error`/`res.stderr`. Letting
+      // the exec fail directly avoids the extra hop and is consistent with
+      // how `shell` handles bad input.
       // When the caller supports streaming, emit stdout/stderr chunks as
       // tool_output events in real time so long-running commands show
       // progress instead of only the final capture. Falls back to the
@@ -1304,7 +1346,7 @@ async function executeSandboxTool(
           streamed: true,
         };
       }
-      const res = await sandboxExecPython(sessionId, code, timeout);
+      const res = await sandboxExecPython(sessionId, code, timeout, signal);
       return {
         ok: !res.error,
         result: res,
@@ -1316,7 +1358,7 @@ async function executeSandboxTool(
       const command = String(args.command ?? "");
       const workingDir = String(args.working_dir ?? "/");
       const timeout = Number(args.timeout ?? 30);
-      const res = await sandboxExecShell(sessionId, command, workingDir, timeout);
+      const res = await sandboxExecShell(sessionId, command, workingDir, timeout, signal);
       return {
         ok: res.exit_code === 0 && !res.error,
         result: res,
@@ -1349,7 +1391,7 @@ async function executeSandboxTool(
       }
       const targetDir = `/workspace/${sessionId}/python_libs`;
       const cmd = `mkdir -p ${targetDir} && pip install --target ${targetDir} ${pkgs.join(" ")}`;
-      const res = await sandboxExecShell(sessionId, cmd, "/", 120);
+      const res = await sandboxExecShell(sessionId, cmd, "/", 120, signal);
       return {
         ok: res.exit_code === 0 && !res.error,
         result: res,
@@ -1467,7 +1509,7 @@ async function executeSandboxTool(
       const pythonCode = String(args.python_code ?? "");
       const dirPath = outputPath.includes("/") ? outputPath.substring(0, outputPath.lastIndexOf("/")) : "output";
       await sandboxExecPython(sessionId, `import os; os.makedirs(${JSON.stringify(dirPath)}, exist_ok=True)`, 10);
-      const res = await sandboxExecPython(sessionId, pythonCode, 120);
+      const res = await sandboxExecPython(sessionId, pythonCode, 120, signal);
       let sizeBytes: number | undefined;
       try { sizeBytes = (await sandboxFileInfo(sessionId, outputPath)).size; } catch { /* may not exist on failure */ }
       return {
@@ -1513,7 +1555,7 @@ async function executeSandboxTool(
       const pythonCode = String(args.python_code ?? "");
       const dirPath = outputPath.includes("/") ? outputPath.substring(0, outputPath.lastIndexOf("/")) : "output";
       await sandboxExecPython(sessionId, `import os; os.makedirs(${JSON.stringify(dirPath)}, exist_ok=True)`, 10);
-      const res = await sandboxExecPython(sessionId, pythonCode, 120);
+      const res = await sandboxExecPython(sessionId, pythonCode, 120, signal);
       let sizeBytes: number | undefined;
       try { sizeBytes = (await sandboxFileInfo(sessionId, outputPath)).size; } catch { /* may not exist on failure */ }
       return {
@@ -1598,7 +1640,7 @@ async function executeSandboxTool(
       // what made LibreOffice fail with "User installation could not be
       // completed" / dconf "Permission denied".
       const cmd = `libreoffice --headless --nologo --convert-to ${outputFormat} --outdir ${shellEscape(outDir)} ${shellEscape(inputPath)}`;
-      const res = await sandboxExecShell(sessionId, cmd, "/", 120);
+      const res = await sandboxExecShell(sessionId, cmd, "/", 120, signal);
       let sizeBytes: number | undefined;
       try { sizeBytes = (await sandboxFileInfo(sessionId, outputPath)).size; } catch { /* may not exist */ }
       return {
@@ -1670,7 +1712,7 @@ except Exception as e:
 
 print(json.dumps({"results": results[:max_results], "error": error}))
 `;
-      const res = await sandboxExecPython(sessionId, searchCode, 30);
+      const res = await sandboxExecPython(sessionId, searchCode, 30, signal);
       let parsed: { results?: unknown[]; error?: string } = { results: [], error: undefined };
       try {
         const lastLine = (res.stdout || "").trim().split("\n").filter(Boolean).pop() ?? "";
@@ -1784,7 +1826,7 @@ except Exception as e:
     out["error"] = f"Fetch error: {e}"
 print(json.dumps(out))
 `;
-      const res = await sandboxExecPython(sessionId, fetchCode, 35);
+      const res = await sandboxExecPython(sessionId, fetchCode, 35, signal);
 
       let parsed: {
         ok?: boolean;
@@ -1944,7 +1986,7 @@ except Exception as e:
     out["error"] = f"Fetch error: {e}"
 print(json.dumps(out))
 `;
-            const extRes = await sandboxExecPython(sessionId, extCode, 30);
+            const extRes = await sandboxExecPython(sessionId, extCode, 30, signal);
             let extParsed: { ok?: boolean; body?: string | null; error?: string | null } = {};
             try {
               const lastLine = (extRes.stdout || "").trim().split("\n").filter(Boolean).pop() ?? "";
@@ -1992,9 +2034,22 @@ print(json.dumps(out))
     }
     case "web_download": {
       const url = String(args.url ?? "");
-      const outputPath = String(args.output_path ?? "").trim();
+      let outputPath = String(args.output_path ?? "").trim();
       if (!url) return { ok: false, error: "web_download requires a 'url'" };
       if (!outputPath) return { ok: false, error: "web_download requires an 'output_path'" };
+
+      // Sanitize the filename: strip drive letters / leading slashes, reject
+      // path-traversal segments, and contain within the session workspace so a
+      // model-provided (or prompt-injected) output_path can't write outside it.
+      outputPath = outputPath.replace(/^[a-zA-Z]:/, "").replace(/^[/\\]+/, "");
+      if (/(^|[/\\])\.\.([/\\]|$)/.test(outputPath)) {
+        return { ok: false, error: "web_download output_path must not contain parent-directory segments", result: { output_path: outputPath }, stdout: "" };
+      }
+      // Resolve relative to the workspace root so the sandbox sees an absolute
+      // path inside /workspace/<sessionId>/...
+      if (!outputPath.startsWith("/workspace/")) {
+        outputPath = `/workspace/${sessionId}/${outputPath}`;
+      }
 
       const urlValidation = validateFetchUrl(url);
       if (!urlValidation.ok) {
@@ -2075,7 +2130,7 @@ def _run_download():
 out = _run_download()
 print(json.dumps(out))
 `;
-      const res = await sandboxExecPython(sessionId, downloadCode, 70);
+      const res = await sandboxExecPython(sessionId, downloadCode, 70, signal);
       let parsed: {
         ok?: boolean;
         status?: number;
@@ -2130,7 +2185,7 @@ print(json.dumps(out))
       const outputPath = String(args.output_path ?? "");
       const dirPath = outputPath.includes("/") ? outputPath.substring(0, outputPath.lastIndexOf("/")) : "output";
       await sandboxExecPython(sessionId, `import os; os.makedirs(${JSON.stringify(dirPath)}, exist_ok=True)`, 10);
-      const res = await sandboxExecPython(sessionId, pythonCode, 120);
+      const res = await sandboxExecPython(sessionId, pythonCode, 120, signal);
       let sizeBytes: number | undefined;
       try {
         const info = await sandboxFileInfo(sessionId, outputPath);

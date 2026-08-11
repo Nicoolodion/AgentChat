@@ -123,6 +123,11 @@ model AgentToolCall {
 
   @@index([sessionId])
   @@index([createdAt])
+  // Compound index matching the stream route's incremental poll
+  // (sessions ordered by createdAt with an id tiebreaker) and the
+  // "still running" reconciliation sweep.
+  @@index([sessionId, createdAt])
+  @@index([sessionId, status])
 }
 
 model AgentArtifact {

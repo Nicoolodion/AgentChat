@@ -24,11 +24,21 @@ const MAX_SANDBOX_RESPONSE_BYTES = 50 * 1024 * 1024;
 
 async function sandboxFetch<T = unknown>(
   path: string,
-  init?: RequestInit & { timeout?: number }
+  init?: RequestInit & { timeout?: number; signal?: AbortSignal }
 ): Promise<T> {
   const url = `${SANDBOX_BASE_URL}${path}`;
   const controller = new AbortController();
   const timeoutMs = init?.timeout ?? DEFAULT_TIMEOUT;
+  // External signal (e.g. the agent's run AbortSignal). When the agent is
+  // stopped, propagate the abort to the in-flight sandbox HTTP call so a
+  // long-running tool (python/shell/web_download) is cancelled promptly
+  // instead of running to its timeout (B.3).
+  const externalSignal = init?.signal ?? init?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -42,6 +52,7 @@ async function sandboxFetch<T = unknown>(
       },
     });
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
 
     // Reject oversized responses up front via Content-Length (when present) so
     // we never buffer a giant body that the sandbox isn't itself capping.
@@ -113,6 +124,7 @@ async function sandboxFetch<T = unknown>(
     return body as T;
   } catch (err) {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
     throw err;
   }
 }
@@ -186,12 +198,14 @@ export async function sandboxCreateWorkspace(
 export async function sandboxExecPython(
   sessionId: string,
   code: string,
-  timeout = 60
+  timeout = 60,
+  signal?: AbortSignal,
 ): Promise<SandboxExecPythonResult> {
   const res = await sandboxFetch<SandboxExecPythonResult>("/exec/python", {
     method: "POST",
     body: JSON.stringify({ code, session_id: sessionId, timeout }),
     timeout: (timeout + 5) * 1000,
+    signal,
   });
   return res;
 }
@@ -324,7 +338,8 @@ export async function sandboxExecShell(
   sessionId: string,
   command: string,
   workingDir = "/",
-  timeout = 30
+  timeout = 30,
+  signal?: AbortSignal,
 ): Promise<SandboxExecShellResult> {
   const res = await sandboxFetch<SandboxExecShellResult>("/exec/shell", {
     method: "POST",
@@ -335,6 +350,7 @@ export async function sandboxExecShell(
       timeout,
     }),
     timeout: (timeout + 5) * 1000,
+    signal,
   });
   return res;
 }

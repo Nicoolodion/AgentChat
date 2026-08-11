@@ -665,6 +665,7 @@ export function buildSystemPrompt(
   context?: {
     taskSource?: "mobile" | "email" | "desktop";
     userProfile?: { country?: string | null; language?: string | null; timezone?: string | null };
+    customAgentInstructions?: string;
   },
 ): string {
   let prompt = AGENT_SYSTEM_PROMPT_BASE;
@@ -677,6 +678,17 @@ export function buildSystemPrompt(
       sections.push(`## Skill: ${skillName}\n\n${content}`);
     }
     prompt += `\n\n---\n\n# Auto-Loaded Skill Instructions\n\nThe following skill instructions were automatically loaded based on the files in the upload/ directory. Follow these rules without needing to read them again:\n\n${sections.join("\n\n")}`;
+  }
+
+  // Custom-Agent persona/instructions (applied in agent mode so a chat bound
+  // to a user-defined Custom Agent actually uses that agent's persona). These
+  // are extra instructions layered on top of the base agent prompt.
+  if (context?.customAgentInstructions && context.customAgentInstructions.trim().length > 0) {
+    prompt +=
+      `\n\n---\n\n# Custom Agent Instructions\n\n` +
+      `The user has configured the following persona/instructions for this agent. ` +
+      `Follow them in addition to the base rules above:\n\n` +
+      context.customAgentInstructions.trim();
   }
 
   // Source-aware guidance for email tasks: the system auto-sends a completion

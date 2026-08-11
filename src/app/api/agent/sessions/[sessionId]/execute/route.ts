@@ -9,7 +9,7 @@ import type { AgentSseEvent } from "@/lib/agent/types";
 import { getAttachmentForUser } from "@/lib/attachments";
 import { createHostWorkspace } from "@/lib/agent/workspace";
 import { sandboxFileWrite } from "@/lib/agent/sandbox";
-import { activeAgents, agentSignals } from "@/lib/agent/runner-store";
+import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 
 const executeSchema = z.object({
   message: z.string().min(1).max(20_000),
@@ -85,8 +85,15 @@ export async function POST(
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (["thinking", "executing"].includes(session.status)) {
-      return new Response(JSON.stringify({ error: "Session is already running" }), {
+    // ── Atomic session claim (shared across all launch entrypoints) ────────
+    // Exactly one concurrent caller can transition idle/error/completed→thinking.
+    // This replaces the old non-atomic `["thinking","executing"].includes`
+    // status check that two intersecting requests could both pass.
+    const claim = await claimAgentSessionForRun(sessionId);
+    if (!claim.claimed) {
+      const msg =
+        claim.reason === "not_found" ? "Session not found" : "Session is already running";
+      return new Response(JSON.stringify({ error: msg }), {
         status: 409,
         headers: { "Content-Type": "application/json" },
       });
@@ -94,6 +101,9 @@ export async function POST(
 
     const parsed = executeSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
+      // Release the claim we just took so a bad request doesn't lock the session.
+      await prisma.agentSession.update({ where: { id: sessionId }, data: { status: "idle" } })
+        .catch(() => undefined);
       return new Response(JSON.stringify({ error: "Invalid request body" }), {
         status: 400,
         headers: { "Content-Type": "application/json" },
@@ -161,8 +171,11 @@ export async function POST(
         const ac = new AbortController();
         activeAgents.set(sessionId, ac);
         agentSignals.set(sessionId, ac);
-        const onClientAbort = () => ac.abort();
-        request.signal.addEventListener("abort", onClientAbort, { once: true });
+        // NOTE: we intentionally do NOT abort the agent when the client (SSE)
+        // disconnects. A browser page refresh / tab close aborts
+        // `request.signal`, but the agent must keep running server-side so the
+        // user can re-attach via /stream (refresh-safe sessions). Only the
+        // explicit /stop route cancels by calling abort() on this controller.
 
         try {
           completionResult = await runAgentExecution({
@@ -250,7 +263,6 @@ export async function POST(
           }
           controller.close();
         } finally {
-          request.signal.removeEventListener("abort", onClientAbort);
           activeAgents.delete(sessionId);
           agentSignals.delete(sessionId);
         }

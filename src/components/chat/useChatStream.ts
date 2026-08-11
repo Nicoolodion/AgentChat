@@ -372,6 +372,20 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             applyContent((m) => applyToolEventToMessage(m, "tool_done", data) ?? m);
             return;
           }
+          if (event === "retry_marker") {
+            // The orchestrator rolled back partial content for the current
+            // turn (stream error recovery). Truncate the displayed content to
+            // the server's truncated length and reset the in-flight segment so
+            // we don't keep the rolled-back text on screen (B.5 desync fix).
+            const truncatedTo = (data.contentTruncatedTo as number) ?? 0;
+            currentContentSegment = "";
+            applyContent((m) => ({
+              ...m,
+              content: m.content.slice(0, truncatedTo),
+              _isStreaming: true,
+            }));
+            return;
+          }
           if (event === "error") {
             setError((data.message as string) ?? "Stream error");
             return;
@@ -517,6 +531,11 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           }
           if (event === "content" && typeof data.text === "string") {
             applyContent((m) => ({ ...m, content: m.content + data.text, _isStreaming: true }));
+            return;
+          }
+          if (event === "retry_marker") {
+            const truncatedTo = (data.contentTruncatedTo as number) ?? 0;
+            applyContent((m) => ({ ...m, content: m.content.slice(0, truncatedTo), _isStreaming: true }));
             return;
           }
           if (event === "error") {

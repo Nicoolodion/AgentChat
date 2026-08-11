@@ -29,7 +29,7 @@ import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { sandboxCreateWorkspace, sandboxFileWrite } from "@/lib/agent/sandbox";
-import { activeAgents, agentSignals } from "@/lib/agent/runner-store";
+import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 
 const schema = z.object({
   content: z.string().min(1).max(20_000),
@@ -109,14 +109,43 @@ export async function POST(
 
     // ── Agent Mode Routing ─────────────────────────────────────────────────
     if (agentEnabled) {
+      // Resolve a bound Custom Agent (if any) so its system prompt + default
+      // files + model are applied in agent mode too — previously the
+      // custom-agent branch only ran in the non-agent path, so a chat bound to
+      // a Custom Agent silently lost its persona/model/files in agent mode.
+      let customAgentSystemPrompt: string | undefined;
+      let customAgentModel: string | undefined;
+      let defaultAttachmentIds: string[] = [];
+      if (chat.customAgentId) {
+        const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
+        if (agent) {
+          customAgentSystemPrompt = agent.systemPrompt;
+          customAgentModel = agent.model || undefined;
+          defaultAttachmentIds = agent.defaultAttachmentIds;
+        } else {
+          await prisma.chat
+            .update({ where: { id: chat.id }, data: { customAgentId: null } })
+            .catch(() => undefined);
+        }
+      }
+      // Effective model: the custom agent's model overrides the chat model so
+      // binding a chat to an agent actually switches the model it runs on.
+      const effectiveModel = customAgentModel ?? chat.model;
+      // Stage the custom agent's default files into the workspace + include in
+      // the message's attachments so the orchestrator copies them into upload/.
+      const mergedAttachments = [
+        ...defaultAttachmentIds,
+        ...(parsed.data.attachments ?? []),
+      ];
       return handleAgentMessage({
         request,
         auth,
-        chat,
+        chat: { ...chat, model: effectiveModel },
         chatId,
         content: parsed.data.content,
-        attachments: parsed.data.attachments ?? [],
+        attachments: mergedAttachments,
         reasoningEffort: parsed.data.reasoningEffort,
+        customAgentSystemPrompt,
       });
     }
 
@@ -352,8 +381,9 @@ async function handleAgentMessage(input: {
   content: string;
   attachments: string[];
   reasoningEffort?: "low" | "medium" | "high" | "max";
+  customAgentSystemPrompt?: string;
 }) {
-  const { auth, chat, chatId, content, attachments, reasoningEffort } = input;
+  const { auth, chat, chatId, content, attachments, reasoningEffort, customAgentSystemPrompt } = input;
 
   if (agentLaunchLock.has(chatId)) {
     return NextResponse.json({ error: "Agent is already running for this chat." }, { status: 409 });
@@ -361,12 +391,6 @@ async function handleAgentMessage(input: {
   agentLaunchLock.set(chatId, true);
 
   try {
-    // Prevent concurrent agent execution on the same session
-    const existingSession = await prisma.agentSession.findUnique({ where: { chatId } });
-    if (existingSession && activeAgents.has(existingSession.id)) {
-      return NextResponse.json({ error: "Agent is already running for this chat." }, { status: 409 });
-    }
-
     // Find or create/reset agent session (upsert avoids unique constraint violation on chatId)
     const agentSession = await prisma.agentSession.upsert({
       where: { chatId },
@@ -382,6 +406,18 @@ async function handleAgentMessage(input: {
         completedAt: null,
       },
     });
+
+    // ── Atomic session claim (shared across all launch entrypoints) ────────
+    // Exactly one concurrent caller can transition idle→thinking. This replaces
+    // the old non-atomic `activeAgents.has` + status check that two intersecting
+    // requests could both pass before either set `thinking`.
+    const claim = await claimAgentSessionForRun(agentSession.id);
+    if (!claim.claimed) {
+      return NextResponse.json(
+        { error: claim.reason === "not_found" ? "Session not found." : "Agent is already running for this chat." },
+        { status: 409 },
+      );
+    }
 
     const sessionId = agentSession.id;
 
@@ -444,8 +480,13 @@ async function handleAgentMessage(input: {
         const ac = new AbortController();
         activeAgents.set(sessionId, ac);
         agentSignals.set(sessionId, ac);
-        const onClientAbort = () => ac.abort();
-        input.request.signal.addEventListener("abort", onClientAbort, { once: true });
+        // NOTE: we intentionally do NOT abort the agent when the client (SSE)
+        // disconnects. A browser page refresh / tab close aborts
+        // `request.signal`, but the agent must keep running server-side so the
+        // user can re-attach via /stream (refresh-safe sessions). Only the
+        // explicit /stop route cancels by calling abort() on this controller.
+        // The run also has its own safety stops: maxToolCalls, iteration cap,
+        // and per-tool timeouts.
 
       const toolCallMap = new Map<string, ChatToolCall>();
       // Tool outputs are captured per toolCallId from the `tool_output` event so
@@ -544,6 +585,7 @@ async function handleAgentMessage(input: {
           signal: ac.signal,
           reasoningEffort,
           modelContextLength,
+          customAgentInstructions: customAgentSystemPrompt,
         });
 
         // Persist assistant message with toolCalls (incl. arguments + output) and
@@ -645,7 +687,6 @@ async function handleAgentMessage(input: {
         }
         controller.close();
       } finally {
-        input.request.signal.removeEventListener("abort", onClientAbort);
         activeAgents.delete(sessionId);
         agentSignals.delete(sessionId);
         agentLaunchLock.delete(chatId);

@@ -8,7 +8,7 @@ import {
 } from "@/lib/chat-store";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
-import { agentSignals } from "@/lib/agent/runner-store";
+import { agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 import { generateChatTitle } from "@/lib/nanogpt";
 
 import type { TaskSource } from "./types";
@@ -74,16 +74,19 @@ export async function runTask(taskId: string): Promise<void> {
     return;
   }
 
-  if (agentSignals.has(session.id)) {
-    // The session is already executing another run for this chat (e.g. the
-    // user sent an email reply while a prior task was still running). Mark the
-    // task so it is not silently stranded in `queued` forever — and do NOT call
-    // runAgentExecution again (that would double-run).
+  // ── Atomic session claim (shared across all launch entrypoints) ────────
+  // Exactly one concurrent caller can transition idle/error/completed→thinking.
+  // This supersedes the old `agentSignals.has` guard: two intersecting launches
+  // (desktop + email reply) could both pass that check before either set
+  // `thinking`. On a lost claim we mark the task `error` (not stranded
+  // `queued`) and do NOT call runAgentExecution (would double-run).
+  const claim = await claimAgentSessionForRun(session.id);
+  if (!claim.claimed) {
     await prisma.mobileTask.update({
       where: { id: taskId },
       data: {
         status: "error",
-        errorMessage: "session already active",
+        errorMessage: claim.reason === "not_found" ? "Session not found" : "session already active",
         completedAt: new Date(),
       },
     });
