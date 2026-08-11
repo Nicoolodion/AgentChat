@@ -526,6 +526,13 @@ async function handleAgentMessage(input: {
         sendSseEvent(controller, event.type, event.data);
       };
 
+      // Send the session state immediately so the client knows the session
+      // id before the first LLM chunk arrives. This is critical for network-
+      // error recovery: if the SSE pipe breaks mid-stream, the client can
+      // re-attach to the still-running session via the /stream route using
+      // this id — without it the client has no way to discover the session.
+      sendSseEvent(controller, "session", { session: agentSession });
+
       try {
         const modelContextLength = await resolveModelContextLength(chat.model).catch(() => undefined);
         completionResult = await runAgentExecution({

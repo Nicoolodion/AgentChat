@@ -67,7 +67,7 @@ export type UseChatStream = {
     chatIdOverride?: string;
   }) => Promise<void>;
   cancel: () => void;
-  restore: () => void;
+  restore: (sessionIdOverride?: string) => void;
   applyAssistantMessage: (msg: ChatMessage) => void;
   reset: (newMessages: ChatMessage[]) => void;
   /**
@@ -104,6 +104,17 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // On `done` we then pull the freshly-persisted chat detail so the timeline
   // reflects the canonical assistant message (tool calls + segments).
   const liveRestoreRef = useRef(false);
+  // The agent session id for the in-flight (or just-finished) send, learned
+  // from the `session` event the server emits early in the stream. Used by
+  // the network-error recovery path in `send()` to re-attach to the
+  // still-running session instead of showing a dead error.
+  const activeSessionIdRef = useRef<string | null>(null);
+
+  // restore() is defined after send() in this hook but send()'s catch block
+  // needs to call it. We route through this ref so send()'s useCallback deps
+  // don't reference `restore` directly (which would hit the temporal dead
+  // zone) and don't need to list it in their dependency array.
+  const restoreRef = useRef<((sessionIdOverride?: string) => void) | null>(null);
 
   // Re-sync state when the parent switches to a different chat. We only
   // depend on chat.id — chat.messages gets a fresh array reference on every
@@ -181,6 +192,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       setSending(true);
       setToolOutputs({});
       setToolArguments({});
+      activeSessionIdRef.current = null;
 
       if (sendAbortRef.current) sendAbortRef.current.abort();
       sendAbortRef.current = new AbortController();
@@ -290,6 +302,14 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
 
         await consumeSse(res.body, (event, data) => {
           onSseEvent?.(event, data);
+          if (event === "session") {
+            // The server sends the agent session id early (before the first
+            // LLM chunk). Stash it so the network-error recovery path in
+            // the catch block can re-attach to the still-running session.
+            const sess = data.session as { id?: string; status?: string } | undefined;
+            if (sess?.id) activeSessionIdRef.current = sess.id;
+            return;
+          }
           if (event === "ttft") {
             applyContent((m) => ({ ...m, ttftMs: data.ttftMs as number, _isStreaming: true }));
             streamStart = Date.now();
@@ -398,13 +418,35 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           // User cancelled
           return;
         }
+        // Network error mid-stream: the server-side agent keeps running
+        // independently of the SSE pipe. If we know the session id (from the
+        // early `session` event), re-attach to the live session via the
+        // stream route instead of showing a dead error. The restore path
+        // replays persisted tool calls + tails the DB until the session
+        // finishes, then pulls the canonical assistant message.
+        const sessionId = activeSessionIdRef.current;
+        if (agentEnabled && sessionId) {
+          // Keep the in-progress temp message as a placeholder — restore()
+          // will replace it with persisted data or continue streaming.
+          // Don't set an error; just silently re-attach.
+          restoreRef.current?.(sessionId);
+          return;
+        }
+        // Non-agent mode or no session id yet (error before the `session`
+        // event arrived) — there's nothing to re-attach to. Show the error
+        // and clean up the optimistic messages.
         setError(err instanceof Error ? err.message : "Stream failed");
         setMessages((current) => current.filter((m) => !m.id.startsWith("temp-")));
       } finally {
         setSending(false);
         sendTargetChatIdRef.current = null;
+        activeSessionIdRef.current = null;
       }
     },
+    // restore is defined below this useCallback; referencing it directly in
+    // the deps array would hit the temporal dead zone. It's accessed at call
+    // time via restoreRef so the deps can stay stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [chat.id, agentEnabled, sending, onTitleUpdate, onChatsRefresh],
   );
 
@@ -505,13 +547,17 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   );
 
   // ── Restore live state after refresh ─────────────────────────────────────
-  const restore = useCallback(() => {
+  // Accepts an optional sessionIdOverride — used by send()'s network-error
+  // recovery path to re-attach to a session whose id was learned from the
+  // early `session` event but whose chat.agentSession may not yet be updated
+  // on the client.
+  const restore = useCallback((sessionIdOverride?: string) => {
     if (restoreAbortRef.current) restoreAbortRef.current.abort();
     const ac = new AbortController();
     restoreAbortRef.current = ac;
     liveRestoreRef.current = false;
 
-    const agentSessionId = chat.agentSession?.id;
+    const agentSessionId = sessionIdOverride ?? chat.agentSession?.id;
     if (!agentSessionId) return;
 
     const applyContent = (updater: (msg: ChatMessage) => ChatMessage) => {
@@ -531,139 +577,232 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       });
     };
 
-    void (async () => {
-      try {
-        const res = await fetch(`/api/agent/sessions/${agentSessionId}/stream`, {
-          signal: ac.signal,
-        });
-        if (!res.ok || !res.body) return;
+    // Tracks whether the stream ended with a `done` event. If the SSE pipe
+    // breaks (network error / server restart) without `done`, we retry the
+    // restore so we don't leave the UI stuck on a half-loaded session.
+    let gotDone = false;
 
-        await consumeSse(res.body, (event, data) => {
-          onSseEvent?.(event, data);
-          if (event === "session") {
-            // Server confirmed the session. If a tool call is still running
-            // we want to show it as live.
-            const sess = data.session as { status?: string };
-            if (sess?.status === "thinking" || sess?.status === "executing") {
-              setSending(true);
-              liveRestoreRef.current = true;
-              // If the in-flight assistant message isn't persisted yet (the last
-              // row is the user message), create a streaming placeholder so the
-              // replayed tool calls have somewhere to attach on the timeline.
+    void (async () => {
+      const MAX_RESTORE_ATTEMPTS = 3;
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+      for (let attempt = 0; attempt < MAX_RESTORE_ATTEMPTS; attempt++) {
+        if (ac.signal.aborted) return;
+        gotDone = false;
+
+        try {
+          const res = await fetch(`/api/agent/sessions/${agentSessionId}/stream`, {
+            signal: ac.signal,
+          });
+          if (!res.ok || !res.body) {
+            // Non-2xx: if the session is gone we can't do anything. If it's
+            // a transient error, retry.
+            if (ac.signal.aborted) return;
+            if (attempt < MAX_RESTORE_ATTEMPTS - 1) {
+              await sleep(1500 * (attempt + 1));
+              continue;
+            }
+            return;
+          }
+
+          await consumeSse(res.body, (event, data) => {
+            onSseEvent?.(event, data);
+            if (event === "session") {
+              // Server confirmed the session. If a tool call is still running
+              // we want to show it as live.
+              const sess = data.session as { status?: string };
+              if (sess?.status === "thinking" || sess?.status === "executing") {
+                setSending(true);
+                liveRestoreRef.current = true;
+                // If the in-flight assistant message isn't persisted yet (the last
+                // row is the user message), create a streaming placeholder so the
+                // replayed tool calls have somewhere to attach on the timeline.
+                setMessages((current) => {
+                  const copy = current.slice();
+                  const idx = copy.length - 1;
+                  if (idx < 0) return current;
+                  const last = copy[idx]!;
+                  if (last.role === "assistant") {
+                    copy[idx] = { ...last, _isStreaming: true };
+                    return copy;
+                  }
+                  copy.push({
+                    id: `temp-restore-${agentSessionId}`,
+                    role: "assistant",
+                    content: "",
+                    createdAt: new Date().toISOString(),
+                    _isStreaming: true,
+                  });
+                  return copy;
+                });
+              }
+              return;
+            }
+            if (event === "replay_tool_start") {
+              const id = (data.toolCallId as string) ?? "";
+              const args = (data.arguments as Record<string, unknown> | undefined) ?? undefined;
+              if (args && id) {
+                setToolArguments((prev) => ({ ...prev, [id]: args }));
+              }
               setMessages((current) => {
                 const copy = current.slice();
                 const idx = copy.length - 1;
                 if (idx < 0) return current;
                 const last = copy[idx]!;
-                if (last.role === "assistant") {
-                  copy[idx] = { ...last, _isStreaming: true };
-                  return copy;
-                }
-                copy.push({
-                  id: `temp-restore-${agentSessionId}`,
-                  role: "assistant",
-                  content: "",
-                  createdAt: new Date().toISOString(),
-                  _isStreaming: true,
-                });
+                if (last.role !== "assistant") return current;
+                const updated = applyToolEventToMessage(last, "replay_tool_start", data);
+                if (!updated) return current;
+                copy[idx] = updated;
                 return copy;
               });
+              return;
             }
-            return;
-          }
-          if (event === "replay_tool_start") {
-            const id = (data.toolCallId as string) ?? "";
-            const args = (data.arguments as Record<string, unknown> | undefined) ?? undefined;
-            if (args && id) {
-              setToolArguments((prev) => ({ ...prev, [id]: args }));
+            if (event === "replay_tool_output") {
+              // Live output is displayed via toolOutputs; persisted call.output is
+              // loaded from chat detail after the session finishes (see `done`).
+              appendOutput({
+                toolCallId: data.toolCallId as string,
+                output: data.output as string,
+              });
+              return;
             }
-            setMessages((current) => {
-              const copy = current.slice();
-              const idx = copy.length - 1;
-              if (idx < 0) return current;
-              const last = copy[idx]!;
-              if (last.role !== "assistant") return current;
-              const updated = applyToolEventToMessage(last, "replay_tool_start", data);
-              if (!updated) return current;
-              copy[idx] = updated;
-              return copy;
-            });
-            return;
-          }
-          if (event === "replay_tool_output") {
-            // Live output is displayed via toolOutputs; persisted call.output is
-            // loaded from chat detail after the session finishes (see `done`).
-            appendOutput({
-              toolCallId: data.toolCallId as string,
-              output: data.output as string,
-            });
-            return;
-          }
-          if (event === "replay_tool_done") {
-            applyContent((m) => applyToolEventToMessage(m, "replay_tool_done", data) ?? m);
-            return;
-          }
-          if (event === "status") {
-            // Phase change
-            const st = data.status as string;
-            if (st === "thinking" || st === "executing") setSending(true);
-            return;
-          }
-          if (event === "done") {
-            setSending(false);
-            applyContent((m) => (m._isStreaming ? { ...m, _isStreaming: false } : m));
-            // If we re-attached to a live session that has now finished, pull
-            // the freshly-persisted chat detail so the timeline shows the
-            // canonical assistant message (tool calls w/ arguments + output and
-            // ordered content/reasoning segments) instead of the placeholder.
-            if (liveRestoreRef.current) {
-              liveRestoreRef.current = false;
-              void (async () => {
-                // The orchestrator flips session status to "completed" before
-                // the messages route persists the assistant row, so the stream's
-                // `done` can arrive a moment too early. Retry until the last
-                // message is a real persisted assistant row (not our
-                // `temp-restore-*` placeholder).
-                const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-                for (let attempt = 0; attempt < 8; attempt++) {
-                  if (ac.signal.aborted) return;
-                  try {
-                    const res = await fetch(`/api/chats/${chat.id}`, {
-                      headers: { "X-Requested-With": "ChatInterface" },
-                      signal: ac.signal,
-                    });
-                    if (res.ok) {
-                      const detail = (await res.json().catch(() => null)) as { chat?: ChatDetail } | null;
-                      const msgs = detail?.chat?.messages;
-                      if (msgs && msgs.length) {
-                        const last = msgs[msgs.length - 1]!;
-                        if (last.role === "assistant" && !last.id.startsWith("temp-restore-")) {
-                          setMessages(msgs);
-                          setToolOutputs({});
-                          setToolArguments({});
-                          return;
+            if (event === "replay_tool_done") {
+              applyContent((m) => applyToolEventToMessage(m, "replay_tool_done", data) ?? m);
+              return;
+            }
+            if (event === "status") {
+              // Phase change
+              const st = data.status as string;
+              if (st === "thinking" || st === "executing") setSending(true);
+              return;
+            }
+            if (event === "done") {
+              gotDone = true;
+              setSending(false);
+              applyContent((m) => (m._isStreaming ? { ...m, _isStreaming: false } : m));
+              // If we re-attached to a live session that has now finished, pull
+              // the freshly-persisted chat detail so the timeline shows the
+              // canonical assistant message (tool calls w/ arguments + output and
+              // ordered content/reasoning segments) instead of the placeholder.
+              if (liveRestoreRef.current) {
+                liveRestoreRef.current = false;
+                void (async () => {
+                  // The orchestrator flips session status to "completed" before
+                  // the messages route persists the assistant row, so the stream's
+                  // `done` can arrive a moment too early. Retry until the last
+                  // message is a real persisted assistant row (not our
+                  // `temp-restore-*` placeholder). Increased from 8×450ms (3.6s)
+                  // to 15×600ms (9s) to handle slower DB writes under load.
+                  for (let attempt = 0; attempt < 15; attempt++) {
+                    if (ac.signal.aborted) return;
+                    try {
+                      const res = await fetch(`/api/chats/${chat.id}`, {
+                        headers: { "X-Requested-With": "ChatInterface" },
+                        signal: ac.signal,
+                      });
+                      if (res.ok) {
+                        const detail = (await res.json().catch(() => null)) as { chat?: ChatDetail } | null;
+                        const msgs = detail?.chat?.messages;
+                        if (msgs && msgs.length) {
+                          const last = msgs[msgs.length - 1]!;
+                          if (last.role === "assistant" && !last.id.startsWith("temp-restore-")) {
+                            setMessages(msgs);
+                            setToolOutputs({});
+                            setToolArguments({});
+                            return;
+                          }
                         }
                       }
+                    } catch {
+                      // keep retrying
                     }
-                  } catch {
-                    // keep retrying
+                    await sleep(600);
                   }
-                  await sleep(450);
-                }
-              })();
+                })();
+              }
+              if (onChatsRefresh) void onChatsRefresh();
             }
-            if (onChatsRefresh) void onChatsRefresh();
+            if (event === "error") {
+              setError(data.message as string);
+            }
+          });
+
+          // If the stream ended normally (got `done`), we're done. If it ended
+          // WITHOUT `done` (network drop / server hiccup mid-stream), retry the
+          // restore so we don't leave the UI stuck on stale data.
+          if (gotDone) return;
+          if (ac.signal.aborted) return;
+          if (attempt < MAX_RESTORE_ATTEMPTS - 1) {
+            // Exponential-ish backoff: 1.5s, 3s
+            await sleep(1500 * (attempt + 1));
+            continue;
           }
-          if (event === "error") {
-            setError(data.message as string);
+          // Exhausted retries without `done`: fall back to pulling the chat
+          // detail directly so we at least show the persisted state.
+          if (liveRestoreRef.current) {
+            liveRestoreRef.current = false;
+            setSending(false);
+            try {
+              const res = await fetch(`/api/chats/${chat.id}`, {
+                headers: { "X-Requested-With": "ChatInterface" },
+                signal: ac.signal,
+              });
+              if (res.ok) {
+                const detail = (await res.json().catch(() => null)) as { chat?: ChatDetail } | null;
+                const msgs = detail?.chat?.messages;
+                if (msgs && msgs.length) {
+                  setMessages(msgs);
+                  setToolOutputs({});
+                  setToolArguments({});
+                }
+              }
+            } catch {
+              // best-effort fallback
+            }
           }
-        });
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        // ignore network errors during restore
+        } catch (err) {
+          if ((err as Error).name === "AbortError") return;
+          // Network error during restore: retry with backoff instead of
+          // silently swallowing. The session is still running on the server,
+          // so re-attaching is always the right move.
+          if (ac.signal.aborted) return;
+          if (attempt < MAX_RESTORE_ATTEMPTS - 1) {
+            await sleep(1500 * (attempt + 1));
+            continue;
+          }
+          // Final: try a plain chat-detail fetch as a last resort.
+          if (liveRestoreRef.current) {
+            liveRestoreRef.current = false;
+            setSending(false);
+            try {
+              const res = await fetch(`/api/chats/${chat.id}`, {
+                headers: { "X-Requested-With": "ChatInterface" },
+                signal: ac.signal,
+              });
+              if (res.ok) {
+                const detail = (await res.json().catch(() => null)) as { chat?: ChatDetail } | null;
+                const msgs = detail?.chat?.messages;
+                if (msgs && msgs.length) {
+                  setMessages(msgs);
+                  setToolOutputs({});
+                  setToolArguments({});
+                }
+              }
+            } catch {
+              // best-effort fallback
+            }
+          }
+        }
       }
     })();
   }, [chat.id, chat.agentSession?.id, onChatsRefresh, onSseEvent]);
+
+  // Keep restoreRef in sync so send()'s catch block can call the latest
+  // restore() without referencing `restore` in send()'s dependency array
+  // (which would hit the temporal dead zone since restore is defined later).
+  useEffect(() => {
+    restoreRef.current = restore;
+  }, [restore]);
 
   // Trigger restore on chat change
   useEffect(() => {

@@ -9,5 +9,4 @@
  * (see src/app/layout.tsx) and nowhere else, so you can always tell which
  * build is live.
  */
-export const APP_VERSION = "v0.9.6";
-P
+export const APP_VERSION = "v0.9.7";
