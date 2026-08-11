@@ -18,8 +18,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates gnupg \
     libc6 libgcc-s1 libicu72 liblttng-ust1 libssl3 libstdc++6 libunwind8 zlib1g \
-    # libgomp1: OpenMP runtime — used by the CPU torch/opencv stacks pulled in
-    # for the in-sandbox PP-OCRv6 OCR engine (paddleocr transformers engine).
+    # libgomp1: OpenMP runtime — used by the CPU torch/opencv/onnxruntime stacks
+    # pulled in for the in-sandbox PP-OCRv6 OCR engine.
     libgomp1 \
     libreoffice-writer libreoffice-impress \
     fonts-liberation fonts-noto fonts-noto-cjk \
@@ -109,11 +109,12 @@ RUN pip install --no-cache-dir \
     # the generated PDFs. Pre-installed so the agent doesn't waste a turn on
     # pip_install on every session.
     reportlab pypdf \
-    # OCR engine stack: PP-OCRv6_medium (det + rec safetensors). The
-    # transformers engine avoids needing the heavy paddlepaddle framework
-    # entirely — only `transformers` + `torch` (CPU, above) are required to
-    # run the baked-in safetensors weights under /app/models.
-    paddleocr transformers \
+    # OCR engine stack: PP-OCRv6_medium (det + rec). The onnxruntime engine is
+    # ~25x faster than transformers on CPU for the recognition pass (9s vs 233s
+    # on a dense screenshot). `onnxruntime` is the only extra dependency — no
+    # paddlepaddle framework needed. `transformers` + `torch` (CPU, above) are
+    # kept as a fallback engine (safetensors, fully offline but slow).
+    paddleocr transformers onnxruntime \
     playwright
 
 # ── Playwright browsers & deps ────────────────────────────────────────────────
@@ -124,6 +125,27 @@ RUN pip install --no-cache-dir \
 # matches the installed driver version.
 RUN python -m playwright install --with-deps chromium \
     && chown -R sandbox:sandbox /ms-playwright
+
+# ── Pre-download ONNX models for the OCR engine ───────────────────────────────
+# PaddleOCR's onnxruntime engine needs ONNX-format model weights (the safetensors
+# in /app/models are for the transformers engine only). Creating a PaddleOCR
+# instance with engine="onnxruntime" triggers a one-time download of the ONNX
+# models to $HOME/.paddlex/official_models/. We do this at BUILD time so the
+# models are baked into the image — no runtime download needed, and the OCR
+# engine works even with no network. The cache is copied to /app/models/onnx_cache
+# for the runtime bootstrap to stage into the persistent /models volume.
+RUN HOME=/tmp/build-home python -c "\
+    from paddleocr import PaddleOCR; \
+    PaddleOCR(engine='onnxruntime', \
+              text_detection_model_name='PP-OCRv6_medium_det', \
+              text_recognition_model_name='PP-OCRv6_medium_rec', \
+              use_doc_orientation_classify=False, \
+              use_doc_unwarping=False, \
+              use_textline_orientation=False, \
+              device='cpu')" \
+    && mkdir -p /app/models/onnx_cache \
+    && cp -r /tmp/build-home/.paddlex/official_models/* /app/models/onnx_cache/ \
+    && rm -rf /tmp/build-home
 
 # ── Application code ──────────────────────────────────────────────────────────
 # SECURITY: copied as root:root and made non-writable (dirs 0755, files 0644,

@@ -53,12 +53,13 @@ python -c "import playwright; print(f'Playwright: OK')" || { echo "WARNING: Play
 libreoffice --version || { echo "WARNING: LibreOffice not available"; }
 dotnet --version || { echo "WARNING: .NET not available"; }
 
-# ── OCR engine (PP-OCRv6_medium via paddleocr / transformers) ────────────────
-# The det+rec safetensors weights are baked into the image under /app/models.
-# Only /models needs to be a writable volume (status file + server log); the
-# entrypoint runs `ocr.py --bootstrap` detached — it loads the pipeline, binds
-# a local HTTP server on 127.0.0.1:$OCR_PORT that serves /ocr + /health, and
-# writes /models/.ocr-status.json read by the /ocr + /ocr/status routes. If the
+# ── OCR engine (PP-OCRv6_medium via paddleocr / onnxruntime) ──────────────────
+# The det+rec ONNX models are baked into /app/models/onnx_cache/ (downloaded
+# during the Docker build). Only /models needs to be a writable volume (status
+# file + server log + persistent model cache); the entrypoint runs
+# `ocr.py --bootstrap` detached — it loads the pipeline, binds a local HTTP
+# server on 127.0.0.1:$OCR_PORT that serves /ocr + /health, and writes
+# /models/.ocr-status.json read by the /ocr + /ocr/status routes. If the
 # pipeline load or the server bind fails the tool is marked deactivated and the
 # app hides it — the sandbox keeps running normally.
 mkdir -p /models 2>/dev/null || true

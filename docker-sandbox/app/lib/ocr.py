@@ -1,15 +1,19 @@
 """
 OCR engine for the Chatinterface Agent sandbox.
 
-Backed by PP-OCRv6_medium (det + rec) via the `paddleocr` package with the
-``engine="transformers"`` backend (CPU torch). Runs as a long-lived detached
-HTTP server (started in the background by entrypoint.sh) on
+Backed by PP-OCRv6_medium (det + rec) via the `paddleocr` package, using the
+``engine="onnxruntime"`` backend (ONNX Runtime, CPU). Runs as a long-lived
+detached HTTP server (started in the background by entrypoint.sh) on
 127.0.0.1:OCR_PORT; the sandbox API server proxies /ocr calls to it over
-localhost HTTP the same way the old llama.cpp engine was proxied. Keeps
-/models as the only writable volume (for the status file + the server log);
-the model weights themselves are baked read-only into the image under
-/app/models/PP-OCRv6_medium_{det,rec}_safetensors/. Nothing is downloaded at
-runtime — the engine is fully offline.
+localhost HTTP. Keeps /models as the only writable volume (for the status
+file, the server log, the onnxruntime package, and the ONNX model cache).
+
+The onnxruntime engine is ~25x faster than the transformers engine on CPU for
+the recognition pass (9s vs 233s on a 37-region screenshot). ONNX-format model
+weights are auto-downloaded from the PaddleOCR HuggingFace repo on first load
+and cached under /models/.paddlex for subsequent restarts. If onnxruntime is
+unavailable, falls back to the transformers engine with baked-in safetensors
+(offline but slow).
 
 The pipeline natively supports two task modes, advertised as OCR tool tasks:
   - "ocr"      — full-text transcription (detection + recognition, reading order).
@@ -81,9 +85,16 @@ MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "15"))
 # ships limit_type="min" (it only upscales small images, never caps large
 # ones), so a high-res photo runs the detector at full resolution and then runs
 # recognition on every candidate region — easily 180s+ on a weak CPU. Capping
-# to 1568px keeps OCR accurate for readable text while making inference fast.
-# Set OCR_IMAGE_MAX_SIDE=0 to disable resizing.
-OCR_IMAGE_MAX_SIDE = int(os.environ.get("OCR_IMAGE_MAX_SIDE", "1568"))
+# to 1280px keeps OCR accurate for readable text while making inference fast on
+# screenshots (dense text: many regions → recognition dominates runtime, so a
+# smaller input pays off heavily). Set OCR_IMAGE_MAX_SIDE=0 to disable
+# resizing, or raise to 1568 for tiny/fax-quality scans.
+OCR_IMAGE_MAX_SIDE = int(os.environ.get("OCR_IMAGE_MAX_SIDE", "1280"))
+
+# Recognition batch size (see _load_pipeline). Batching text-line crops is the
+# single biggest CPU-OCR speedup — default of 1 makes rec run N times
+# sequentially. 16 balances throughput vs memory on a 4G container.
+OCR_REC_BATCH = int(os.environ.get("OCR_REC_BATCH", "16"))
 
 OCR_CALL_TIMEOUT = int(os.environ.get("OCR_CALL_TIMEOUT", "240"))
 
@@ -334,10 +345,11 @@ _PIPELINE: Any = None            # paddleocr.PaddleOCR instance
 _PIPELINE_LOCK = threading.Lock()
 _PIPELINE_ERR: Optional[str] = None
 _BOOTSTRAP_LIVE = False          # set True once http server has bound the port
-# Serializes inference calls: the transformers engine + CTC decode are NOT
-# thread-safe across concurrent predict() calls. The HTTP server is threaded
-# (so /health and /status stay responsive during a long /ocr), but only ONE
-# /ocr inference may run at a time — this lock enforces that.
+# Serializes inference calls: the onnxruntime/transformers engines + CTC
+# decode are NOT thread-safe across concurrent predict() calls. The HTTP
+# server is threaded (so /health and /status stay responsive during a long
+# /ocr), but only ONE /ocr inference may run at a time — this lock enforces
+# that.
 _INFERENCE_LOCK = threading.Lock()
 
 
@@ -353,15 +365,108 @@ def _verify_local_models() -> tuple[bool, bool, list[str]]:
     return det_ok, rec_ok, problems
 
 
+def _stage_onnx_deps() -> bool:
+    """Check that the onnxruntime package is importable.
+
+    In the built image it's pip-installed system-wide. During hot-patching it
+    may have been pip-installed to /models/onnxrt (persistent volume) — handle
+    that case too so the hot-patch path works before the next image build.
+    """
+    try:
+        import onnxruntime  # type: ignore  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    # Hot-patch fallback: onnxruntime staged to /models/onnxrt.
+    onnxrt_dir = str(MODELS_DIR / "onnxrt")
+    if os.path.isdir(onnxrt_dir):
+        if onnxrt_dir not in sys.path:
+            sys.path.insert(0, onnxrt_dir)
+    try:
+        import onnxruntime  # type: ignore  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _ensure_paddlex_cache() -> None:
+    """Point PaddleOCR's model cache at /models (persistent) instead of the
+    default $HOME/.paddlex (tmpfs, cleared every restart), and stage the
+    baked-in ONNX models there on first boot.
+
+    PaddleOCR downloads ONNX models to $HOME/.paddlex/official_models on first
+    use. The entrypoint sets HOME=/tmp/.root-home (tmpfs) so without this
+    redirect every restart would re-download 135 MB. We set HOME=/models so the
+    cache lands at /models/.paddlex (persistent across restarts). The ONNX
+    models are baked into the image at /app/models/onnx_cache/ during the
+    Docker build — we copy them to /models/.paddlex/official_models/ on first
+    boot so no network download is needed at runtime.
+    """
+    os.environ["HOME"] = str(MODELS_DIR)
+    dst_cache = MODELS_DIR / ".paddlex" / "official_models"
+    if not dst_cache.exists():
+        src_cache = MODEL_SRC_DIR / "onnx_cache"
+        if src_cache.is_dir() and any(src_cache.iterdir()):
+            try:
+                shutil.copytree(str(src_cache), str(dst_cache))
+                log(f"staged ONNX models -> {dst_cache}", level="step")
+            except Exception as e:
+                log(f"could not stage ONNX models: {e}", level="warn")
+
+
 def _load_pipeline() -> Any:
     """Import paddleocr lazily and build the OCR pipeline.
 
-    Tries the local safetensors dirs first (offline, baked-in). If the API
-    rejects `*_model_dir`, falls back to `model_name` (which auto-downloads
-    from HuggingFace on first run, cached under HF_HOME/PP-OCR cache).
+    Engine priority (fastest first):
+    1. onnxruntime — fastest on CPU (~25x faster than transformers for the rec
+       pass). Needs the onnxruntime package + ONNX-format models (auto-downloaded
+       from the PaddleOCR HF repo on first use, cached under /models/.paddlex).
+    2. transformers — fallback (HF safetensors, baked-in, fully offline but very
+       slow: ~6s per text-line recognition pass).
     """
     global _PIPELINE_ERR
+    last_err: Optional[Exception] = None
+
+    # Phase 1: try the onnxruntime engine (much faster on CPU).
+    has_onnxrt = _stage_onnx_deps()
+    if has_onnxrt:
+        _ensure_paddlex_cache()
+        try:
+            from paddleocr import PaddleOCR  # type: ignore  # noqa: local import
+        except Exception as e:
+            _PIPELINE_ERR = f"paddleocr import failed: {e}"
+            raise
+        try:
+            import torch  # type: ignore
+            torch.set_num_threads(max(1, OCR_THREADS))
+            log(f"torch.set_num_threads({max(1, OCR_THREADS)})", level="step")
+        except Exception:
+            pass
+        try:
+            log("loading PP-OCRv6_medium with engine=onnxruntime (model_name, cached)", level="step")
+            return PaddleOCR(
+                engine="onnxruntime",
+                text_detection_model_name=DET_MODEL_NAME,
+                text_recognition_model_name=REC_MODEL_NAME,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=OCR_USE_TEXTLINE_ORIENT,
+                device="cpu",
+            )
+        except Exception as e:
+            last_err = e
+            log(f"onnxruntime pipeline load failed ({e}); falling back to transformers", level="warn")
+        else:
+            return
+
+    # Phase 2: fallback to the transformers engine (safetensors, offline, slow).
     from paddleocr import PaddleOCR  # type: ignore  # noqa: local import keeps torch out of gunicorn
+    try:
+        import torch  # type: ignore
+        torch.set_num_threads(max(1, OCR_THREADS))
+        log(f"torch.set_num_threads({max(1, OCR_THREADS)})", level="step")
+    except Exception as e:  # pragma: no cover
+        log(f"could not set torch thread count: {e}", level="warn")
 
     common = dict(
         engine="transformers",
@@ -370,8 +475,7 @@ def _load_pipeline() -> Any:
         use_textline_orientation=OCR_USE_TEXTLINE_ORIENT,
         device=OCR_DEVICE,
     )
-    last_err: Optional[Exception] = None
-    # 1) Local baked-in dirs (preferred: offline, no HF dependency).
+    last_err_fallback: Optional[Exception] = None
     try:
         log(f"loading PP-OCRv6_medium from local dirs (det={DET_DIR}, rec={REC_DIR})", level="step")
         return PaddleOCR(
@@ -380,14 +484,12 @@ def _load_pipeline() -> Any:
             **common,
         )
     except TypeError as e:
-        # Older/newer paddleocr API may not accept *_model_dir — fall through.
-        last_err = e
+        last_err_fallback = e
         log(f"local model_dir kwarg not accepted ({e}); falling back to model_name", level="warn")
     except Exception as e:
-        last_err = e
+        last_err_fallback = e
         log(f"local-dir pipeline load failed: {e}", level="warn")
 
-    # 2) Fallback: HF model_name (auto-download on first use).
     try:
         log(f"loading PP-OCRv6_medium by model_name (will fetch from HF if not cached)", level="step")
         return PaddleOCR(
@@ -396,10 +498,8 @@ def _load_pipeline() -> Any:
             **common,
         )
     except Exception as e:
-        _PIPELINE_ERR = f"pipeline load failed: {e}; earlier: {last_err}"
+        _PIPELINE_ERR = f"pipeline load failed: {e}; earlier: {last_err_fallback or last_err}"
         raise
-
-    # Unreachable.
 
 
 def _ensure_pipeline() -> Any:
@@ -411,7 +511,7 @@ def _ensure_pipeline() -> Any:
         _PIPELINE_ERR = None
         _PIPELINE = _load_pipeline()
         _PIPELINE_ERR = None
-        log("PP-OCRv6_medium pipeline ready ✓ (det+rec, transformers engine)", level="ok")
+        log("PP-OCRv6_medium pipeline ready (det+rec)", level="ok")
         return _PIPELINE
 
 
@@ -789,7 +889,7 @@ def bootstrap() -> None:
     /health, and keeps the status file updated so the app can decide whether to
     advertise the OCR tool. Never raises — always writes a final status.
     """
-    banner("Chatinterface OCR — PP-OCRv6_medium", "paddleocr · transformers · CPU")
+    banner("Chatinterface OCR — PP-OCRv6_medium", "paddleocr · onnxruntime · CPU")
     status = _default_status()
     status["state"] = "preparing"
     status["message"] = "Preparing OCR engine (loading PP-OCRv6 det+rec)…"

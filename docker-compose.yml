@@ -47,8 +47,13 @@ services:
     networks:
       - app-net
     volumes:
-      # Persist DB + encrypted user files + agent workspaces on the host
-      - ./data:/app/data
+      # Persist DB + encrypted user files + agent workspaces on the host.
+      # ABSOLUTE path: when `docker compose` is driven from inside a container
+      # (e.g. the unraid MCP gateway, whose /workspace bind == this host dir), a
+      # relative `./data` resolves to the container's cwd and the host daemon
+      # then creates/uses a STRAY host /workspace/data — a different, empty DB
+      # that silently breaks login. Always bind via $HOST_DEPLOY_PATH here.
+      - ${HOST_DEPLOY_PATH}/data:/app/data
     # A dedicated GET /api/health route returning 200 unauthenticated is the
     # recommended probe; it does not exist yet, so treat any HTTP response < 500
     # (the 401 from /api/auth/me proves the server is up) as healthy.
@@ -138,20 +143,29 @@ services:
       gluetun:
         condition: service_healthy
     volumes:
-      - ./skills:/app/skills:ro
-      - ./data/agent-workspaces:/workspace
-      # OCR engine: PP-OCRv6_medium det+rec safetensors are baked into the
-      # image; /models only holds the readiness status file + server log, so it
-      # must still exist and be writable (the rootfs is read-only).
-      - ./data/agent-models:/models
+      # Absolute binds (see app service note): prevents the in-container-cwd
+      # footgun from creating a stray host /workspace/* data dir.
+      - ${HOST_DEPLOY_PATH}/skills:/app/skills:ro
+      - ${HOST_DEPLOY_PATH}/data/agent-workspaces:/workspace
+      # OCR engine: PP-OCRv6_medium det+rec ONNX models are baked into the
+      # image; /models holds the readiness status file, server log, and the
+      # persistent ONNX model cache (copied from the image on first boot).
+      - ${HOST_DEPLOY_PATH}/data/agent-models:/models
     environment:
       - SANDBOX_LOG_LEVEL=info
       - SANDBOX_MAX_EXECUTION_TIME=300
-      # OCR / PP-OCRv6 tuning (CPU-only; the host is an i5-9500T, no GPU).
-      - OCR_THREADS=4
+      # OCR / PP-OCRv6 tuning (CPU-only; the host is an i5-9500T, 6C/6T, no GPU).
+      # Uses the onnxruntime engine (~25x faster than transformers on CPU).
+      # cpus was 2.0 → starved the CPU-bound paddleocr pipeline and multi-page
+      # PDFs blew past the 300s gunicorn worker timeout (workers got SIGTERM'd),
+      # so OCR appeared to "take forever". Raised to the full host (6.0) for
+      # OCR bursts; DPI 200→160 and pages 15→8 bound worst case under the
+      # timeout. OCR_THREADS matches the cgroup so torch's default thread count
+      # is aligned (the env is also applied to torch.set_num_threads in ocr.py).
+      - OCR_THREADS=6
       - OCR_PORT=8181
-      - OCR_PDF_DPI=200
-      - OCR_MAX_PAGES=15
+      - OCR_PDF_DPI=160
+      - OCR_MAX_PAGES=8
     logging:
       driver: json-file
       options:
@@ -160,7 +174,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '2.0'
+          cpus: '6.0'
           memory: 4G
     security_opt:
       - no-new-privileges:true
@@ -264,9 +278,8 @@ services:
       - ${HOST_DEPLOY_PATH}:${HOST_DEPLOY_PATH}:ro
       - /var/run/docker.sock:/var/run/docker.sock
       # Persist deploy run logs + status JSON across webhook container
-      # restarts. Defaults to ./data/deploy-logs inside the host checkout.
-      # This is the only writable host path mounted into the container.
-      - ./data/deploy-logs:/app/logs
+      # restarts. Absolute bind (see app service note).
+      - ${HOST_DEPLOY_PATH}/data/deploy-logs:/app/logs
     environment:
       - WEBHOOK_SECRET=${WEBHOOK_SECRET}
       - HOST_DEPLOY_PATH=${HOST_DEPLOY_PATH}
@@ -365,7 +378,8 @@ services:
     networks:
       - app-net
     volumes:
-      - ./data/ntfy:/var/lib/ntfy
+      # Absolute bind (see app service note).
+      - ${HOST_DEPLOY_PATH}/data/ntfy:/var/lib/ntfy
       # Absolute host path (same pattern as sandbox-watchdog): the deploy
       # webhook keeps $HOST_DEPLOY_PATH a live git checkout, so the committed
       # config is always present there. A relative `./deploy/ntfy.yml` bind is
