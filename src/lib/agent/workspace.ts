@@ -16,11 +16,79 @@
  */
 
 import { mkdir, rm, readdir, stat, copyFile } from "node:fs/promises";
+import { realpathSync, existsSync } from "node:fs";
 import path from "node:path";
 
 import { env } from "@/lib/env";
 
 const WORKSPACE_ROOT = path.resolve(process.cwd(), env.AGENT_WORKSPACE_DIR);
+// Resolve the workspace root's real path once (symlinks on the root itself are
+// not part of any session's escape vector) so per-session containment checks
+// compare realpath-to-realpath.
+const WORKSPACE_ROOT_REAL = realpathSafeRoot(WORKSPACE_ROOT);
+
+function realpathSafeRoot(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
+}
+
+/**
+ * Resolve a session-relative path and verify the REAL path (following any
+ * symlinks) stays inside that session's workspace. A symlink created inside the
+ * session workspace pointing elsewhere (e.g. at another session's dir or a host
+ * file) would otherwise be followed by host-side reads (notably `send_email`
+ * attachment reads), breaking per-session isolation.
+ *
+ * For paths whose final components don't exist yet (uploads/writes), walk up to
+ * the nearest existing ancestor, realpath that, and re-append the missing tail
+ * before re-checking containment.
+ */
+function resolveWithinWorkspace(sessionId: string, filePath: string): string {
+  const ws = getHostWorkspacePath(sessionId);
+  const resolved = path.resolve(ws, filePath);
+
+  // First a cheap lexical check (rejects obvious `..` escapes early).
+  const normalizedWs = WORKSPACE_ROOT_REAL.split(path.sep).join("/").replace(/\/$/, "");
+  const normalizedResolved = resolved.split(path.sep).join("/");
+  if (
+    !normalizedResolved.startsWith(normalizedWs + "/") &&
+    normalizedResolved !== normalizedWs
+  ) {
+    throw new Error("Path traversal detected");
+  }
+
+  // Then a realpath check so symlinks can't escape. Walk up to the nearest
+  // existing ancestor (handles not-yet-created upload files).
+  let ancestor = resolved;
+  while (!existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  let real: string;
+  try {
+    real = ancestor === resolved ? realpathSync(resolved) : realpathSync(ancestor);
+  } catch {
+    // Nothing existing to follow (entire branch missing) — the lexical check
+    // above is the only gate, which is fine for purely not-yet-created paths.
+    return resolved;
+  }
+  if (ancestor !== resolved) {
+    real = path.join(real, path.relative(ancestor, resolved));
+  }
+
+  const normalizedReal = real.split(path.sep).join("/");
+  if (
+    !normalizedReal.startsWith(normalizedWs + "/") &&
+    normalizedReal !== normalizedWs
+  ) {
+    throw new Error("Path traversal detected");
+  }
+  return resolved;
+}
 
 /**
  * Return the absolute host path for a session workspace.
@@ -92,15 +160,7 @@ export async function listHostWorkspaceFiles(
   }>
 > {
   const ws = getHostWorkspacePath(sessionId);
-  const resolved = path.resolve(ws, subPath === "/" ? "." : subPath);
-  const normalizedWs = ws.split(path.sep).join("/").replace(/\/$/, "");
-  const normalizedResolved = resolved.split(path.sep).join("/");
-  if (
-    !normalizedResolved.startsWith(normalizedWs + "/") &&
-    normalizedResolved !== normalizedWs
-  ) {
-    throw new Error("Path traversal detected");
-  }
+  const resolved = resolveWithinWorkspace(sessionId, subPath === "/" ? "." : subPath);
   const target = resolved;
 
   const entries = await readdir(target, { withFileTypes: true }).catch(() => []);
@@ -153,17 +213,7 @@ export async function copyFileToWorkspaceUpload(
  * Useful for direct reads when the sandbox is unreachable.
  */
 export function resolveHostWorkspaceFile(sessionId: string, filePath: string): string {
-  const ws = getHostWorkspacePath(sessionId);
-  const resolved = path.resolve(ws, filePath);
-  const normalizedWs = ws.split(path.sep).join("/").replace(/\/$/, "");
-  const normalizedResolved = resolved.split(path.sep).join("/");
-  if (
-    !normalizedResolved.startsWith(normalizedWs + "/") &&
-    normalizedResolved !== normalizedWs
-  ) {
-    throw new Error("Path traversal detected");
-  }
-  return resolved;
+  return resolveWithinWorkspace(sessionId, filePath);
 }
 
 function guessMimeType(fileName: string): string | null {

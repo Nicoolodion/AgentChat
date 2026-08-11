@@ -150,25 +150,42 @@ async function maybePush(input: NotifyInput): Promise<boolean> {
     if (seenTopics.has(t.ntfyTopic)) continue;
     seenTopics.add(t.ntfyTopic);
     try {
-      const res = await fetch(`${base}/${t.ntfyTopic}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Title": title,
-          ...(t.ntfyAuth ? { Authorization: `Bearer ${t.ntfyAuth}` } : {}),
-          ...(env.NTFY_DEFAULT_AUTH && !t.ntfyAuth
-            ? { Authorization: `Bearer ${env.NTFY_DEFAULT_AUTH}` }
-            : {}),
-        },
-        body: JSON.stringify({
-          taskId: input.taskId,
-          chatId: input.chatId,
-          kind: "done",
-          title,
-          body,
-        }),
-      });
-      if (res.ok) anyOk = true;
+      // Inline retry with exponential backoff (500ms / 1s / 2s) so a single
+      // ntfy network blip does not permanently drop the completion push.
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const res = await fetch(`${base}/${t.ntfyTopic}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Title": title,
+              ...(t.ntfyAuth ? { Authorization: `Bearer ${t.ntfyAuth}` } : {}),
+              ...(env.NTFY_DEFAULT_AUTH && !t.ntfyAuth
+                ? { Authorization: `Bearer ${env.NTFY_DEFAULT_AUTH}` }
+                : {}),
+            },
+            body: JSON.stringify({
+              taskId: input.taskId,
+              chatId: input.chatId,
+              kind: "done",
+              title,
+              body,
+            }),
+          });
+          if (res.ok) {
+            anyOk = true;
+            break;
+          }
+        } catch (err) {
+          if (attempt === maxAttempts) {
+            console.error("[Notify ntfy push error]", t.ntfyTopic, err);
+          }
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
+        }
+      }
     } catch (err) {
       console.error("[Notify ntfy push error]", t.ntfyTopic, err);
     }

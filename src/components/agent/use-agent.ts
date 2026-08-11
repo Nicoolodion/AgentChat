@@ -12,6 +12,21 @@ export type TerminalEntry =
   | { type: "error"; message: string; timestamp: number }
   | { type: "step"; text: string; timestamp: number };
 
+// Bound total terminal entries to keep memory/DOM bounded on long runs that
+// emit many status/tool events.
+const MAX_TERMINAL_ENTRIES = 500;
+
+function withEntryCap(entries: TerminalEntry[]): TerminalEntry[] {
+  if (entries.length > MAX_TERMINAL_ENTRIES) {
+    return entries.slice(entries.length - MAX_TERMINAL_ENTRIES);
+  }
+  return entries;
+}
+
+function appendCapped(entries: TerminalEntry[], entry: TerminalEntry): TerminalEntry[] {
+  return withEntryCap([...entries, entry]);
+}
+
 export type AgentUIState = {
   agentSession: AgentSession | null;
   isAgentMode: boolean;
@@ -105,7 +120,7 @@ export function useAgent(chatId: string | undefined) {
   const closeSidebar = useCallback(() => setState((s) => ({ ...s, sidebarOpen: false })), []);
 
   const addTerminalEntry = useCallback((entry: TerminalEntry) => {
-    setState((s) => ({ ...s, terminalEntries: [...s.terminalEntries, entry] }));
+    setState((s) => ({ ...s, terminalEntries: appendCapped(s.terminalEntries, entry) }));
   }, []);
 
   const clearTerminal = useCallback(() => {
@@ -619,10 +634,10 @@ function handleSseEvent(
       setState((s) => ({
         ...s,
         isExecuting: ["thinking", "executing"].includes(status),
-        terminalEntries: [
-          ...s.terminalEntries,
-          { type: "status", message: step || status, timestamp: now },
-        ],
+        terminalEntries: appendCapped(
+          s.terminalEntries,
+          { type: "status", message: step || status, timestamp: now }
+        ),
       }));
       break;
     }
@@ -630,32 +645,34 @@ function handleSseEvent(
       const typed = data as { toolCallId?: string; toolName?: string; arguments?: Record<string, unknown> };
       setState((s) => ({
         ...s,
-        terminalEntries: [
-          ...s.terminalEntries,
-          {
-            type: "tool_start",
-            toolName: typed.toolName ?? "unknown",
-            arguments: typed.arguments ?? {},
-            timestamp: now,
-          },
-        ],
+        terminalEntries: appendCapped(s.terminalEntries, {
+          type: "tool_start",
+          toolName: typed.toolName ?? "unknown",
+          arguments: typed.arguments ?? {},
+          timestamp: now,
+        }),
       }));
       break;
     }
     case "tool_output": {
       const typed = data as { toolCallId?: string; output?: string };
-      setState((s) => ({
-        ...s,
-        terminalEntries: [
-          ...s.terminalEntries,
-          {
-            type: "tool_output",
-            toolCallId: typed.toolCallId ?? "",
-            output: typed.output ?? "",
-            timestamp: now,
-          },
-        ],
-      }));
+      const toolCallId = typed.toolCallId ?? "";
+      const output = typed.output ?? "";
+      setState((s) => {
+        const entries = [...s.terminalEntries];
+        // Append this chunk to the most recent tool_output entry for the same
+        // tool call, keeping one entry (and one <pre>) per tool call instead of
+        // one entry/DOM node per chunk.
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const prev = entries[i];
+          if (prev.type === "tool_output" && prev.toolCallId === toolCallId) {
+            entries[i] = { ...prev, output: prev.output + output };
+            return { ...s, terminalEntries: withEntryCap(entries) };
+          }
+        }
+        entries.push({ type: "tool_output", toolCallId, output, timestamp: now });
+        return { ...s, terminalEntries: withEntryCap(entries) };
+      });
       break;
     }
     case "tool_done": {
@@ -669,29 +686,23 @@ function handleSseEvent(
       if (!typed.ok && typed.error) {
         setState((s) => ({
           ...s,
-          terminalEntries: [
-            ...s.terminalEntries,
-            {
-              type: "error",
-              message: `${typed.toolName} failed: ${typed.error}`,
-              timestamp: now,
-            },
-          ],
+          terminalEntries: appendCapped(s.terminalEntries, {
+            type: "error",
+            message: `${typed.toolName} failed: ${typed.error}`,
+            timestamp: now,
+          }),
         }));
       } else {
         setState((s) => ({
           ...s,
-          terminalEntries: [
-            ...s.terminalEntries,
-            {
-              type: "tool_done",
-              toolCallId: typed.toolCallId ?? "",
-              toolName: typed.toolName ?? "",
-              ok: typed.ok ?? false,
-              durationMs: typed.durationMs ?? 0,
-              timestamp: now,
-            },
-          ],
+          terminalEntries: appendCapped(s.terminalEntries, {
+            type: "tool_done",
+            toolCallId: typed.toolCallId ?? "",
+            toolName: typed.toolName ?? "",
+            ok: typed.ok ?? false,
+            durationMs: typed.durationMs ?? 0,
+            timestamp: now,
+          }),
         }));
       }
       break;

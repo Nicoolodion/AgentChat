@@ -58,20 +58,32 @@ export async function sendMail(input: SendMailInput): Promise<SendMailResult> {
     extraHeaders["References"] = input.references.join(" ");
   }
 
-  try {
-    const info = await getTransporter().sendMail({
-      from: env.MAIL_FROM,
-      to: input.to,
-      subject: input.subject,
-      text: input.text,
-      html: input.html,
-      attachments: input.attachments,
-      headers: extraHeaders,
-    });
-    return { ok: true, messageId: info.messageId };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[Mailer sendMail error]", msg);
-    return { ok: false, error: msg };
+  // Inline retry with exponential backoff (500ms / 1s / 2s) so a transient
+  // SMTP blip does not silently drop a completion/verification email. We only
+  // give up (and return ok:false) after every attempt fails.
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const info = await getTransporter().sendMail({
+        from: env.MAIL_FROM,
+        to: input.to,
+        subject: input.subject,
+        text: input.text,
+        html: input.html,
+        attachments: input.attachments,
+        headers: extraHeaders,
+      });
+      return { ok: true, messageId: info.messageId };
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
+        continue;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[Mailer sendMail error]", msg);
+      return { ok: false, error: msg };
+    }
   }
+  // Unreachable; kept so the return type is exhaustive.
+  return { ok: false, error: "SMTP send failed" };
 }

@@ -19,7 +19,7 @@
  * previous implementation did.
  */
 
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -56,10 +56,37 @@ type Props = {
   isStreaming: boolean;
 };
 
-export function MessageTimeline({ message, toolOutputs, toolArguments, isStreaming }: Props) {
+const EMPTY_OUTPUTS: ToolOutputEntry[] = [];
+
+/**
+ * Reduce the parent-supplied (global, flattened) toolOutputs to only the
+ * entries belonging to THIS message's tool calls. A message's timeline can
+ * only ever be affected by its own outputs, so scoping here lets the steps
+ * memo below ignore `tool_output` chunks for other messages.
+ */
+export function filterOutputsForMessage(
+  message: ChatMessage,
+  toolOutputs: ToolOutputEntry[],
+): ToolOutputEntry[] {
+  if (!toolOutputs || toolOutputs.length === 0) return EMPTY_OUTPUTS;
+  const ids = new Set((message.toolCalls ?? []).map((tc) => tc.toolCallId));
+  if (ids.size === 0) return EMPTY_OUTPUTS;
+  return toolOutputs.filter((o) => ids.has(o.toolCallId));
+}
+
+export const MessageTimeline = memo(function MessageTimeline({
+  message,
+  toolOutputs,
+  toolArguments,
+  isStreaming,
+}: Props) {
+  const messageOutputs = useMemo(
+    () => filterOutputsForMessage(message, toolOutputs),
+    [message, toolOutputs],
+  );
   const steps = useMemo(
-    () => buildSteps(message, toolOutputs, toolArguments),
-    [message, toolOutputs, toolArguments],
+    () => buildSteps(message, messageOutputs, toolArguments),
+    [message, messageOutputs, toolArguments],
   );
   return (
     <div className="relative pl-7">
@@ -99,7 +126,7 @@ export function MessageTimeline({ message, toolOutputs, toolArguments, isStreami
       </ol>
     </div>
   );
-}
+});
 
 function StepDot({ step }: { step: TimelineStep }) {
   if (step.kind === "reasoning") {

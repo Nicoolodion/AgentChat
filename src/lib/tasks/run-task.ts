@@ -74,7 +74,21 @@ export async function runTask(taskId: string): Promise<void> {
     return;
   }
 
-  if (agentSignals.has(session.id)) return;
+  if (agentSignals.has(session.id)) {
+    // The session is already executing another run for this chat (e.g. the
+    // user sent an email reply while a prior task was still running). Mark the
+    // task so it is not silently stranded in `queued` forever — and do NOT call
+    // runAgentExecution again (that would double-run).
+    await prisma.mobileTask.update({
+      where: { id: taskId },
+      data: {
+        status: "error",
+        errorMessage: "session already active",
+        completedAt: new Date(),
+      },
+    });
+    return;
+  }
 
   // Reload the userKey. The MobileTask row carries userId; the caller is
   // responsible for having passed a valid userKey. For the email-inbound path
@@ -83,41 +97,44 @@ export async function runTask(taskId: string): Promise<void> {
   // produces the userKey. We resolve it lazily here via a registry hook set
   // by the route that enqueues the task, so the key never serializes.
 
-  const userKey = await resolveUserKey(task.userId);
-  if (!userKey) {
-    await prisma.mobileTask.update({
-      where: { id: taskId },
-      data: { status: "error", errorMessage: "Could not resolve userKey", completedAt: new Date() },
-    });
-    return;
-  }
-
-  const prompt = decryptString(task.prompt, userKey);
-
-  const claimed = await prisma.mobileTask.updateMany({
-    where: { id: taskId, status: "queued" },
-    data: { status: "running", startedAt: new Date() },
-  });
-  if (claimed.count === 0) return;
-
-  await appendMessageToChat({
-    chatId: session.chatId,
-    role: "user",
-    content: prompt,
-    userKey,
-  });
-
-  const priorConversation = await getConversationForModel({
-    userId: task.userId,
-    chatId: session.chatId,
-    userKey,
-    maxMessages: 30,
-  });
-
-  const ac = new AbortController();
-  agentSignals.set(session.id, ac);
-
   try {
+    // The opening try wraps key resolution + prompt decryption too, so any
+    // failure below marks the task `error` (with an errorMessage) and clears
+    // the signal in the `finally`, instead of being stranded in `queued`.
+    const userKey = await resolveUserKey(task.userId);
+    if (!userKey) {
+      await prisma.mobileTask.update({
+        where: { id: taskId },
+        data: { status: "error", errorMessage: "Could not resolve userKey", completedAt: new Date() },
+      });
+      return;
+    }
+
+    const prompt = decryptString(task.prompt, userKey);
+
+    const claimed = await prisma.mobileTask.updateMany({
+      where: { id: taskId, status: "queued" },
+      data: { status: "running", startedAt: new Date() },
+    });
+    if (claimed.count === 0) return;
+
+    await appendMessageToChat({
+      chatId: session.chatId,
+      role: "user",
+      content: prompt,
+      userKey,
+    });
+
+    const priorConversation = await getConversationForModel({
+      userId: task.userId,
+      chatId: session.chatId,
+      userKey,
+      maxMessages: 30,
+    });
+
+    const ac = new AbortController();
+    agentSignals.set(session.id, ac);
+
     const completion = await runAgentExecution({
       sessionId: session.id,
       userMessage: prompt,

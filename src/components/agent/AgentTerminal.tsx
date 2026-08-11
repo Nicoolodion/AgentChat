@@ -125,7 +125,12 @@ export function AgentTerminal({
       }
       if (entry.type === "tool_output") {
         if (currentGroup) {
-          currentGroup.outputs.push(entry);
+          const last = currentGroup.outputs[currentGroup.outputs.length - 1];
+          if (last && last.toolCallId === entry.toolCallId) {
+            last.output += entry.output;
+          } else {
+            currentGroup.outputs.push(entry);
+          }
         } else {
           // orphan output
           groups.push({ key: `output-${entry.timestamp}`, outputs: [entry] });

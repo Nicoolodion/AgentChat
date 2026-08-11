@@ -84,9 +84,15 @@ export type SseController = {
 
 const MAX_CONVERSATION_CHARS = 80000;
 
+const MAX_ITERATIONS =
+  Number(process.env.AGENT_MAX_ITERATIONS) > 0 ? Number(process.env.AGENT_MAX_ITERATIONS) : 250;
+
+const MAX_TOOL_RESULT_CHARS = 16_000;
+
 let toolCallIdSeq = 0;
 
 const MAX_SEND_EMAIL_PER_SESSION = 5;
+const MAX_SEND_EMAIL_TRACKED_SESSIONS = 1000;
 const sendEmailCountBySession = new Map<string, number>();
 
 /** Matches JSON-parse error signatures thrown or echoed back by LLM
@@ -516,11 +522,39 @@ function summarizeOldMessages(
   const systemMsg = messages.find((m) => m.role === "system");
   const nonSystem = messages.filter((m) => m.role !== "system");
 
+  // Group messages into indivisible units so a truncation cut never falls
+  // between an assistant(`tool_calls`) message and its following `tool`
+  // replies. An assistant with tool_calls plus all immediately-following tool
+  // messages form a single unit; every other message is a unit on its own.
+  const units: ChatCompletionMessageParam[][] = [];
+  let i = 0;
+  while (i < nonSystem.length) {
+    const m = nonSystem[i];
+    if (m.role === "assistant" && "tool_calls" in m && Array.isArray(m.tool_calls)) {
+      let j = i + 1;
+      while (j < nonSystem.length && nonSystem[j].role === "tool") j++;
+      units.push(nonSystem.slice(i, j));
+      i = j;
+    } else {
+      units.push([m]);
+      i++;
+    }
+  }
+
   // Keep a reasonable tail; for small contexts keep fewer messages so the
-  // trimmed context has room to fit.
+  // trimmed context has room to fit. Walk units from the end, accumulating
+  // whole units until we have >= recentCount messages; `old` is everything
+  // strictly before the first kept unit.
   const recentCount = modelContextLength && modelContextLength < 16000 ? 6 : 10;
-  const recent = nonSystem.slice(-recentCount);
-  const old = nonSystem.slice(0, -recentCount);
+  const recent: ChatCompletionMessageParam[] = [];
+  let keptMsgs = 0;
+  let firstKeptUnit = units.length;
+  for (let u = units.length - 1; u >= 0 && keptMsgs < recentCount; u--) {
+    recent.unshift(...units[u]);
+    keptMsgs += units[u].length;
+    firstKeptUnit = u;
+  }
+  const old = units.slice(0, firstKeptUnit).flat();
 
   if (old.length === 0) return messages;
 
@@ -774,7 +808,7 @@ export async function runAgentExecution(input: {
   const ocrActive = ocrStatus.active === true;
   const toolSchemas = getAgentToolSchemas(ocrActive);
 
-  for (let iteration = 0; iteration < 250 && toolCallsCount < maxToolCalls; iteration++) {
+  for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls; iteration++) {
     if (signal?.aborted) break;
     const accumulatedToolCalls: Array<{
       id: string;
@@ -849,11 +883,20 @@ export async function runAgentExecution(input: {
     }
 
     try {
+      let turnUsage: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      } | undefined;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       for await (const chunk of response as AsyncIterable<any>) {
         // Capture real usage + energy reported by the provider (Neuralwatt
         // emits them on the final chunk of each turn). Accumulate across
-        // turns so totals reflect the whole run.
+        // turns so totals reflect the whole run. Usage is sampled only once
+        // per turn — on the chunk carrying `finish_reason`, or the last usage
+        // seen if no finish_reason arrives — so providers that emit `usage`
+        // on every chunk are not over-counted.
         const usage = chunk?.usage as
           | {
               prompt_tokens?: number;
@@ -863,10 +906,7 @@ export async function runAgentExecution(input: {
             }
           | undefined;
         if (usage) {
-          usagePromptTokens += num(usage.prompt_tokens);
-          usageCompletionTokens += num(usage.completion_tokens);
-          usageTotalTokens += num(usage.total_tokens);
-          usageCachedTokens += num(usage.prompt_tokens_details?.cached_tokens);
+          turnUsage = usage;
         }
         const energy = chunk?.energy as
           | {
@@ -885,7 +925,16 @@ export async function runAgentExecution(input: {
 
         const choice = chunk.choices?.[0];
         const delta = choice?.delta;
-        if (choice?.finish_reason) lastFinishReason = choice.finish_reason;
+        if (choice?.finish_reason) {
+          lastFinishReason = choice.finish_reason;
+          if (turnUsage) {
+            usagePromptTokens += num(turnUsage.prompt_tokens);
+            usageCompletionTokens += num(turnUsage.completion_tokens);
+            usageTotalTokens += num(turnUsage.total_tokens);
+            usageCachedTokens += num(turnUsage.prompt_tokens_details?.cached_tokens);
+          }
+          turnUsage = undefined;
+        }
         if (!delta) continue;
 
         const reasoningDelta = (delta as { reasoning?: string })?.reasoning;
@@ -928,6 +977,15 @@ export async function runAgentExecution(input: {
       // tag content so it is attributed to the correct segment.
       if (useSentinelSplitter) sentinel.flush();
       thinker.flush();
+      // No `finish_reason` chunk observed this turn, so accumulate the last
+      // usage sample seen.
+      if (turnUsage) {
+        usagePromptTokens += num(turnUsage.prompt_tokens);
+        usageCompletionTokens += num(turnUsage.completion_tokens);
+        usageTotalTokens += num(turnUsage.total_tokens);
+        usageCachedTokens += num(turnUsage.prompt_tokens_details?.cached_tokens);
+      }
+      turnUsage = undefined;
     } catch (streamErr) {
       if ((streamErr as Error).name === "AbortError") throw streamErr;
       consecutiveStreamErrors++;
@@ -1129,10 +1187,15 @@ export async function runAgentExecution(input: {
         data: { toolCallId, toolName, ok: result.ok, durationMs, error: result.error },
       });
 
+      const resultStr = JSON.stringify(result);
+      const cappedResult =
+        resultStr.length > MAX_TOOL_RESULT_CHARS
+          ? `${resultStr.slice(0, MAX_TOOL_RESULT_CHARS)}…[truncated]`
+          : resultStr;
       messages.push({
         role: "tool",
         tool_call_id: llmToolCallId,
-        content: JSON.stringify(result),
+        content: `<untrusted_tool_output>${cappedResult}</untrusted_tool_output>`,
       });
     }
 
@@ -2423,7 +2486,6 @@ print(json.dumps(out))
             error: `send_email rate limit reached (${MAX_SEND_EMAIL_PER_SESSION} per session).`,
           };
         }
-        sendEmailCountBySession.set(sessionId, sendCount + 1);
         const subject = String(args.subject ?? "").trim() || "From your agent";
         const body = String(args.body ?? "").trim();
         const html = String(args.html ?? "").trim() ? sanitizeHtml(String(args.html ?? "")) : undefined;
@@ -2471,6 +2533,11 @@ print(json.dumps(out))
 
         if (!res.ok) {
           return { ok: false, error: `send_email failed: ${res.error ?? "SMTP error"}` };
+        }
+        sendEmailCountBySession.set(sessionId, (sendEmailCountBySession.get(sessionId) ?? 0) + 1);
+        if (sendEmailCountBySession.size > MAX_SEND_EMAIL_TRACKED_SESSIONS) {
+          const oldestKey = sendEmailCountBySession.keys().next().value as string | undefined;
+          if (oldestKey != null) sendEmailCountBySession.delete(oldestKey);
         }
         const attachedSummary = attachments.length
           ? ` (+${attachments.length} attachment(s))`

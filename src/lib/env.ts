@@ -13,17 +13,28 @@ const KNOWN_BAD_KEYS = new Set([
   "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
 ]);
 
-const base64KeySchema = z.string().refine((val) => {
-  if (KNOWN_BAD_KEYS.has(val)) {
-    return false;
-  }
-  try {
-    const decoded = Buffer.from(val, "base64");
-    return decoded.length === 32;
-  } catch {
-    return false;
-  }
-}, "Encryption key must be a valid base64-encoded 32-byte key (not the default)");
+const isProduction = process.env.NODE_ENV === "production";
+
+const encryptionKeySchema = (devDefault: string) => {
+  const base = z.string().refine((val) => {
+    if (KNOWN_BAD_KEYS.has(val)) {
+      return false;
+    }
+    try {
+      const decoded = Buffer.from(val, "base64");
+      return decoded.length === 32;
+    } catch {
+      return false;
+    }
+  }, "Encryption key must be a valid base64-encoded 32-byte key (not the default)");
+
+  // In production the key MUST be provided and MUST NOT be a known-bad default.
+  // The refine above runs on the resolved value (including this default), so a
+  // dev fallback is rejected if it is on the bad list — and in production there
+  // is no default at all, so a missing key fails fast at boot instead of
+  // silently encrypting everything under a public key.
+  return isProduction ? base : base.default(devDefault);
+};
 
 const envSchema = z.object({
   DATABASE_URL: z.string().default("file:./prisma/dev.db"),
@@ -38,10 +49,10 @@ const envSchema = z.object({
   COOKIE_NAME: z.string().default("chatinterface_session"),
   COOKIE_SECURE: boolLike.optional(),
   SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
-  APP_ENCRYPTION_KEY: base64KeySchema.default(
+  APP_ENCRYPTION_KEY: encryptionKeySchema(
     "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
   ),
-  SESSION_ENCRYPTION_KEY: base64KeySchema.default(
+  SESSION_ENCRYPTION_KEY: encryptionKeySchema(
     "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
   ),
   GUEST_USERNAME: z.string().default("local-user"),

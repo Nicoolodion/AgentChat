@@ -74,9 +74,11 @@ export function AgentFileExplorer({
     if (sessionId) {
       loadFiles(currentPath); // eslint-disable-line react-hooks/set-state-in-effect
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, currentPath, loadFiles]);
 
+  // Only toggle the expand/collapse state here; directory listing is loaded
+  // exclusively by the [currentPath] effect above, so navigating a directory
+  // does not double-fetch.
   function toggleExpand(path: string) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -84,10 +86,6 @@ export function AgentFileExplorer({
       else next.add(path);
       return next;
     });
-    // auto-load children when expanding
-    if (!expanded.has(path)) {
-      void loadFiles(path);
-    }
   }
 
   function getIcon(file: SandboxFileInfo, isOpen?: boolean) {

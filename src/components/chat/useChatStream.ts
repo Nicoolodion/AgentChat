@@ -94,6 +94,9 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   const [error, setError] = useState<string | null>(null);
   const sendAbortRef = useRef<AbortController | null>(null);
   const restoreAbortRef = useRef<AbortController | null>(null);
+  // `sending` as a ref so `send`'s guard doesn't list it in the useCallback dep
+  // array (which would churn the callback identity on every stream transition).
+  const sendingRef = useRef(false);
   const lastSyncedChatIdRef = useRef<string | null>(null);
   // The chat id an in-flight send is streaming against. Lets the resync
   // effect abort only sends that belong to a *different* chat than the one we
@@ -180,10 +183,15 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     });
   }, []);
 
+  // Keep sendingRef in sync with the `sending` state (used by send's guard).
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
+
   // ── Send a new message ────────────────────────────────────────────────────
   const send = useCallback(
     async ({ text, attachments, reasoningEffort, chatIdOverride }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string }) => {
-      if (sending) return;
+      if (sendingRef.current) return;
       const targetChatId = chatIdOverride ?? chat.id;
       const content = text.trim() || "Please analyze the attached files.";
       const atts = [...attachments];
@@ -436,18 +444,23 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         // event arrived) — there's nothing to re-attach to. Show the error
         // and clean up the optimistic messages.
         setError(err instanceof Error ? err.message : "Stream failed");
-        setMessages((current) => current.filter((m) => !m.id.startsWith("temp-")));
+        setMessages((current) =>
+          current.filter((m) => !m.id.startsWith("temp-") && !m.id.startsWith("user-temp-")),
+        );
       } finally {
         setSending(false);
         sendTargetChatIdRef.current = null;
         activeSessionIdRef.current = null;
+        // Release the controller now that the send has finished (success or
+        // failure) so we don't retain a dead AbortController per send.
+        sendAbortRef.current = null;
       }
     },
     // restore is defined below this useCallback; referencing it directly in
     // the deps array would hit the temporal dead zone. It's accessed at call
     // time via restoreRef so the deps can stay stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chat.id, agentEnabled, sending, onTitleUpdate, onChatsRefresh],
+    [chat.id, agentEnabled, onTitleUpdate, onChatsRefresh],
   );
 
   // ── Continue generating (truncated response) ──────────────────────────────
@@ -573,6 +586,10 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     const appendOutput = (entry: ToolOutputEntry) => {
       setToolOutputs((prev) => {
         const list = prev[entry.toolCallId] ?? [];
+        // Reconnect retries replay the same persisted tool output, so skip an
+        // entry whose exact output we've already appended for this tool call —
+        // otherwise a flaky connection concatenates the output N times.
+        if (list.some((e) => e.output === entry.output)) return prev;
         return { ...prev, [entry.toolCallId]: [...list, entry] };
       });
     };

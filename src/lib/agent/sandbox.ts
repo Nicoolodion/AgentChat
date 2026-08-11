@@ -14,6 +14,12 @@ const SANDBOX_BASE_URL =
 
 const DEFAULT_TIMEOUT = 30_000;
 
+// Client-side cap on a single sandbox HTTP response body. Guards against
+// arbitrarily large `file_read`/`docx_read` payloads (or a misbehaving sandbox)
+// that would blow up app-process memory / model context. The sandbox side is
+// not capped, so we enforce it here before buffering and defensively after.
+const MAX_SANDBOX_RESPONSE_BYTES = 50 * 1024 * 1024;
+
 // ── Low-level helpers ────────────────────────────────────────────────────────
 
 async function sandboxFetch<T = unknown>(
@@ -37,12 +43,36 @@ async function sandboxFetch<T = unknown>(
     });
     clearTimeout(timer);
 
+    // Reject oversized responses up front via Content-Length (when present) so
+    // we never buffer a giant body that the sandbox isn't itself capping.
+    const contentLengthHeader = res.headers.get("content-length");
+    if (contentLengthHeader) {
+      const contentLength = Number(contentLengthHeader);
+      if (
+        Number.isFinite(contentLength) &&
+        contentLength > MAX_SANDBOX_RESPONSE_BYTES
+      ) {
+        throw new SandboxError(
+          `sandbox response from ${path} exceeds the ${MAX_SANDBOX_RESPONSE_BYTES}-byte cap (Content-Length: ${contentLengthHeader})`,
+          502,
+        );
+      }
+    }
+
     // Always read the raw body so the real failure cause (an HTML 500 crash
     // page, a reverse-proxy error envelope, an empty body, a partial HTML
     // document) is surfaced to the model and operator instead of being
     // discarded behind an opaque "non-JSON response" literal. This is the
     // shared path for every sandbox tool, so every tool benefits.
-    const rawText = await res.text();
+    let rawText = await res.text();
+
+    // Defensive cap: if the buffered body still exceeds the cap (e.g.
+    // Content-Length was absent or the server lied), truncate so we never feed
+    // more than the cap into parsing / the model feed.
+    const truncated = rawText.length > MAX_SANDBOX_RESPONSE_BYTES;
+    if (truncated) {
+      rawText = rawText.slice(0, MAX_SANDBOX_RESPONSE_BYTES);
+    }
 
     let body: Record<string, unknown>;
     if (rawText.trim().length > 0) {
@@ -74,6 +104,10 @@ async function sandboxFetch<T = unknown>(
       const msg =
         (body as { error?: string }).error ?? `sandbox ${res.status}`;
       throw new SandboxError(msg, res.status);
+    }
+
+    if (truncated && typeof body === "object" && body !== null && !Array.isArray(body)) {
+      (body as Record<string, unknown>)["truncated"] = true;
     }
 
     return body as T;

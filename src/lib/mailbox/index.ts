@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
 import { mailInboundEnabled } from "@/lib/feature-flags";
@@ -148,17 +150,17 @@ export async function pollInbox(): Promise<number> {
           const email = inbound!;
 
           try {
-            // messageId dedup: skip messages already turned into a MobileTask
-            // so restarts / re-deliveries don't spawn duplicate tasks.
-            if (email.messageId) {
-              const existing = await prisma.mobileTask.findFirst({
-                where: { emailMessageId: email.messageId },
-                select: { id: true },
-              });
-              if (existing) {
-                if (msg.uid && msg.uid > lastSeenUid) lastSeenUid = msg.uid;
-                continue;
-              }
+            // dedup on the emailMessageId when present, otherwise fall back to a
+            // content hash so messages without a Message-ID are also idempotent
+            // across restarts / re-deliveries (no duplicate task launches).
+            const dedupKey = email.messageId ?? contentDedupKey(email);
+            const existing = await prisma.mobileTask.findFirst({
+              where: { emailMessageId: dedupKey },
+              select: { id: true },
+            });
+            if (existing) {
+              if (msg.uid && msg.uid > lastSeenUid) lastSeenUid = msg.uid;
+              continue;
             }
             await processInboundEmail(email);
             processed++;
@@ -260,7 +262,7 @@ export async function processInboundEmail(email: InboundEmail): Promise<void> {
   await prisma.mobileTask.update({
     where: { id: created.taskId },
     data: {
-      emailMessageId: email.messageId ?? msgId,
+      emailMessageId: email.messageId ?? contentDedupKey(email),
       emailThreadId: email.messageId ?? msgId,
     },
   }).catch((err) => {
@@ -307,18 +309,12 @@ async function handleReply(email: InboundEmail, sender: string, threadKey: strin
   const body = stripQuotedReply(email.text || stripHtml(email.html) || "");
   if (!body.trim()) return;
 
-  // Append the reply as a new user message on the same chat, then enqueue a
-  // continuation task that re-runs the agent with the updated conversation.
-  // We model this as a new MobileTask row linked to the same session/chat so
-  // the completion email continues the same mail thread.
-  const { appendMessageToChat } = await import("@/lib/chat-store");
-  await appendMessageToChat({
-    chatId: task.agentSession.chatId,
-    role: "user",
-    content: body,
-    userKey,
-  });
-
+  // Append the reply as a new user message, then enqueue a continuation task
+  // that re-runs the agent with the updated conversation. We model this as a
+  // new MobileTask row linked to the same session/chat so the completion email
+  // continues the same mail thread. NOTE: runTask is the single owner of the
+  // user-message append (it appends `prompt` itself) — if we also appended
+  // here the reply would be inserted twice into the chat.
   const continuation = await prisma.mobileTask.create({
     data: {
       userId: task.user.id,
@@ -357,6 +353,20 @@ async function sendVerificationChallenge(address: string): Promise<void> {
 function extractTaskIdFromMessageId(id: string): string | null {
   const m = id.match(/<task-([^>@]+)@/i);
   return m ? m[1]! : null;
+}
+
+/**
+ * Content-based dedup key used when a message has no Message-ID. Normalized
+ * sender + subject + first 1KB of body, hashed so it is stable and safe to
+ * store in the same emailMessageId column used for Message-ID dedup.
+ */
+function contentDedupKey(email: InboundEmail): string {
+  const from = (email.from || "").toLowerCase().trim();
+  const subject = (email.subject || "").trim();
+  const body = (email.text || email.html || "").slice(0, 1024);
+  return createHash("sha256")
+    .update(`${from}|${subject}|${body}`)
+    .digest("hex");
 }
 
 function stripHtml(html?: string): string {
