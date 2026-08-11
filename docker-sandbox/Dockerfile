@@ -135,14 +135,14 @@ RUN python -m playwright install --with-deps chromium \
 # engine works even with no network. The cache is copied to /app/models/onnx_cache
 # for the runtime bootstrap to stage into the persistent /models volume.
 RUN HOME=/tmp/build-home python -c "\
-    from paddleocr import PaddleOCR; \
-    PaddleOCR(engine='onnxruntime', \
-              text_detection_model_name='PP-OCRv6_medium_det', \
-              text_recognition_model_name='PP-OCRv6_medium_rec', \
-              use_doc_orientation_classify=False, \
-              use_doc_unwarping=False, \
-              use_textline_orientation=False, \
-              device='cpu')" \
+from paddleocr import PaddleOCR; \
+PaddleOCR(engine='onnxruntime', \
+          text_detection_model_name='PP-OCRv6_medium_det', \
+          text_recognition_model_name='PP-OCRv6_medium_rec', \
+          use_doc_orientation_classify=False, \
+          use_doc_unwarping=False, \
+          use_textline_orientation=False, \
+          device='cpu')" \
     && mkdir -p /app/models/onnx_cache \
     && cp -r /tmp/build-home/.paddlex/official_models/* /app/models/onnx_cache/ \
     && rm -rf /tmp/build-home
