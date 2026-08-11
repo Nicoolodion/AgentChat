@@ -129,12 +129,16 @@ export async function GET(
         const emittedStart = new Set<string>();
         const emittedOutput = new Set<string>();
         const emittedDone = new Set<string>();
-        // High-water mark cursor for incremental polling: we only fetch tools
-        // created after the last-seen timestamp (with id tiebreaker). This turns
-        // the per-poll O(n) re-fetch into O(new) for long sessions.
+        // High-water mark cursor for incremental polling: we only fetch NEW
+        // tools (created after the cursor) plus still-running + pending tools.
+        // This turns the per-poll O(n) re-fetch into O(new+pending) for long
+        // sessions. "Pending" = started but not yet done — a tool that was
+        // `running` during the initial replay then completed before the first
+        // poll MUST be re-fetched so its replay_tool_output/done gets emitted.
         let lastSeenTs = session.createdAt.getTime();
         let lastSeenId = "";
         const seenIds = new Set<string>();
+        const pendingIds = new Set<string>();
 
         const emitTransitions = (list: typeof toolCalls, isReplay = false) => {
           if (isReplay && backpressured()) return;
@@ -164,6 +168,7 @@ export async function GET(
             }
             if (!emittedDone.has(tc.id) && (tc.status === "success" || tc.status === "error")) {
               emittedDone.add(tc.id);
+              pendingIds.delete(tc.id);
               sse(controller, "replay_tool_done", {
                 toolCallId: tc.id,
                 toolName: tc.toolName,
@@ -172,6 +177,10 @@ export async function GET(
                 error: tc.status === "error" ? (tc.error ?? undefined) : undefined,
                 timestamp: (tc.completedAt ?? tc.createdAt).getTime(),
               });
+            } else if (!emittedDone.has(tc.id)) {
+              // Tool started but not done yet → track it so the poll re-fetches
+              // it until it reaches a terminal status.
+              pendingIds.add(tc.id);
             }
           }
           // Advance the incremental cursor.
@@ -209,15 +218,21 @@ export async function GET(
         const poll = async () => {
           if (closed) return;
           try {
-            // Incremental fetch: only tools newer than the cursor (or still
-            // running). Keeps per-poll fetch bounded for long sessions.
+            // Incremental fetch: new tools (createdAt > cursor), still-running
+            // tools, AND pending tools (started but not done — they may have
+            // completed since the initial replay and need their output/done
+            // emitted). The compound index [sessionId, createdAt] covers this.
+            const orClauses: Record<string, unknown>[] = [
+              { createdAt: { gt: new Date(lastSeenTs) } },
+              { status: "running" },
+            ];
+            if (pendingIds.size > 0) {
+              orClauses.push({ id: { in: [...pendingIds] } });
+            }
             const fresh = await prisma.agentToolCall.findMany({
               where: {
                 sessionId,
-                OR: [
-                  { createdAt: { gt: new Date(lastSeenTs) } },
-                  { status: "running" },
-                ],
+                OR: orClauses,
               },
               orderBy: [{ createdAt: "asc" }, { id: "asc" }],
             });
