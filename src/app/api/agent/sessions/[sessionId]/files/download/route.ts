@@ -14,6 +14,7 @@ import {
   sandboxFileRead,
   sandboxFileInfo,
   sandboxFileList,
+  SandboxError,
 } from "@/lib/agent/sandbox";
 import { resolveHostWorkspaceFile, getHostWorkspacePath } from "@/lib/agent/workspace";
 import { readFile, stat, rm } from "node:fs/promises";
@@ -58,9 +59,21 @@ export async function GET(
 
     try {
       return await downloadViaSandbox(sessionId, filePath, isPreview, searchParams);
-    } catch {
-      // Sandbox unreachable (network) or returned an error — fall back to a
-      // direct host read (works for legacy/pre-isolation sessions offline).
+    } catch (err) {
+      // The sandbox was reached and returned an error (or our own response-cap
+      // guard rejected an oversized payload). Surface that — do NOT fall through
+      // to the host read: isolated session workspaces are mode 0700 owned by a
+      // per-session uid, so the host app cannot stat/read them, and the host
+      // path would return a JSON "File not found" 404 that browsers honoring
+      // `download` save as "download.json" (matching the reported bug).
+      if (err instanceof SandboxError) {
+        const code = err.statusCode && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : 500;
+        return jsonError(err.message || "Download failed", code);
+      }
+      // Genuine sandbox-unreachable (network/connection) error — the host
+      // read is the legacy fallback for pre-isolation sessions.
       return await downloadViaHost(sessionId, filePath, isPreview, searchParams);
     }
   } catch (error) {
@@ -81,11 +94,20 @@ async function downloadViaSandbox(
 
   if (info.is_directory) {
     const folderName = filePath.replace(/\/$/, "").split("/").pop() ?? "download";
-    const items = await collectFolder(sessionId, filePath);
+    const { items, skipped } = await collectFolder(sessionId, filePath);
     const JSZip = (await import("jszip")).default;
     const zip = new JSZip();
     for (const item of items) {
       zip.file(item.name, item.data);
+    }
+    // When individual files could not be read (e.g. an oversized upload
+    // attachment that exceeds the sandbox response cap), still ship the zip
+    // and record what was omitted so the user isn't left guessing.
+    if (skipped.length > 0) {
+      const manifest = skipped
+        .map((s) => `${s.path}\t${s.reason}`)
+        .join("\n");
+      zip.file("_SKIPPED_FILES.txt", manifest);
     }
     const binary = await zip.generateAsync({ type: "nodebuffer" });
     return new Response(new Uint8Array(binary), {
@@ -114,26 +136,48 @@ async function downloadViaSandbox(
 async function collectFolder(
   sessionId: string,
   folderRel: string
-): Promise<Array<{ name: string; data: Buffer }>> {
-  const out: Array<{ name: string; data: Buffer }> = [];
+): Promise<{
+  items: Array<{ name: string; data: Buffer }>;
+  skipped: Array<{ path: string; reason: string }>;
+}> {
+  const items: Array<{ name: string; data: Buffer }> = [];
+  const skipped: Array<{ path: string; reason: string }> = [];
 
   async function walk(relToSession: string, relToFolder: string) {
     const dirPath = relToSession === "" ? "/" : relToSession;
-    const entries = await sandboxFileList(sessionId, dirPath);
+    let entries;
+    try {
+      entries = await sandboxFileList(sessionId, dirPath);
+    } catch (e) {
+      skipped.push({ path: relToFolder || "/", reason: errorMessage(e) });
+      return;
+    }
     for (const entry of entries) {
       const childRelToSession = relToSession ? `${relToSession}/${entry.name}` : entry.name;
       const childRelToFolder = relToFolder ? `${relToFolder}/${entry.name}` : entry.name;
       if (entry.is_directory) {
         await walk(childRelToSession, childRelToFolder);
       } else {
-        const r = await sandboxFileRead(sessionId, childRelToSession, "base64");
-        out.push({ name: childRelToFolder, data: Buffer.from(r.content, "base64") });
+        try {
+          const r = await sandboxFileRead(sessionId, childRelToSession, "base64");
+          items.push({ name: childRelToFolder, data: Buffer.from(r.content, "base64") });
+        } catch (e) {
+          // Skip files that can't be read whole (e.g. an oversized
+          // attachment exceeding the sandbox response cap) instead of
+          // aborting the entire folder download.
+          skipped.push({ path: childRelToFolder, reason: errorMessage(e) });
+        }
       }
     }
   }
 
   await walk(folderRel.replace(/^\/+/, ""), "");
-  return out;
+  return { items, skipped };
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
 // ── Host fallback (sandbox offline) ─────────────────────────────────────────

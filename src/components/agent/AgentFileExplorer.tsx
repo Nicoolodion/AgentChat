@@ -161,6 +161,7 @@ export function AgentFileExplorer({
       : currentPath.replace(/\/$/, "").split("/").slice(0, -1).join("/") || "/";
 
   const currentFiles = tree.get(currentPath) ?? [];
+  const loading = loadingPaths.has(currentPath);
 
   // Hide internal/dotfile entries at the workspace root unless "Advanced" is on.
   const visibleFiles =
@@ -188,8 +189,9 @@ export function AgentFileExplorer({
             onClick={() => loadFiles(currentPath)}
             className="rounded p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
             title="Refresh"
+            disabled={loading}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
           </button>
           {currentPath === "/" && (
             <button
@@ -211,11 +213,21 @@ export function AgentFileExplorer({
       </div>
 
       <div className="flex-1 overflow-y-auto px-2 py-2">
-        {visibleFiles.length === 0 && !loadingPaths.has(currentPath) && (
+        {loading && visibleFiles.length === 0 && (
+          <div className="flex h-full items-center justify-center text-slate-500">
+            <RefreshCw className="h-4 w-4 animate-spin" />
+          </div>
+        )}
+
+        {!loading && visibleFiles.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-500">
             <FolderOpen className="h-6 w-6" />
-            <p className="text-xs">Workspace is empty</p>
-            <p className="text-[10px]">Upload files or run the agent to create files</p>
+            <p className="text-xs">
+              {currentPath === "/" ? "Workspace is empty" : "This folder is empty"}
+            </p>
+            {currentPath === "/" && (
+              <p className="text-[10px]">Upload files or run the agent to create files</p>
+            )}
           </div>
         )}
 
