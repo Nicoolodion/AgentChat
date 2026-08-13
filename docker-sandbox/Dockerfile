@@ -32,6 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git wget unzip tar gzip pandoc \
     # poppler-utils: provides pdftoppm for rasterizing PDFs in the OCR tool.
     poppler-utils \
+    # ffmpeg: audio/video demuxing for the faster-whisper speech-to-text engine
+    # (audio_analyze + video_analyze tools). Decodes any container format to
+    # 16kHz mono WAV + extracts evenly-sampled frames for the video tool.
+    ffmpeg \
     # git-lfs: the PP-OCRv6 safetensors weights are shipped via LFS in
     # docker-sandbox/app/models/ (the build host calls `git lfs pull` during
     # checkout). The runtime itself does not need lfs, but installing it here
@@ -115,6 +119,10 @@ RUN pip install --no-cache-dir \
     # paddlepaddle framework needed. `transformers` + `torch` (CPU, above) are
     # kept as a fallback engine (safetensors, fully offline but slow).
     paddleocr transformers onnxruntime \
+    # Speech-to-text engine (audio_analyze + video_analyze tools): faster-whisper
+    # is the optimized CTranslate2 Whisper backend (~4x faster than openai-whisper,
+    # int8 on CPU). No torch dependency — it ships its own ctranslate2 runtime.
+    faster-whisper \
     playwright
 
 # ── Playwright browsers & deps ────────────────────────────────────────────────
@@ -146,6 +154,23 @@ PaddleOCR(engine='onnxruntime', \
     && mkdir -p /app/models/onnx_cache \
     && cp -r /tmp/build-home/.paddlex/official_models/* /app/models/onnx_cache/ \
     && rm -rf /tmp/build-home
+
+# ── Pre-download faster-whisper models (audio/video analysis tools) ───────────
+# faster-whisper downloads Systran/faster-whisper-<size> from HuggingFace on
+# first use to $HF_HOME/hub/. We pre-fetch ONLY the default `small` model
+# (~500MB int8, good quality/speed balance on the 6-core i5-9500T) at build
+# time so the default transcription path never needs network at runtime and the
+# audio/video tools work fully offline. Larger sizes ('medium' for best
+# ordinary quality, 'large-v3') are NOT baked in to keep the image lean — they
+# download once on first request and then persist in the /models volume
+# (HF_HOME=/models/.hf_cache), so the cost is paid a single time.
+RUN HF_HOME=/tmp/build-hf_home HF_HUB_DOWNLOAD_TIMEOUT=60 python -c "\
+from faster_whisper import WhisperModel; \
+WhisperModel('small', device='cpu', compute_type='int8', num_workers=1); \
+print('pre-downloaded faster-whisper small')" \
+    && mkdir -p /app/models/whisper_cache \
+    && cp -r /tmp/build-hf_home/hub/* /app/models/whisper_cache/ \
+    && rm -rf /tmp/build-hf_home
 
 # ── Application code ──────────────────────────────────────────────────────────
 # SECURITY: copied as root:root and made non-writable (dirs 0755, files 0644,

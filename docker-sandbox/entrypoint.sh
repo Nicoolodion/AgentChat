@@ -75,6 +75,26 @@ else
   echo "         Mount a /models volume to enable the PP-OCRv6 OCR engine."
 fi
 
+# ── Whisper engine (faster-whisper, speech-to-text) ─────────────────────────
+# Same pattern as the OCR engine: a detached background process loads the
+# default faster-whisper `small` model (int8/CPU), binds a local HTTP server on
+# 127.0.0.1:$WHISPER_PORT, and writes /models/.whisper-status.json. Backs the
+# agent's audio_analyze + video_analyze tools. The default `small` model is
+# pre-downloaded into /app/models/whisper_cache at build time and staged into
+# the persistent /models/.hf_cache on first boot; other sizes (medium/large)
+# download once on demand and then persist in /models. Shares the /models
+# volume with the OCR engine.
+if [ -w /models ]; then
+  echo ""
+  echo "Starting Whisper engine bootstrap in the background..."
+  echo "  Default model: ${WHISPER_DEFAULT_MODEL:-small}  (server log: /models/whisper-server.log)"
+  WHISPER_FORCE_COLOR=1 setsid python /app/lib/audio.py --bootstrap \
+      < /dev/null &
+else
+  echo "WARNING: /models is not writable — audio/video tools will report deactivated."
+  echo "         Mount a /models volume to enable the faster-whisper engine."
+fi
+
 echo ""
 echo "Starting sandbox API server..."
 echo "  Host: $SANDBOX_HOST"

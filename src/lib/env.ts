@@ -80,6 +80,24 @@ const envSchema = z.object({
   // agent sandbox). When false, the OCR tool is never advertised to the agent
   // (no sandbox probe).
   AGENT_OCR_ENABLED: boolLike.default(true),
+  // Local speech-to-text engine (faster-whisper, CTranslate2 int8/CPU in the
+  // agent sandbox). When false, the audio_analyze + video_analyze tools are
+  // never advertised (no sandbox probe). The video_analyze visual-frame path
+  // still needs the vision model (AGENT_VISION_MODEL / session model).
+  AGENT_AUDIO_ENABLED: boolLike.default(true),
+  // ── video_analyze tunables ───────────────────────────────────────────────
+  // Max clips per single video_analyze call (1-3 recommended; long clips use 1).
+  AGENT_VIDEO_MAX_VIDEOS: z.coerce.number().int().positive().default(3),
+  // Hard cap on sampled frames per video (the sandbox also enforces a cap).
+  AGENT_VIDEO_MAX_FRAMES: z.coerce.number().int().positive().default(40),
+  // Images attached to a single vision-model call. 20 is the max the tool
+  // allows; some providers cap at 4 — the tool auto-falls back to 4/batch on
+  // a failed multi-image call.
+  AGENT_VIDEO_IMAGES_PER_CALL: z.coerce.number().int().positive().default(16),
+  // Concurrency for the per-batch vision calls within one video (batches are
+  // processed sequentially by default so the running-context summary stays
+  // ordered; raise only with a high-throughput vision provider).
+  AGENT_VIDEO_VISION_CONCURRENCY: z.coerce.number().int().positive().default(1),
   SEARXNG_URL: z.string().optional(),
 
   // ── Mobile Task Launcher / Email-reply feature ───────────────────────────
@@ -139,6 +157,11 @@ export const env = envSchema.parse({
   AGENT_VISION_MODEL: process.env.AGENT_VISION_MODEL,
   AGENT_VISION_FALLBACK_MODEL: process.env.AGENT_VISION_FALLBACK_MODEL,
   AGENT_OCR_ENABLED: process.env.AGENT_OCR_ENABLED,
+  AGENT_AUDIO_ENABLED: process.env.AGENT_AUDIO_ENABLED,
+  AGENT_VIDEO_MAX_VIDEOS: process.env.AGENT_VIDEO_MAX_VIDEOS,
+  AGENT_VIDEO_MAX_FRAMES: process.env.AGENT_VIDEO_MAX_FRAMES,
+  AGENT_VIDEO_IMAGES_PER_CALL: process.env.AGENT_VIDEO_IMAGES_PER_CALL,
+  AGENT_VIDEO_VISION_CONCURRENCY: process.env.AGENT_VIDEO_VISION_CONCURRENCY,
   SEARXNG_URL: process.env.SEARXNG_URL,
   MOBILE_TOKEN_TTL_HOURS: process.env.MOBILE_TOKEN_TTL_HOURS,
   TASK_TITLE_MODEL: process.env.TASK_TITLE_MODEL,

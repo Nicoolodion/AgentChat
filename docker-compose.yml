@@ -166,6 +166,21 @@ services:
       - OCR_PORT=8181
       - OCR_PDF_DPI=160
       - OCR_MAX_PAGES=8
+      # Whisper (faster-whisper) engine tuning — CPU-only, same host (i5-9500T,
+      # 6C/6T). int8 is the fastest CPU compute type. `small` (default) is the
+      # good quality/speed balance; the agent can request `medium` for highest
+      # accuracy at ~1-2x realtime (heavier). WHISPER_THREADS matches the cgroup
+      # so CTranslate2's thread pool is aligned with the CPU quota. The two
+      # engines share /models (status files + model caches) and the 6-core host;
+      # they don't normally run concurrently (each serializes its own inference).
+      - WHISPER_DEFAULT_MODEL=small
+      - WHISPER_THREADS=6
+      - WHISPER_PORT=8182
+      - WHISPER_COMPUTE_TYPE=int8
+      - WHISPER_BEAM_SIZE=1
+      # VIDEO_MAX_FRAMES caps how many frames video_analyze samples per clip
+      # (the app also enforces its own cap). 120 frames = ~8 batches of 16.
+      - VIDEO_MAX_FRAMES=120
     logging:
       driver: json-file
       options:
@@ -175,7 +190,11 @@ services:
       resources:
         limits:
           cpus: '6.0'
-          memory: 4G
+          # Raised from 4G to 6G: the faster-whisper medium model (int8, ~1.5GB
+          # resident + decode buffers) and the OCR onnxruntime engine both keep
+          # models in memory. 6G gives headroom for a medium transcription +
+          # concurrent OCR without OOM-killing the worker. The host has 16GB.
+          memory: 6G
     security_opt:
       - no-new-privileges:true
     # Read-only root filesystem: only /workspace (bind mount), /models (bind

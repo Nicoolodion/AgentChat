@@ -800,7 +800,167 @@ export async function sandboxPptxRunStream(
   }
 }
 
-// ── OCR (PP-OCRv6_medium via paddleocr / transformers) ──────────────────────
+// ── Audio / Video (faster-whisper + ffmpeg) ──────────────────────────────────
+
+export type WhisperStatus = {
+  active?: boolean;
+  ready?: boolean;
+  state?: "preparing" | "ready" | "deactivated" | "unknown" | string;
+  message?: string;
+  errors?: string[];
+  engine?: string;
+  device?: string;
+  compute_type?: string;
+  default_model?: string;
+  models_loaded?: string[];
+  valid_models?: string[];
+  port?: number;
+};
+
+export type WhisperSegment = {
+  start: number;
+  end: number;
+  text: string;
+};
+
+export type AudioTranscribeResult = {
+  model: string;
+  language: string;
+  language_probability: number;
+  duration: number;
+  segment_count: number;
+  segments_truncated?: boolean;
+  segments: WhisperSegment[];
+  text: string;
+  transcribe_seconds: number;
+  realtime_factor?: number | null;
+  duration_ms?: number;
+  error?: string;
+};
+
+export type VideoPrepareResult = {
+  input_path: string;
+  duration: number;
+  fps_requested: number;
+  fps_effective: number;
+  even_sample: boolean;
+  frame_count: number;
+  frame_paths: string[];
+  frame_timestamps: number[];
+  transcribe_audio: boolean;
+  has_audio: boolean;
+  transcript: AudioTranscribeResult | { error: string; segments: WhisperSegment[]; text: string } | null;
+  duration_ms: number;
+};
+
+/**
+ * Probe the sandbox whisper engine. Cheap (reads a status file + one localhost
+ * health check). Used to decide whether audio_analyze / video_analyze are
+ * advertised to the agent, so it must never throw.
+ */
+export async function sandboxWhisperStatus(): Promise<WhisperStatus> {
+  try {
+    return (await sandboxFetch<WhisperStatus>("/whisper/status", { method: "GET", timeout: 6_000 })) as WhisperStatus;
+  } catch {
+    return { active: false, ready: false, state: "unknown", message: "Sandbox /whisper/status unreachable." };
+  }
+}
+
+/**
+ * Transcribe a workspace audio or video file with faster-whisper.
+ * `model` (tiny|base|small|medium|large-v3|large-v2) defaults to the engine's
+ * pre-loaded default; `language="auto"` lets Whisper detect it.
+ */
+export async function sandboxAudioTranscribe(
+  sessionId: string,
+  inputPath: string,
+  options?: {
+    model?: string;
+    language?: string;
+    beamSize?: number;
+    vadFilter?: boolean;
+    wordTimestamps?: boolean;
+  },
+): Promise<AudioTranscribeResult> {
+  const res = (await sandboxFetch("/audio/transcribe", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: sessionId,
+      input_path: inputPath,
+      model: options?.model ?? "",
+      language: options?.language ?? "auto",
+      beam_size: options?.beamSize ?? -1,
+      vad_filter: options?.vadFilter === undefined ? -1 : (options.vadFilter ? 1 : 0),
+      word_timestamps: options?.wordTimestamps ?? false,
+    }),
+    timeout: 620_000,
+  })) as AudioTranscribeResult;
+  return res;
+}
+
+/**
+ * Probe + demux a video for the video_analyze tool: extracts evenly-sampled
+ * frames (ffmpeg) + transcribes the audio track (whisper), returning the frame
+ * workspace paths + timestamps and the per-segment transcript. The orchestrator
+ * then batches the frames into vision calls itself (it holds the provider keys).
+ */
+export async function sandboxVideoPrepare(
+  sessionId: string,
+  inputPath: string,
+  options?: {
+    fps?: number;
+    maxFrames?: number;
+    transcribeAudio?: boolean;
+    includeFullAudio?: boolean;
+    language?: string;
+    model?: string;
+    beamSize?: number;
+    vadFilter?: boolean;
+  },
+): Promise<VideoPrepareResult> {
+  const res = (await sandboxFetch("/video/prepare", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: sessionId,
+      input_path: inputPath,
+      fps: options?.fps ?? 1.0,
+      max_frames: options?.maxFrames ?? 0,
+      transcribe_audio: options?.transcribeAudio ?? true,
+      include_full_audio: options?.includeFullAudio ?? true,
+      language: options?.language ?? "auto",
+      model: options?.model ?? "",
+      beam_size: options?.beamSize ?? -1,
+      vad_filter: options?.vadFilter === undefined ? -1 : (options.vadFilter ? 1 : 0),
+    }),
+    timeout: 620_000,
+  })) as VideoPrepareResult;
+  return res;
+}
+
+// Whisper status is queried before every orchestrator run to build the tool list.
+// Cache it briefly so a single user turn doesn't hammer the sandbox.
+const WHISPER_STATUS_TTL_MS = 15_000;
+let _whisperStatusCache: WhisperStatus | null = null;
+let _whisperStatusTs = 0;
+
+/**
+ * Cached, fault-tolerant whisper status. Honors `env.AGENT_AUDIO_ENABLED` (when
+ * the feature is globally disabled, returns deactivated immediately without a
+ * network probe).
+ */
+export async function getWhisperStatus(force = false): Promise<WhisperStatus> {
+  if (!env.AGENT_AUDIO_ENABLED) {
+    return { active: false, ready: false, state: "deactivated", message: "Audio is disabled (AGENT_AUDIO_ENABLED=false)." };
+  }
+  const now = Date.now();
+  if (!force && _whisperStatusCache && now - _whisperStatusTs < WHISPER_STATUS_TTL_MS) {
+    return _whisperStatusCache;
+  }
+  const status = await sandboxWhisperStatus();
+  _whisperStatusCache = status;
+  _whisperStatusTs = now;
+  return status;
+}
 
 export type OcrTask = "ocr" | "spotting";
 

@@ -571,13 +571,154 @@ export function buildOcrToolSchema(active: boolean): ChatCompletionTool {
   };
 }
 
+// ── Audio tool (faster-whisper speech-to-text) ────────────────────────────────
+// Mirrors the OCR tool's conditional-advertise pattern: the schema is always
+// emitted, but its description is rewritten to a DEACTIVATED banner when the
+// sandbox whisper engine is not ready (so the agent knows not to call it and
+// can tell the user audio/video transcription is unavailable).
+
+const AUDIO_TOOL_DESC_ACTIVE = `Transcribe speech from an audio OR video file in the workspace using the local faster-whisper engine (CTranslate2 int8, CPU). Returns the full transcript plus per-segment timestamps [start,end] (seconds), detected language, and duration. The engine runs on the sandbox — first call may warm up the model (a few seconds). Use this (instead of video_analyze) when you ONLY need the spoken content and no visual context.
+
+Model choice (size → accuracy↑ / speed↓ on CPU): tiny < base < small (default, good balance) < medium (best ordinary quality, ~1-2x realtime) < large-v3 (highest, heavy. Might not run). Leave default unless quality matters and time allows. Always pass a focused prompt ONLY if you need structured extraction from the transcript; for plain transcription omit it.
+
+The tool does NOT analyze visuals — for that use video_analyze (which also transcribes the audio). For non-speech sounds/music identification, use video_analyze or image_analyze on extracted frames.`;
+
+const AUDIO_TOOL_DESC_DEACTIVATED = `audio_analyze — LOCAL WHISPER ENGINE IS CURRENTLY DEACTIVATED. The faster-whisper server could not start in the sandbox (ffmpeg missing / model load failed / server offline). DO NOT call this tool — it will only error. If the user needs the spoken content, you can still extract it manually: use the shell tool with ffmpeg (\`ffmpeg -i input.mp4 -vn -ac 1 -ar 16000 temp/audio.wav\`) and then read/process it as best you can — but there is no fallback speech-to-text. Tell the user local audio transcription is unavailable. (This notice only appears while the engine is down.)`;
+
+export function buildAudioToolSchema(active: boolean): ChatCompletionTool {
+  return {
+    type: "function",
+    function: {
+      name: "audio_analyze",
+      description: active ? AUDIO_TOOL_DESC_ACTIVE : AUDIO_TOOL_DESC_DEACTIVATED,
+      parameters: {
+        type: "object",
+        properties: {
+          input_path: {
+            type: "string",
+            description: "Relative path to an audio (mp3/wav/m4a/flac/ogg/…) or video (mp4/mkv/mov/webm/…) file in the workspace (e.g. 'upload/meeting.m4a', 'upload/clip.mp4'). Any ffmpeg-readable format works.",
+          },
+          model: {
+            type: "string",
+            enum: ["tiny", "base", "small", "medium", "large-v3", "large-v2"],
+            description: "Whisper model size. 'small' = default/good balance. 'medium' = best ordinary quality (slower on CPU). 'tiny'/'base' = faster but less accurate. 'large-v3' = highest accuracy but very heavy on CPU.",
+            default: "small",
+          },
+          language: {
+            type: "string",
+            description: "Spoken language ISO code (e.g. 'en','de','ja') to force; omit / use 'auto' to let Whisper auto-detect.",
+            default: "auto",
+          },
+          beam_size: {
+            type: "number",
+            description: "Decoder beam size. 1 = fast/greedy (default). Raise to ~5 for better accuracy on noisy or overlapping speech (~3-5x slower).",
+            default: 1,
+          },
+          vad_filter: {
+            type: "boolean",
+            default: true,
+            description: "Voice-activity filter: trim non-speech gaps before decoding (faster + cleaner output). Default true; set false only if speech is being cut off.",
+          },
+        },
+        required: ["input_path"],
+      },
+    },
+  };
+}
+
+// ── Video tool (audio transcript + sampled-frame vision analysis) ─────────────
+// Merges audio_analyze + image_analyze into one structured pass over a video:
+// the sandbox extracts audio (whisper) + evenly-sampled frames (ffmpeg), then
+// the orchestrator batches the frames into vision-model calls, pairing each
+// batch with the audio transcript slice covering that time window + a running
+// context summary so cross-batch context is preserved, and finally synthesizes
+// a single coherent analysis from all per-batch findings.
+
+const VIDEO_TOOL_DESC_ACTIVE = `Analyze a video by combining a speech transcript (faster-whisper) with sampled-frame visual analysis (the vision model). This is the unified tool for understanding what happens in a video — both what is said and what is shown.
+
+HOW IT WORKS (you don't need to manage this, just tune the knobs below): the sandbox extracts the audio track and transcribes it into timestamped segments, AND samples frames from the video at the requested FPS (capped by max_frames — if fps*duration would exceed the cap, frames are evenly sub-sampled instead). The frames are then sent to the vision model in batches of images_per_call, each batch paired with (a) the transcript slice covering that batch's time window and (b) a running summary of previous batches so the bigger picture is never lost across calls. Finally a synthesis pass merges all per-batch findings into one cohesive analysis. The full transcript is returned unless include_full_audio=false.
+
+GUIDELINES:
+- Pass 1-3 videos per call max. For LONG videos (many minutes) pass only ONE — frame sampling + many vision calls get expensive fast.
+- Default processed_fps=1.0 is usually plenty; 0.5 for long talks, 2-4 only for fast-action clips. The tool auto-throttles to max_frames if needed.
+- images_per_call: 20 is the max (default 16, a balance). Some providers only accept ~4 images per request — the tool auto-falls back to 4/batch if a multi-image call fails.
+- The analysis_prompt is your actual question about the video(s). Be specific ("summarize the key points and show any on-screen text/diagrams"; "describe each step of the demo"; "what does the presenter claim in the intro vs the conclusion?").
+- include_full_audio: default true returns the full transcript in the result (useful for quotes/verbatim). Set false to keep the result light when you only need the synthesized analysis.`;
+
+const VIDEO_TOOL_DESC_DEACTIVATED = `video_analyze — LOCAL WHISPER ENGINE IS CURRENTLY DEACTIVATED, so the audio-transcription half of this tool cannot run. DO NOT call it — it will only error. As a partial fallback you can extract frames manually with the shell tool (\`mkdir -p temp/frames && ffmpeg -i input.mp4 -vf fps=1 temp/frames/f_%04d.jpg\`) and then call image_analyze on the resulting frames, but the spoken content will be unavailable. Tell the user video analysis is degraded. (This notice only appears while the whisper engine is down.)`;
+
+export function buildVideoToolSchema(active: boolean): ChatCompletionTool {
+  return {
+    type: "function",
+    function: {
+      name: "video_analyze",
+      description: active ? VIDEO_TOOL_DESC_ACTIVE : VIDEO_TOOL_DESC_DEACTIVATED,
+      parameters: {
+        type: "object",
+        properties: {
+          paths: {
+            type: "array",
+            items: { type: "string" },
+            description: "Relative paths to 1-3 video files (e.g. ['upload/lecture.mp4']). For long videos pass only ONE.",
+            minItems: 1,
+            maxItems: 3,
+          },
+          analysis_prompt: {
+            type: "string",
+            description: "What to analyze across the video(s). For multiple videos, phrase a comparative question. Default: 'Summarize what happens in this video, both visually and in the spoken audio.'",
+            default: "Summarize what happens in this video, both visually and in the spoken audio.",
+          },
+          processed_fps: {
+            type: "number",
+            description: "Frames to sample per second (after the initial extraction). 1.0 = one frame/sec (default). Lower (0.25-0.5) for long talks; higher (2-4) only for fast-action. Auto-throttled to max_frames if fps*duration is too high.",
+            default: 1.0,
+          },
+          include_full_audio: {
+            type: "boolean",
+            default: true,
+            description: "Whether to include the FULL transcript text in the result (default true). Set false to keep the result concise when you only need the synthesized visual+audio analysis.",
+          },
+          images_per_call: {
+            type: "number",
+            description: "Max images attached to a single vision call (default 16, max 20). Some providers cap at ~4 — the tool auto-falls back to 4/batch on failure.",
+            default: 16,
+          },
+          detail: {
+            type: "string",
+            enum: ["high", "low"],
+            default: "high",
+            description: "Vision detail level for the frame analysis. 'low' = faster/cheaper overview.",
+          },
+          language: {
+            type: "string",
+            description: "Spoken language hint for the audio transcription (ISO code, e.g. 'de','en'); omit/'auto' to auto-detect.",
+            default: "auto",
+          },
+          model: {
+            type: "string",
+            enum: ["tiny", "base", "small", "medium", "large-v3", "large-v2"],
+            description: "Whisper model for the audio transcription only. 'small' default; 'medium' for better accuracy on noisy audio.",
+            default: "small",
+          },
+        },
+        required: ["paths"],
+      },
+    },
+  };
+}
+
 /**
- * The full tool list passed to the model. The OCR tool is appended; its
- * description reflects whether the local OCR engine is live (active) or
- * deactivated (banner shown only then).
+ * The full tool list passed to the model. The OCR + audio/video tools are
+ * appended; their descriptions reflect whether their local sandbox engine is
+ * live (active) or deactivated (banner shown only then).
  */
-export function getAgentToolSchemas(ocrActive: boolean): ChatCompletionTool[] {
-  return [...AGENT_TOOL_SCHEMAS, buildOcrToolSchema(ocrActive)];
+export function getAgentToolSchemas(ocrActive: boolean, whisperActive = true): ChatCompletionTool[] {
+  return [
+    ...AGENT_TOOL_SCHEMAS,
+    buildOcrToolSchema(ocrActive),
+    buildAudioToolSchema(whisperActive),
+    buildVideoToolSchema(whisperActive),
+  ];
 }
 
 const AGENT_SYSTEM_PROMPT_BASE = `You are the Chatinterface Agent — an autonomous reasoning engine that helps users create documents, analyze files, write code, search the web, and perform multi-step tasks.
@@ -632,6 +773,10 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - chart_create(python_code, output_path) — create a chart. Backends: matplotlib (default), seaborn, plotly (fig.write_image), or altair (chart.save .png/.svg). Use a built-in theme for document-ready styling (e.g. plt.style.use('seaborn-v0_8-whitegrid'), or plotly template='plotly_white').
 - image_analyze(paths, prompt?, detail?) — analyze images. Pass ALL relevant images in one call: with more than one image the model reasons ACROSS them (compare/contrast/differences/sequence) as well as describing each. The tool batches automatically.
 - ocr_file(input_path, task?) — local OCR via PP-OCRv6_medium (paddleocr + transformers, CPU). task ∈ ocr|spotting. "ocr" = full text; "spotting" = every text region with pixel bbox + confidence + text. Accepts images and PDFs (rasterized to pages). Prefer for faithful plain-text extraction from documents, scans, receipts, screenshots. For tables/charts/formulas/seals use image_analyze instead. If the engine is not ready the tool description will show a DEACTIVATED banner (and the call errors) — then fall back to image_analyze.
+
+### Audio & Video
+- audio_analyze(input_path, model?, language?, beam_size?, vad_filter?) — transcribe speech from an audio OR video file via the local faster-whisper engine (int8/CPU). Returns the full transcript + timestamped segments + detected language + duration. Use when you only need the spoken content (no visuals). model: small (default/good balance) → medium (best ordinary quality, slower) → tiny/base (faster, less accurate) → large-v3 (highest, heavy). If the engine is down the tool description shows a DEACTIVATED banner — no speech-to-text fallback exists, tell the user.
+- video_analyze(paths, analysis_prompt?, processed_fps?, include_full_audio?, images_per_call?, detail?, language?, model?) — the unified video-understanding tool. Transcribes the audio (whisper) AND samples frames at processed_fps (auto-throttled to max_frames), then batches the frames into vision calls each paired with (a) the matching transcript time-slice and (b) a running context summary so nothing is lost across calls, finally synthesizing one cohesive analysis. Pass 1-3 videos; for LONG videos pass only ONE. Defaults: processed_fps=1.0, images_per_call=16 (max 20, auto-falls back to 4/batch if a provider rejects many images), include_full_audio=true (full transcript returned). Set analysis_prompt to your actual question. Needs the whisper engine (audio half) + the vision model (visual half); if whisper is down the tool shows a DEACTIVATED banner — you may still extract frames manually (ffmpeg) + image_analyze, but the spoken content will be unavailable.
 
 ### Project Management
 - todo_create(items) — create a NEW todo list (replaces any existing one). Use only for the initial plan or a full restart.

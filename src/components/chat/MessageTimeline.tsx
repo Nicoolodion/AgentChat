@@ -500,6 +500,8 @@ function toolCallLabel(toolName: string, args?: Record<string, unknown>): string
     web_fetch: "url",
     chart_create: "output_path",
     image_analyze: "paths",
+    audio_analyze: "input_path",
+    video_analyze: "paths",
     docx_to_pdf: "input_path",
     docx_read: "path",
     docx_template_fill: "template_path",

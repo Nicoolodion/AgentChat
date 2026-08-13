@@ -38,6 +38,7 @@ from isolation import (
     session_home,
 )
 import ocr as ocr_engine
+import audio as audio_engine
 
 # Configure logging
 logging.basicConfig(
@@ -2367,6 +2368,272 @@ def ocr_run() -> Response:
     except Exception as e:  # pragma: no cover
         logger.exception("ocr_run error")
         return make_error(f"OCR error: {e}", 500)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Audio (speech-to-text via faster-whisper) + Video prep (ffmpeg + whisper)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@app.route("/whisper/status", methods=["GET"])
+def whisper_status() -> Response:
+    """Report the faster-whisper engine readiness (active = model loaded + server live).
+
+    Like /ocr/status, this is polled by the app to decide whether to advertise
+    the audio_analyze / video_analyze tools, so it must be cheap + crash-proof.
+    """
+    try:
+        return jsonify(audio_engine.get_status())
+    except Exception as e:  # pragma: no cover
+        logger.exception("whisper_status error")
+        return jsonify({
+            "active": False, "ready": False, "state": "unknown",
+            "message": f"status check failed: {e}", "errors": [str(e)],
+        })
+
+
+@app.route("/audio/transcribe", methods=["POST"])
+def audio_transcribe() -> Response:
+    """Transcribe a workspace audio/video file with faster-whisper.
+
+    Body: { session_id, input_path, model?, language?, beam_size?,
+            vad_filter?, word_timestamps? }
+    Runs as root (it must resolve session files + talk to the shared root-owned
+    whisper server); returns the transcript + per-segment timestamps.
+    """
+    data = request.get_json(force=True) or {}
+    session_id = data.get("session_id", "default")
+    input_path = (data.get("input_path") or "").strip()
+    model_size = (data.get("model") or "").strip() or None
+    language = str(data.get("language") or "auto").strip() or "auto"
+    beam_size = data.get("beam_size")  # int|None (sentinel -1 = use default)
+    vad_filter = data.get("vad_filter")  # bool|None
+    word_ts = bool(data.get("word_timestamps", False))
+
+    if not input_path:
+        return make_error("Missing 'input_path'", 400)
+
+    ensure_session_dirs(session_id)
+    try:
+        in_file = resolve_workspace_path(session_id, input_path)
+    except ValueError:
+        return make_error("Invalid input_path", 400)
+    if not in_file.exists():
+        return make_error(f"Input file not found: {input_path}", 404)
+
+    start = time.time()
+    try:
+        res = audio_engine.handle_transcribe(
+            str(in_file),
+            model_size=model_size,
+            language=language,
+            beam_size=None if beam_size in (None, -1, "") else int(beam_size),
+            vad_filter=None if vad_filter in (None, -1) else bool(vad_filter),
+            word_timestamps=word_ts,
+        )
+        res["duration_ms"] = int((time.time() - start) * 1000)
+        return make_success(res)
+    except audio_engine.AudioUnavailable as e:
+        return make_error(str(e), 503)
+    except Exception as e:  # pragma: no cover
+        logger.exception("audio_transcribe error")
+        return make_error(f"Audio transcription error: {e}", 500)
+
+
+@app.route("/video/prepare", methods=["POST"])
+def video_prepare() -> Response:
+    """Probe + demux a video for the agent's video_analyze tool.
+
+    For one video this, in a single sandbox call:
+      1. probes duration + frame rate (ffprobe)
+      2. extracts a 16kHz mono WAV audio track + transcribes it via the whisper
+         engine (returns segments with [start,end] timestamps + full text)
+      3. samples frames at the requested fps (or evenly to max_frames) into a
+         session temp dir, returning their RELATIVE workspace paths + timestamps
+
+    Frame extraction + audio decode run as root in this route (ffmpeg). The
+    whisper transcription is proxied to the background whisper server over
+    localhost HTTP (so CTranslate2 stays out of the gunicorn worker).
+
+    The app then batches the returned frame paths into vision-model calls
+    itself (it holds the provider API keys), pairing each batch with the audio
+    transcript slice covering that time window for cross-modal context.
+
+    Body:
+      session_id, input_path, fps?, max_frames?, transcribe_audio? (bool),
+      language?, model?, beam_size?, vad_filter?, include_full_audio?
+    Returns:
+      duration, fps_effective, frame_count, frame_paths[], frame_timestamps[],
+      has_audio, transcript {segments[], text, language} | null
+    """
+    data = request.get_json(force=True) or {}
+    session_id = data.get("session_id", "default")
+    input_path = (data.get("input_path") or "").strip()
+    fps_req = float(data.get("fps") or 1.0)
+    max_frames = int(data.get("max_frames") or 0)  # 0 = use server default
+    transcribe_audio = bool(data.get("transcribe_audio", True))
+    include_full_audio = bool(data.get("include_full_audio", True))
+    language = str(data.get("language") or "auto").strip() or "auto"
+    model_size = (data.get("model") or "").strip() or None
+    beam_size = data.get("beam_size")
+    vad_filter = data.get("vad_filter")
+
+    if not input_path:
+        return make_error("Missing 'input_path'", 400)
+    if fps_req <= 0:
+        fps_req = 1.0
+
+    # Server-side guard rails complement the app's own caps.
+    SRV_MAX_FRAMES = int(os.environ.get("VIDEO_MAX_FRAMES", "120"))
+    SRV_MAX_DURATION = int(os.environ.get("VIDEO_MAX_DURATION_SECONDS", "3600"))
+    if max_frames <= 0 or max_frames > SRV_MAX_FRAMES:
+        max_frames = SRV_MAX_FRAMES
+
+    ensure_session_dirs(session_id)
+    try:
+        in_file = resolve_workspace_path(session_id, input_path)
+    except ValueError:
+        return make_error("Invalid input_path", 400)
+    if not in_file.exists():
+        return make_error(f"Input file not found: {input_path}", 404)
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        return make_error("ffmpeg/ffprobe not available in the sandbox", 500)
+
+    start = time.time()
+    sw_in = str(in_file)
+    duration = audio_engine._ffprobe_duration(sw_in)
+    if duration <= 0:
+        return make_error("Could not determine video duration via ffprobe", 400)
+    if duration > SRV_MAX_DURATION:
+        return make_error(
+            f"Video is {duration:.0f}s long, exceeds the {SRV_MAX_DURATION}s cap. "
+            f"Trim it first (e.g. with the shell tool + ffmpeg -t).", 400
+        )
+
+    # Decide the effective sampling fps. If fps*duration exceeds the frame
+    # budget, switch to evenly-spaced sampling to the cap and report the
+    # effective fps so the app can label frame timestamps honestly.
+    requested_count = fps_req * duration
+    if requested_count > max_frames:
+        fps_eff = max_frames / duration
+        even_sample = True
+    else:
+        fps_eff = fps_req
+        even_sample = False
+
+    frame_count = max(1, round(fps_eff * duration))
+    # Never emit more than the cap even after rounding.
+    if frame_count > max_frames:
+        frame_count = max_frames
+
+    # ── Frames ────────────────────────────────────────────────────────────
+    # Frames land in a session temp dir so the app can read them back through
+    # the normal /file/read path. Emitted as JPEG (small, vision-friendly).
+    job_id = uuid.uuid4().hex[:12]
+    frame_dir_rel = f"temp/video-frames-{job_id}"
+    try:
+        frame_dir = resolve_workspace_path(session_id, frame_dir_rel)
+    except ValueError:
+        return make_error("Could not resolve frame output dir", 500)
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    frame_prefix = frame_dir / "frame"
+
+    if even_sample:
+        # Sample N evenly-spaced frames: use the select+vsync fps filter trick is
+        # awkward for exact counts; instead ask ffmpeg for N frames with
+        # -vf "fps=N/duration" which lands ~N frames.
+        sel_fps = f"fps={frame_count}/{duration}"
+        vf = [sel_fps]
+    else:
+        vf = [f"fps={fps_eff}"]
+
+    frame_glob_pat = str(frame_prefix) + "_%05d.jpg"
+    ffmpeg_frames_cmd = [
+        shutil.which("ffmpeg"), "-nostdin", "-y",
+        "-ss", "0", "-i", sw_in,
+        "-frames:v", str(frame_count),
+        "-vf", ",".join(vf),
+        "-q:v", "3",
+        frame_glob_pat,
+    ]
+    try:
+        subprocess.run(ffmpeg_frames_cmd, check=True, capture_output=True, timeout=240)
+    except subprocess.CalledProcessError as e:
+        return make_error(
+            f"ffmpeg frame extraction failed: "
+            f"{(e.stderr or b'').decode('utf-8','ignore')[:300]}", 500
+        )
+    except subprocess.TimeoutExpired:
+        return make_error("ffmpeg frame extraction timed out", 500)
+
+    frames = sorted(frame_dir.glob("frame_*.jpg"))
+    frame_count = len(frames)
+    if frame_count == 0:
+        return make_error("ffmpeg produced no frames (is the video readable / a video?)", 500)
+
+    # Timestamp the sampled frames evenly across [0, duration].
+    if frame_count == 1:
+        timestamps = [0.0]
+    else:
+        step = duration / frame_count
+        timestamps = [round(i * step, 2) for i in range(frame_count)]
+
+    # Hand the frame dir to the session uid so the app's /file/read base64 path
+    # (which drops to the alloc uid) can read the JPEGs back.
+    _chown_alloc(frame_dir, session_id)
+    try:
+        auid, agid = alloc_ids(session_id)
+        for child in frame_dir.iterdir():
+            os.chown(child, auid, agid)
+    except Exception:
+        pass
+    # Full chain (in case a parent dir is host-owned + 0700).
+    _fix_alloc_ownership(session_id, frame_dir_rel)
+
+    rel_paths = [f"{frame_dir_rel}/{p.name}" for p in frames]
+
+    # ── Audio transcript ──────────────────────────────────────────────────
+    transcript = None
+    has_audio = audio_engine.has_audio_stream(sw_in) if transcribe_audio else False
+    if transcribe_audio and has_audio:
+        # The whisper server decodes + transcribes the original container in one
+        # pass (it runs extract_audio internally), so we don't pre-extract here
+        # — that would just double the ffmpeg work.
+        try:
+            transcript = audio_engine.handle_transcribe(
+                sw_in,
+                model_size=model_size,
+                language=language,
+                beam_size=None if beam_size in (None, -1, "") else int(beam_size),
+                vad_filter=None if vad_filter in (None, -1) else bool(vad_filter),
+                word_timestamps=False,
+            )
+        except audio_engine.AudioUnavailable as e:
+            logger.warning(f"[video/prepare] whisper unavailable: {e}")
+            transcript = {"error": str(e), "segments": [], "text": ""}
+        except Exception as e:  # pragma: no cover
+            logger.exception("[video/prepare] whisper error")
+            transcript = {"error": f"transcription failed: {e}", "segments": [], "text": ""}
+
+    if not include_full_audio and transcript and isinstance(transcript, dict):
+        # Caller asked to keep the result light: drop the full text, keep the
+        # segment timeline (the app uses it to slice per-batch context).
+        transcript = {k: v for k, v in transcript.items() if k != "text"}
+
+    return make_success({
+        "input_path": input_path,
+        "duration": round(duration, 2),
+        "fps_requested": fps_req,
+        "fps_effective": round(fps_eff, 4),
+        "even_sample": even_sample,
+        "frame_count": frame_count,
+        "frame_paths": rel_paths,
+        "frame_timestamps": timestamps,
+        "transcribe_audio": transcribe_audio,
+        "has_audio": has_audio,
+        "transcript": transcript,
+        "duration_ms": int((time.time() - start) * 1000),
+    })
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
