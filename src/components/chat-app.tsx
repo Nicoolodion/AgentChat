@@ -1783,6 +1783,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     if (agent.isAgentMode && (stream.sending || agent.isExecuting)) {
                       stream.cancel();
                       void agent.stopAgent();
+                    } else if (stream.sending) {
+                      stream.cancel();
                     } else {
                       void sendMessage();
                     }
@@ -1797,7 +1799,10 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         Stop Agent
                       </>
                     ) : (
-                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <>
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                        Stop
+                      </>
                     )
                   ) : agent.isAgentMode ? (
                     <Bot className="h-4 w-4" />
