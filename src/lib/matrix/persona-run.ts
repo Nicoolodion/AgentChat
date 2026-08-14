@@ -1,0 +1,109 @@
+/**
+ * Persona run engine — shared by the chat API and the first-run trigger.
+ *
+ * Calls runAgentExecution with persona-specific instructions + memory tools.
+ * Posts results to the Matrix room (if configured) and persists to the Chat.
+ */
+import { env } from "@/lib/env";
+import { normalizeDefaultModel } from "@/lib/nanogpt";
+import {
+  appendMessageToChat,
+  getConversationForModel,
+} from "@/lib/chat-store";
+import { runAgentExecution } from "@/lib/agent/orchestrator";
+import { claimAgentSessionForRun, agentSignals } from "@/lib/agent/runner-store";
+
+import { resolveOwner } from "./modes";
+import { buildPersonaInstructions } from "./personas";
+import { PERSONA_TOOL_SCHEMAS, PERSONA_TOOL_PROMPT } from "./persona-memory";
+import { sendText } from "./client";
+import type { Persona } from "./personas";
+
+export type PersonaRunResult = {
+  content: string;
+  reasoning?: string;
+  error?: string;
+};
+
+/**
+ * Run a message through a persona: inject personality + memory tools, call the
+ * orchestrator, persist the result, and optionally post to Matrix.
+ */
+export async function runPersonaMessage(
+  persona: Persona,
+  message: string,
+  opts: { postToMatrix?: boolean; skipPersistence?: boolean } = {},
+): Promise<PersonaRunResult> {
+  const owner = await resolveOwner();
+  const model = normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  const customAgentInstructions = await buildPersonaInstructions(persona, message);
+
+  const claim = await claimAgentSessionForRun(persona.agentSessionId);
+  if (!claim.claimed) {
+    return { content: "(busy — another run in progress)", error: "busy" };
+  }
+
+  // Persist user message (skip for synthetic first-run messages).
+  if (!opts.skipPersistence) {
+    await appendMessageToChat({
+      chatId: persona.chatId,
+      role: "user",
+      content: message,
+      userKey: owner.userKey,
+    });
+  }
+
+  const priorConversation = await getConversationForModel({
+    userId: owner.userId,
+    chatId: persona.chatId,
+    userKey: owner.userKey,
+    maxMessages: 30,
+  });
+
+  const ac = new AbortController();
+  agentSignals.set(persona.agentSessionId, ac);
+
+  try {
+    const completion = await runAgentExecution({
+      sessionId: persona.agentSessionId,
+      userMessage: message,
+      priorConversation,
+      model,
+      sendEvent: () => undefined,
+      signal: ac.signal,
+      customAgentInstructions,
+      extraToolSchemas: PERSONA_TOOL_SCHEMAS,
+      extraPromptSection: PERSONA_TOOL_PROMPT,
+    });
+
+    await appendMessageToChat({
+      chatId: persona.chatId,
+      role: "assistant",
+      content: completion.content,
+      reasoning: completion.reasoning,
+      userKey: owner.userKey,
+      usagePromptTokens: completion.usagePromptTokens,
+      usageCompletionTokens: completion.usageCompletionTokens,
+      usageTotalTokens: completion.usageTotalTokens,
+      usageCachedTokens: completion.usageCachedTokens,
+      energyJoules: completion.energyJoules,
+      energyKwh: completion.energyKwh,
+      energyDurationSeconds: completion.energyDurationSeconds,
+      providerModel: completion.providerModel,
+      ttftMs: completion.ttftMs,
+      avgTokensPerSecond: completion.avgTokensPerSecond,
+    });
+
+    if (opts.postToMatrix !== false && persona.roomId && env.MATRIX_HOMESERVER_URL) {
+      await sendText(persona.roomId, completion.content || "(no response)").catch(() => undefined);
+    }
+
+    return { content: completion.content, reasoning: completion.reasoning };
+  } catch (err) {
+    const msg = (err as Error)?.name === "AbortError" ? "Stopped." : (err as Error)?.message ?? "Agent run failed";
+    await appendMessageToChat({ chatId: persona.chatId, role: "assistant", content: msg, userKey: owner.userKey });
+    return { content: msg, error: msg };
+  } finally {
+    agentSignals.delete(persona.agentSessionId);
+  }
+}

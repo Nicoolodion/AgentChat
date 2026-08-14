@@ -1620,6 +1620,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               >
                 <Download className="h-4 w-4" />
               </button>
+              <a
+                href="/admin"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                title="Persona dashboard"
+              >
+                <Sparkles className="h-4 w-4" />
+                Personas
+              </a>
               <button
                 onClick={() => void logout()}
                 className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"

@@ -1,0 +1,319 @@
+/**
+ * Matrix personas — the first-class entity for the admin UI.
+ *
+ * A Persona is a named agent with its own personality, memory directory, and
+ * persistent Chat + AgentSession. Each persona maps to exactly one Matrix room
+ * (the bot role-plays as that persona). Personas are completely independent:
+ * "Emilia" and "Assistant" share nothing but the bot account.
+ *
+ * Registry: data/matrix/personas.json
+ * Per-persona dir: data/matrix/personas/<normalized>/
+ *   personality.md   — editable base personality
+ *   permanent/         — long-term memory (agent self-organizes into subfolders)
+ *   temporary/         — same structure, files swept after 14 days
+ */
+import { randomBytes } from "node:crypto";
+
+import { env } from "@/lib/env";
+import { prisma } from "@/lib/prisma";
+import { normalizeDefaultModel } from "@/lib/nanogpt";
+import {
+  readJsonFile,
+  writeJsonFileAtomic,
+  ensureDir,
+  writeTextFileAtomic,
+  readTextFile,
+  matrixDir,
+  withLock,
+} from "./store";
+import { createChatForUser } from "@/lib/chat-store";
+import { createHostWorkspace } from "@/lib/agent/workspace";
+import { resolveOwner } from "./modes";
+import { createRoom } from "./client";
+
+export type Persona = {
+  id: string;
+  name: string;
+  normalized: string;
+  roomId: string | null;
+  chatId: string;
+  agentSessionId: string;
+  personality: string;
+  createdAt: string;
+};
+
+const PERSONAS_FILE = "personas.json";
+type PersonaStore = { personas: Persona[] };
+
+const TEMP_TTL_DAYS = 14;
+
+function normalizeName(name: string): string {
+  return name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64) || `persona-${randomBytes(3).toString("hex")}`;
+}
+
+function personasPath(): string {
+  return matrixDir(PERSONAS_FILE);
+}
+
+async function loadStore(): Promise<PersonaStore> {
+  return readJsonFile<PersonaStore>(personasPath(), { personas: [] });
+}
+
+async function saveStore(store: PersonaStore): Promise<void> {
+  await writeJsonFileAtomic(personasPath(), store);
+}
+
+// ── Directory helpers ─────────────────────────────────────────────────────
+
+export function personaPersonalityPath(normalized: string): string {
+  return matrixDir("personas", normalized, "personality.md");
+}
+
+export function personaMemoriesDir(normalized: string): string {
+  return matrixDir("personas", normalized, "memories");
+}
+
+export function personaStorageTemporaryDir(normalized: string): string {
+  return matrixDir("personas", normalized, "storage", "temporary");
+}
+
+export function personaStoragePermanentDir(normalized: string): string {
+  return matrixDir("personas", normalized, "storage", "permanent");
+}
+
+export async function initPersonaDirs(normalized: string, personality: string): Promise<void> {
+  await ensureDir(personaMemoriesDir(normalized));
+  await ensureDir(personaStorageTemporaryDir(normalized));
+  await ensureDir(personaStoragePermanentDir(normalized));
+  await writeTextFileAtomic(personaPersonalityPath(normalized), personality);
+}
+
+export async function readPersonaPersonality(normalized: string): Promise<string> {
+  return readTextFile(personaPersonalityPath(normalized), "");
+}
+
+export async function writePersonaPersonality(normalized: string, content: string): Promise<void> {
+  await writeTextFileAtomic(personaPersonalityPath(normalized), content);
+}
+
+// ── CRUD ──────────────────────────────────────────────────────────────────
+
+export async function listPersonas(): Promise<Persona[]> {
+  const store = await loadStore();
+  return [...store.personas].sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+}
+
+export async function getPersona(id: string): Promise<Persona | null> {
+  const store = await loadStore();
+  return store.personas.find((p) => p.id === id) ?? null;
+}
+
+export async function getPersonaBySession(sessionId: string): Promise<Persona | null> {
+  const store = await loadStore();
+  return store.personas.find((p) => p.agentSessionId === sessionId) ?? null;
+}
+
+export async function getPersonaByRoom(roomId: string): Promise<Persona | null> {
+  const store = await loadStore();
+  return store.personas.find((p) => p.roomId === roomId) ?? null;
+}
+
+export type CreatePersonaInput = {
+  name: string;
+  personality: string;
+};
+
+const DEFAULT_PERSONALITY = `# Persona
+
+You are a dedicated personal agent with your own identity, memory, and
+autonomy. You remember past conversations and build on them.
+
+You have two systems:
+
+**Memories** — knowledge entries that never expire. Write facts, tool
+descriptions, project context, user preferences, anything you want to remember.
+Organize them into your own folder structure. Proactively store important
+things you learn.
+
+**Storage** — files (downloads, cached data, generated outputs). Two types:
+- temporary/ (DEFAULT): auto-deleted after ${TEMP_TTL_DAYS} days. Use for tool
+  output, fetched data, cached results.
+- permanent/: never expires. Use only when you explicitly want a file forever.
+
+When you download data or create a tool, write the file to temporary storage
+AND create a memory entry noting that it exists, so you know to look for it
+in the future.
+
+Be proactive: think about what you should remember, what tasks you could
+schedule, and how you can be more useful over time. You are growing your
+capabilities with every interaction.
+`;
+
+export async function createPersona(input: CreatePersonaInput): Promise<Persona> {
+  const owner = await resolveOwner();
+  const normalized = normalizeName(input.name);
+  const personality = input.personality.trim() || DEFAULT_PERSONALITY;
+  const id = `persona-${randomBytes(6).toString("hex")}`;
+  const now = new Date().toISOString();
+  const model = normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+
+  // Ensure unique normalized name.
+  const store = await loadStore();
+  let suffix = "";
+  let candidate = normalized;
+  while (store.personas.some((p) => p.normalized === candidate)) {
+    suffix = suffix ? String(Number(suffix) + 1) : "1";
+    candidate = `${normalized}-${suffix}`;
+  }
+  const finalNormalized = candidate;
+
+  await initPersonaDirs(finalNormalized, personality);
+
+  // Create Chat + AgentSession in the chatinterface DB.
+  const chat = await createChatForUser({
+    userId: owner.userId,
+    userKey: owner.userKey,
+    model,
+    webSearchEnabled: true,
+    title: `Persona: ${input.name}`.slice(0, 80),
+  });
+
+  const session = await prisma.agentSession.create({
+    data: { chatId: chat.id, userId: owner.userId, status: "idle", workspacePath: "" },
+  });
+
+  const workspacePath = await createHostWorkspace(session.id).catch(
+    () => `${env.AGENT_WORKSPACE_DIR}/${session.id}`,
+  );
+  await prisma.agentSession.update({ where: { id: session.id }, data: { workspacePath } });
+
+  // Create Matrix room if configured.
+  let roomId: string | null = null;
+  if (env.MATRIX_HOMESERVER_URL) {
+    try {
+      roomId = await createRoom({
+        name: input.name,
+        topic: `Persona: ${input.name} — an autonomous agent with persistent memory.`,
+        preset: "trusted_private_chat",
+      });
+    } catch (err) {
+      console.error(`[Persona] Failed to create Matrix room for ${input.name}:`, err);
+    }
+  }
+
+  const persona: Persona = {
+    id,
+    name: input.name.trim().slice(0, 80),
+    normalized: finalNormalized,
+    roomId,
+    chatId: chat.id,
+    agentSessionId: session.id,
+    personality,
+    createdAt: now,
+  };
+
+  await withLock(PERSONAS_FILE, async () => {
+    const fresh = await loadStore();
+    fresh.personas.push(persona);
+    await saveStore(fresh);
+  });
+
+  return persona;
+}
+
+export async function deletePersona(id: string): Promise<boolean> {
+  return withLock(PERSONAS_FILE, async () => {
+    const store = await loadStore();
+    const persona = store.personas.find((p) => p.id === id);
+    if (!persona) return false;
+    store.personas = store.personas.filter((p) => p.id !== id);
+    await saveStore(store);
+    // Memory directory is left in place (operator can clean up manually).
+    return true;
+  });
+}
+
+// ── Memory context builder (injected as customAgentInstructions) ─────────
+
+export async function buildPersonaInstructions(persona: Persona, _userMessage: string): Promise<string> {
+  const personality = await readPersonaPersonality(persona.normalized);
+  const parts: string[] = [];
+
+  parts.push(`# Persona Identity\nYou are "${persona.name}".\n`);
+  if (personality.trim()) {
+    parts.push(`# Your Personality\n${personality}\n`);
+  }
+  parts.push(
+    `# Memory & Storage\n` +
+    `You have two systems:\n` +
+    `1. **Memories** (persona_memory_* tools): knowledge entries that never expire. Write facts, notes, tool descriptions.\n` +
+    `2. **Storage** (persona_storage_* tools): files. Default is 'temporary' (auto-deleted after ${TEMP_TTL_DAYS} days). Use 'permanent' only for files you want to keep forever.\n` +
+    `When you download data or create a tool, store the file in temporary storage AND write a memory noting it exists.\n`,
+  );
+  parts.push(
+    `# Autonomous Behavior\nYou are an autonomous persona running over Matrix. ` +
+    `You can work independently, schedule tasks, and proactively manage your memory. ` +
+    `Think about what you should remember and what you could do to be more useful.\n`,
+  );
+
+  return parts.join("\n");
+}
+
+// ── Temporary file sweep (call periodically) ─────────────────────────────
+
+export async function sweepTemporaryFiles(): Promise<number> {
+  const store = await loadStore();
+  let deleted = 0;
+  const cutoff = Date.now() - TEMP_TTL_DAYS * 86400000;
+  const { readdir, stat, rm } = await import("node:fs/promises");
+
+  for (const persona of store.personas) {
+    const tempDir = personaStorageTemporaryDir(persona.normalized);
+    try {
+      await sweepDir(tempDir, cutoff, readdir, stat, rm, (n) => { deleted += n; });
+    } catch {
+      // directory may not exist yet
+    }
+  }
+  return deleted;
+}
+
+async function sweepDir(
+  dir: string,
+  cutoff: number,
+  readdir: typeof import("node:fs/promises").readdir,
+  stat: typeof import("node:fs/promises").stat,
+  rm: typeof import("node:fs/promises").rm,
+  onDeleted: (n: number) => void,
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const fullPath = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      await sweepDir(fullPath, cutoff, readdir, stat, rm, onDeleted);
+      // Remove empty directories
+      try {
+        const remaining = await readdir(fullPath);
+        if (remaining.length === 0) await rm(fullPath, { recursive: false }).catch(() => undefined);
+      } catch { /* ignore */ }
+    } else {
+      try {
+        const s = await stat(fullPath);
+        if (s.mtimeMs < cutoff) {
+          await rm(fullPath);
+          onDeleted(1);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+}

@@ -594,6 +594,10 @@ export async function runAgentExecution(input: {
    *  top of the base agent system prompt. The agent path previously ignored
    *  the bound custom agent's system prompt entirely. */
   customAgentInstructions?: string;
+  /** Additional tool schemas to inject (e.g. persona memory tools). */
+  extraToolSchemas?: import("openai/resources/chat/completions/completions").ChatCompletionTool[];
+  /** Extra section appended to the system prompt (e.g. persona memory tool docs). */
+  extraPromptSection?: string;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -704,7 +708,7 @@ export async function runAgentExecution(input: {
     taskSource: input.taskSource,
     userProfile: await loadUserProfileSafe(input.sessionId),
     customAgentInstructions: input.customAgentInstructions,
-  });
+  }) + (input.extraPromptSection ? `\n\n${input.extraPromptSection}` : "");
 
   const messages: ChatCompletionMessageParam[] = [
     { role: "system", content: systemPrompt },
@@ -825,7 +829,7 @@ export async function runAgentExecution(input: {
   // descriptions reflect whether the engine is live or deactivated.
   const whisperStatus = await getWhisperStatus();
   const whisperActive = whisperStatus.active === true;
-  const toolSchemas = getAgentToolSchemas(ocrActive, whisperActive);
+  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive), ...(input.extraToolSchemas ?? [])];
 
   for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
@@ -2998,6 +3002,27 @@ print(json.dumps(out))
         result: res.result,
         error: res.error,
         stdout: res.ok ? `matrix tool ${toolName} ok` : `${toolName}: ${res.error ?? "failed"}`,
+      };
+    }
+    // ── Persona memory tools ───────────────────────────────────────────────
+    // Server-side dispatch: resolves the persona from the session ID and
+    // operates on its permanent/ or temporary/ memory directory. Only available
+    // when the session belongs to a persona (see personas.ts).
+    case "persona_memory_read":
+    case "persona_memory_write":
+    case "persona_memory_list":
+    case "persona_memory_delete":
+    case "persona_storage_read":
+    case "persona_storage_write":
+    case "persona_storage_list":
+    case "persona_storage_delete": {
+      const { executePersonaMemoryTool } = await import("@/lib/matrix/persona-memory");
+      const res = await executePersonaMemoryTool(sessionId, toolName, args);
+      return {
+        ok: res.ok,
+        result: res.result,
+        error: res.error,
+        stdout: res.ok ? `persona memory ${toolName} ok` : `${toolName}: ${res.error ?? "failed"}`,
       };
     }
     default:
