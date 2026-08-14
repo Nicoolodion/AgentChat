@@ -51,7 +51,7 @@ export async function POST(
 
   // Resolve owner and build persona instructions.
   const owner = await resolveOwner();
-  const model = normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
   const customAgentInstructions = await buildPersonaInstructions(persona, message);
 
   // Claim the session (blocks concurrent runs).

@@ -4,7 +4,7 @@
  * A Persona is a named agent with its own personality, memory directory, and
  * persistent Chat + AgentSession. Each persona maps to exactly one Matrix room
  * (the bot role-plays as that persona). Personas are completely independent:
- * "Emilia" and "Assistant" share nothing but the bot account.
+ * "My-Agent" and "Assistant" share nothing but the bot account.
  *
  * Registry: data/matrix/personas.json
  * Per-persona dir: data/matrix/personas/<normalized>/
@@ -39,6 +39,7 @@ export type Persona = {
   chatId: string;
   agentSessionId: string;
   personality: string;
+  model: string;
   createdAt: string;
 };
 
@@ -126,6 +127,7 @@ export async function getPersonaByRoom(roomId: string): Promise<Persona | null> 
 export type CreatePersonaInput = {
   name: string;
   personality: string;
+  model?: string;
 };
 
 const DEFAULT_PERSONALITY = `# Persona
@@ -160,7 +162,7 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   const personality = input.personality.trim() || DEFAULT_PERSONALITY;
   const id = `persona-${randomBytes(6).toString("hex")}`;
   const now = new Date().toISOString();
-  const model = normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  const model = normalizeDefaultModel(input.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
 
   // Ensure unique normalized name.
   const store = await loadStore();
@@ -214,6 +216,7 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
     chatId: chat.id,
     agentSessionId: session.id,
     personality,
+    model,
     createdAt: now,
   };
 
@@ -224,6 +227,23 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   });
 
   return persona;
+}
+
+export async function updatePersonaModel(id: string, model: string): Promise<boolean> {
+  return withLock(PERSONAS_FILE, async () => {
+    const store = await loadStore();
+    const persona = store.personas.find((p) => p.id === id);
+    if (!persona) return false;
+    persona.model = model;
+    await saveStore(store);
+    // Also update the chat's model so existing runs pick it up.
+    const { prisma } = await import("@/lib/prisma");
+    await prisma.chat.update({
+      where: { id: persona.chatId },
+      data: { model },
+    }).catch(() => undefined);
+    return true;
+  });
 }
 
 export async function deletePersona(id: string): Promise<boolean> {

@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   Bot,
   Brain,
+  ChevronDown,
+  ChevronRight,
   FileText,
   Folder,
   Loader2,
@@ -15,7 +17,7 @@ import {
   Send,
   Sparkles,
   Server,
-  ChevronRight,
+  Wrench,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/ui";
@@ -30,6 +32,7 @@ type Persona = {
   chatId: string;
   agentSessionId: string;
   personality: string;
+  model: string;
   createdAt: string;
 };
 
@@ -65,7 +68,21 @@ type StateResponse = {
   taskStats: { total: number; pending: number; running: number; paused: number; failed: number };
 };
 
-type SidePanel = "chat" | "personality" | "memory";
+type ModelInfo = {
+  id: string;
+  label?: string;
+  source?: string;
+};
+
+type ToolActivity = {
+  id: string;
+  name: string;
+  status: "running" | "done" | "error";
+  durationMs?: number;
+  error?: string;
+};
+
+type SidePanel = "personality" | "memory" | null;
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -74,8 +91,6 @@ function fmtTime(iso: string): string {
     return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   } catch { return iso; }
 }
-
-// ── SSE consumer ──────────────────────────────────────────────────────────
 
 async function consumeSse(
   body: ReadableStream<Uint8Array>,
@@ -121,12 +136,12 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
       const res = await fetch("/api/matrix/state", { cache: "no-store" });
       if (!res.ok) {
         setError(res.status === 401 ? "Unauthorized — please log in." : `Error ${res.status}`);
+        setLoading(false);
         return;
       }
       const data = (await res.json()) as StateResponse;
       setState(data);
       setError(null);
-      // Auto-select first persona if none selected.
       if (!selectedId && data.personas.length > 0) {
         setSelectedId(data.personas[0].id);
       }
@@ -139,24 +154,41 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
 
   useEffect(() => {
     let active = true;
-    const poll = async () => {
-      if (document.hidden) return;
+    const fetchState = async (initial: boolean) => {
+      if (!initial && document.hidden) return;
       try {
         const res = await fetch("/api/matrix/state", { cache: "no-store" });
         if (!active) return;
-        if (res.ok) {
-          const data = (await res.json()) as StateResponse;
-          if (active) setState(data);
+        if (!res.ok) {
+          if (initial) {
+            setError(res.status === 401 ? "Unauthorized — please log in." : `Error ${res.status}`);
+            setLoading(false);
+          }
+          return;
         }
-      } catch { /* ignore */ }
+        const data = (await res.json()) as StateResponse;
+        if (!active) return;
+        setState(data);
+        setError(null);
+        if (!selectedId && data.personas.length > 0) {
+          setSelectedId(data.personas[0].id);
+        }
+      } catch (e) {
+        if (initial) {
+          setError((e as Error).message);
+          setLoading(false);
+        }
+      } finally {
+        if (initial && active) setLoading(false);
+      }
     };
-    void poll();
-    refreshTimer.current = setInterval(poll, 15_000);
+    void fetchState(true);
+    refreshTimer.current = setInterval(() => void fetchState(false), 15_000);
     return () => {
       active = false;
       if (refreshTimer.current) clearInterval(refreshTimer.current);
     };
-  }, []);
+  }, [selectedId]);
 
   const selectedPersona = state?.personas.find((p) => p.id === selectedId) ?? null;
 
@@ -240,7 +272,7 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className={cn("truncate text-sm font-medium", selectedId === p.id ? "text-white" : "text-slate-300")}>{p.name}</p>
-                    <p className="truncate font-mono text-[10px] text-slate-600">{p.roomId ? p.roomId.slice(0, 20) : "no room"}</p>
+                    <p className="truncate text-[10px] text-slate-600">{p.model?.split("/").pop() ?? "no model"}</p>
                   </div>
                 </button>
               ))
@@ -251,7 +283,7 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
         {/* Main panel: Chat */}
         <main className="flex min-w-0 flex-1 flex-col">
           {selectedPersona ? (
-            <PersonaChat personaId={selectedPersona.id} personaName={selectedPersona.name} />
+            <PersonaChat personaId={selectedPersona.id} personaName={selectedPersona.name} personaModel={selectedPersona.model} />
           ) : (
             <div className="flex flex-1 items-center justify-center text-slate-600">
               {state?.enabled ? "Select or create a persona to start chatting." : "Configure Matrix to get started."}
@@ -273,20 +305,20 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
 
 // ── Persona chat panel ────────────────────────────────────────────────────
 
-function PersonaChat({ personaId, personaName }: { personaId: string; personaName: string }) {
+function PersonaChat({ personaId, personaName, personaModel }: { personaId: string; personaName: string; personaModel: string }) {
   const [session, setSession] = useState<SessionData | null>(null);
   const [loading, setLoading] = useState(true);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [streamContent, setStreamContent] = useState("");
   const [streamReasoning, setStreamReasoning] = useState("");
-  const [sidePanel, setSidePanel] = useState<SidePanel | null>(null);
+  const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
+  const [sidePanel, setSidePanel] = useState<SidePanel>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = async () => {
     try {
       const res = await fetch(`/api/matrix/personas/${personaId}/session`, {
         cache: "no-store",
@@ -296,12 +328,12 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
     } catch { /* ignore */ } finally {
       setLoading(false);
     }
-  }, [personaId]);
+  };
 
   useEffect(() => {
     let active = true;
-    const run = async () => {
-      setLoading(true);
+    const run = async (initial: boolean) => {
+      if (initial) setLoading(true);
       try {
         const res = await fetch(`/api/matrix/personas/${personaId}/session`, {
           cache: "no-store",
@@ -310,19 +342,23 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
         if (!active) return;
         if (res.ok) setSession((await res.json()) as SessionData);
       } catch { /* ignore */ } finally {
-        if (active) setLoading(false);
+        if (active && initial) setLoading(false);
       }
     };
-    void run();
-    return () => { active = false; };
+    void run(true);
+    // Poll for updates every 5s (catches first-run messages + Matrix replies)
+    pollTimer.current = setInterval(() => { if (active) void run(false); }, 5_000);
+    return () => {
+      active = false;
+      if (pollTimer.current) clearInterval(pollTimer.current);
+    };
   }, [personaId]);
 
-  // Auto-scroll to bottom on new messages.
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [session?.chat?.messages, streamContent]);
+  }, [session?.chat?.messages, streamContent, toolActivity]);
 
   const send = async () => {
     if (!input.trim() || sending) return;
@@ -332,16 +368,13 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
     setError(null);
     setStreamContent("");
     setStreamReasoning("");
-
-    const ac = new AbortController();
-    abortRef.current = ac;
+    setToolActivity([]);
 
     try {
       const res = await fetch(`/api/matrix/personas/${personaId}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
         body: JSON.stringify({ message }),
-        signal: ac.signal,
       });
 
       if (!res.ok) {
@@ -357,12 +390,19 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
           case "reasoning":
             setStreamReasoning((prev) => prev + (data.text as string ?? ""));
             break;
+          case "tool_start":
+            setToolActivity((prev) => [...prev, { id: data.toolCallId as string, name: data.toolName as string, status: "running" }]);
+            break;
+          case "tool_done":
+            setToolActivity((prev) => prev.map((t) => t.id === data.toolCallId ? { ...t, status: data.ok ? "done" : "error", durationMs: data.durationMs as number, error: data.error as string } : t));
+            break;
           case "error":
             setError(data.message as string);
             break;
           case "done":
             setStreamContent("");
             setStreamReasoning("");
+            setToolActivity([]);
             void load();
             break;
         }
@@ -373,7 +413,6 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
       }
     } finally {
       setSending(false);
-      abortRef.current = null;
     }
   };
 
@@ -381,7 +420,7 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
   const isRunning = session?.sessionStatus === "thinking" || session?.sessionStatus === "executing" || sending;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 flex-1 flex-col">
       {/* Persona header */}
       <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-2.5">
         <div className="flex items-center gap-2">
@@ -396,7 +435,7 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-lg p-1.5 transition", sidePanel === "memory" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Memory">
+          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-lg p-1.5 transition", sidePanel === "memory" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Memory & Storage">
             <Folder className="h-4 w-4" />
           </button>
           <button onClick={() => setSidePanel(sidePanel === "personality" ? null : "personality")} className={cn("rounded-lg p-1.5 transition", sidePanel === "personality" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Personality">
@@ -405,23 +444,55 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
         </div>
       </div>
 
-      {/* Messages */}
+      {/* Messages + activity */}
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {loading ? (
           <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-slate-600" /></div>
-        ) : messages.length === 0 && !streamContent ? (
-          <div className="py-12 text-center text-slate-600 text-sm">
-            No messages yet. The persona hasn&apos;t introduced itself.
-          </div>
         ) : (
           <div className="mx-auto max-w-3xl space-y-4">
+            {messages.length === 0 && !streamContent && !sending && (
+              <div className="py-12 text-center text-sm text-slate-600">
+                No messages yet. The persona is introducing itself…
+                <Loader2 className="ml-2 inline h-4 w-4 animate-spin" />
+              </div>
+            )}
             {messages.map((m) => (
               <MessageBubble key={m.id} role={m.role} content={m.content} reasoning={m.reasoning} createdAt={m.createdAt} personaName={personaName} />
             ))}
-            {streamContent && (
-              <MessageBubble role="assistant" content={streamContent} reasoning={streamReasoning} personaName={personaName} streaming />
+            {/* Tool activity */}
+            {toolActivity.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-white/5 bg-slate-900/40 p-3">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                  <Wrench className="h-3 w-3" /> Tool Activity
+                </p>
+                {toolActivity.map((t) => (
+                  <div key={t.id} className="flex items-center gap-2 text-xs">
+                    {t.status === "running" ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-teal-400" />
+                    ) : t.status === "error" ? (
+                      <X className="h-3 w-3 text-red-400" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3 text-teal-400/60" />
+                    )}
+                    <span className="font-mono text-slate-300">{t.name}</span>
+                    {t.durationMs != null && <span className="text-slate-600">({Math.round(t.durationMs)}ms)</span>}
+                    {t.error && <span className="text-red-400">— {t.error}</span>}
+                  </div>
+                ))}
+              </div>
             )}
-            {sending && !streamContent && (
+            {/* Streaming reasoning */}
+            {streamReasoning && (
+              <div className="rounded-xl border border-white/5 bg-slate-900/40 p-3">
+                <p className="mb-1 text-xs font-medium text-slate-500">thinking…</p>
+                <pre className="whitespace-pre-wrap text-[11px] leading-relaxed text-slate-400">{streamReasoning}</pre>
+              </div>
+            )}
+            {/* Streaming content */}
+            {streamContent && (
+              <MessageBubble role="assistant" content={streamContent} personaName={personaName} streaming />
+            )}
+            {sending && !streamContent && !streamReasoning && toolActivity.length === 0 && (
               <div className="flex items-center gap-2 text-sm text-slate-500">
                 <Loader2 className="h-4 w-4 animate-spin" /> {personaName} is thinking…
               </div>
@@ -449,6 +520,7 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
             rows={1}
             className="max-h-32 flex-1 resize-none rounded-xl border border-white/10 bg-slate-900/60 px-4 py-2.5 text-sm text-white outline-none focus:border-teal-500/50"
             style={{ minHeight: "42px" }}
+            disabled={sending}
           />
           <button
             onClick={send}
@@ -460,9 +532,9 @@ function PersonaChat({ personaId, personaName }: { personaId: string; personaNam
         </div>
       </div>
 
-      {/* Side panel */}
+      {/* Side panels */}
       {sidePanel === "personality" && session && (
-        <PersonalityPanel personaId={personaId} initialContent={session.personality} onClose={() => setSidePanel(null)} />
+        <PersonalityPanel personaId={personaId} personaModel={personaModel} initialContent={session.personality} onClose={() => setSidePanel(null)} />
       )}
       {sidePanel === "memory" && (
         <MemoryPanel personaId={personaId} onClose={() => setSidePanel(null)} />
@@ -514,8 +586,34 @@ function MessageBubble({ role, content, reasoning, createdAt, personaName, strea
 function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
   const [name, setName] = useState("");
   const [personality, setPersonality] = useState("");
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [defaultModel, setDefaultModel] = useState<string>("");
+  const [selectedModel, setSelectedModel] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modelOpen, setModelOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      try {
+        const res = await fetch("/api/models", { cache: "no-store" });
+        if (!active) return;
+        if (res.ok) {
+          const data = await res.json();
+          const list = (data.models ?? []) as ModelInfo[];
+          const dm = data.defaultModel as string;
+          if (active) {
+            setModels(list);
+            setDefaultModel(dm);
+            setSelectedModel(dm);
+          }
+        }
+      } catch { /* ignore */ }
+    };
+    void run();
+    return () => { active = false; };
+  }, []);
 
   const submit = async () => {
     if (!name.trim()) return;
@@ -525,7 +623,7 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
       const res = await fetch("/api/matrix/personas", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
-        body: JSON.stringify({ name: name.trim(), personality: personality.trim() }),
+        body: JSON.stringify({ name: name.trim(), personality: personality.trim(), model: selectedModel || defaultModel }),
       });
       if (!res.ok) {
         const j = await res.json().catch(() => null);
@@ -561,6 +659,37 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
               onKeyDown={(e) => e.key === "Enter" && submit()}
             />
           </div>
+          {/* Model picker */}
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-400">Model</label>
+            <div className="relative">
+              <button
+                onClick={() => setModelOpen(!modelOpen)}
+                className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+              >
+                <span className="truncate">{selectedModel || defaultModel || "Select model…"}</span>
+                <ChevronDown className={cn("h-4 w-4 shrink-0 text-slate-400 transition", modelOpen && "rotate-180")} />
+              </button>
+              {modelOpen && (
+                <div className="absolute z-10 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-white/10 bg-slate-900 shadow-xl">
+                  {models.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-500">Loading models…</div>
+                  ) : (
+                    models.map((m) => (
+                      <button
+                        key={m.id}
+                        onClick={() => { setSelectedModel(m.id); setModelOpen(false); }}
+                        className={cn("flex w-full items-center justify-between px-3 py-2 text-left text-sm transition hover:bg-slate-800", selectedModel === m.id ? "text-teal-300" : "text-slate-300")}
+                      >
+                        <span className="truncate">{m.id}</span>
+                        {selectedModel === m.id && <ChevronRight className="h-3 w-3 shrink-0" />}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-400">Base personality (optional)</label>
             <textarea
@@ -581,7 +710,7 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
             disabled={busy || !name.trim()}
             className="rounded-lg bg-teal-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-teal-400 disabled:opacity-40"
           >
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Create"}
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Create & Introduce"}
           </button>
         </div>
       </div>
@@ -589,9 +718,14 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
   );
 }
 
-// ── Personality panel ─────────────────────────────────────────────────────
+// ── Personality panel (wider) ───────────────────────────────────────────────
 
-function PersonalityPanel({ personaId, initialContent, onClose }: { personaId: string; initialContent: string; onClose: () => void }) {
+function PersonalityPanel({ personaId, personaModel, initialContent, onClose }: {
+  personaId: string;
+  personaModel: string;
+  initialContent: string;
+  onClose: () => void;
+}) {
   const [content, setContent] = useState(initialContent);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -614,12 +748,13 @@ function PersonalityPanel({ personaId, initialContent, onClose }: { personaId: s
   };
 
   return (
-    <div className="absolute inset-0 z-40 flex flex-col bg-slate-950/95" style={{ maxWidth: "480px", right: 0, left: "auto" }}>
+    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
       <div className="flex items-center justify-between border-b border-white/10 p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
           <Brain className="h-4 w-4 text-teal-400" /> Personality
         </h3>
         <div className="flex items-center gap-2">
+          <span className="font-mono text-[10px] text-slate-600">model: {personaModel}</span>
           <button onClick={save} disabled={saving || !dirty} className="inline-flex items-center gap-1.5 rounded-lg bg-teal-500/15 px-3 py-1.5 text-xs font-medium text-teal-300 ring-1 ring-teal-500/30 transition hover:bg-teal-500/25 disabled:opacity-40">
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} {saved ? "Saved!" : "Save"}
           </button>
@@ -651,7 +786,6 @@ function MemoryPanel({ personaId, onClose }: { personaId: string; onClose: () =>
   const [fileContent, setFileContent] = useState<{ path: string; content: string } | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
 
-  // Build query params for the active view.
   const queryParams = (path: string, action: "list" | "read" = "list") => {
     if (view === "memories") return `type=memories&path=${encodeURIComponent(path)}&action=${action}`;
     const storage = view === "temp" ? "temporary" : "permanent";
@@ -709,7 +843,7 @@ function MemoryPanel({ personaId, onClose }: { personaId: string; onClose: () =>
   const rootLabel = view === "memories" ? "memories/" : view === "temp" ? "storage/temporary/" : "storage/permanent/";
 
   return (
-    <div className="absolute inset-0 z-40 flex flex-col bg-slate-950/95" style={{ maxWidth: "480px", right: 0, left: "auto" }}>
+    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
       <div className="flex items-center justify-between border-b border-white/10 p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
           <Folder className="h-4 w-4 text-teal-400" /> Memory & Storage

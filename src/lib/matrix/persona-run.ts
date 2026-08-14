@@ -18,6 +18,7 @@ import { buildPersonaInstructions } from "./personas";
 import { PERSONA_TOOL_SCHEMAS, PERSONA_TOOL_PROMPT } from "./persona-memory";
 import { sendText } from "./client";
 import type { Persona } from "./personas";
+import { logAction } from "./memory";
 
 export type PersonaRunResult = {
   content: string;
@@ -35,7 +36,7 @@ export async function runPersonaMessage(
   opts: { postToMatrix?: boolean; skipPersistence?: boolean } = {},
 ): Promise<PersonaRunResult> {
   const owner = await resolveOwner();
-  const model = normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
   const customAgentInstructions = await buildPersonaInstructions(persona, message);
 
   const claim = await claimAgentSessionForRun(persona.agentSessionId);
@@ -98,10 +99,12 @@ export async function runPersonaMessage(
       await sendText(persona.roomId, completion.content || "(no response)").catch(() => undefined);
     }
 
+    await logAction(`persona-run: ${persona.name} run completed (${completion.toolCallsCount} tool calls, ${completion.usageTotalTokens ?? 0} tokens)`).catch(() => undefined);
     return { content: completion.content, reasoning: completion.reasoning };
   } catch (err) {
     const msg = (err as Error)?.name === "AbortError" ? "Stopped." : (err as Error)?.message ?? "Agent run failed";
     await appendMessageToChat({ chatId: persona.chatId, role: "assistant", content: msg, userKey: owner.userKey });
+    await logAction(`persona-run: ${persona.name} run failed: ${msg}`).catch(() => undefined);
     return { content: msg, error: msg };
   } finally {
     agentSignals.delete(persona.agentSessionId);

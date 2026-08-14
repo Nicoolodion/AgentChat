@@ -24,6 +24,7 @@ export async function GET(request: Request) {
 const createSchema = z.object({
   name: z.string().min(1).max(80),
   personality: z.string().max(50_000).optional(),
+  model: z.string().max(150).optional(),
 });
 
 export async function POST(request: Request) {
@@ -41,6 +42,7 @@ export async function POST(request: Request) {
     const persona = await createPersona({
       name: parsed.data.name,
       personality: parsed.data.personality ?? "",
+      model: parsed.data.model,
     });
     // Trigger the first run ("Introduce yourself") asynchronously so the
     // HTTP response returns immediately. The run posts to the Matrix room
