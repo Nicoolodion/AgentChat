@@ -422,9 +422,12 @@ services:
 
   # ── Conduit (Matrix homeserver) ────────────────────────────────────────────
   # Self-hosted Matrix server for Agent<->User messaging, scheduled tasks and
-  # the persona/agent/chat runtime modes (Agent Matrix spec). Runs under the
-  # "matrix" profile so a non-Matrix deploy omits it; start with:
-  #   docker compose --profile full --profile matrix up -d
+  # the persona/agent/chat runtime modes (Agent Matrix spec). On the "full"
+  # profile (like ntfy/searxng/sandbox) so it starts with the normal stack:
+  #   docker compose --profile full up -d
+  # The app's matrix integration is self-gating: the bot + scheduler stay idle
+  # until MATRIX_HOMESERVER_URL is set in .env, so a running-but-unconfigured
+  # Conduit costs nothing but a lightweight Rust process.
   #
   # Two reachability paths:
   #   1. In-stack: the app/bot container reaches it at http://conduit:6167 over
@@ -444,7 +447,7 @@ services:
     container_name: chatinterface-conduit
     restart: unless-stopped
     pull_policy: always
-    profiles: ["matrix"]
+    profiles: ["full"]
     networks:
       - app-net
     ports:

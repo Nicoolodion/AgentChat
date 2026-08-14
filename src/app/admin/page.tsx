@@ -1,0 +1,26 @@
+import { redirect } from "next/navigation";
+
+import { resolveServerAuthContext } from "@/lib/auth";
+import { env } from "@/lib/env";
+import { MatrixAdmin } from "@/components/admin/matrix-admin";
+
+export const metadata = {
+  title: "Admin — Matrix Oversight",
+  description: "Personas, tasks, memory, and logs for the Matrix agent.",
+};
+
+export default async function AdminPage() {
+  const auth = await resolveServerAuthContext();
+
+  if (env.AUTH_REQUIRED && !auth) {
+    redirect("/login?next=/admin");
+  }
+
+  const matrixEnabled = Boolean(env.MATRIX_HOMESERVER_URL);
+
+  return (
+    <main className="min-h-screen bg-slate-950 text-slate-100">
+      <MatrixAdmin matrixEnabled={matrixEnabled} />
+    </main>
+  );
+}

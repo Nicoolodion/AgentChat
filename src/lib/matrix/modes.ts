@@ -127,6 +127,11 @@ async function loadRoomMap(): Promise<RoomMap> {
   return readJsonFile<RoomMap>(matrixDir(ROOM_MAP_FILE), {});
 }
 
+/** Snapshot of room → chat/session mapping (rooms.json), for the admin UI. */
+export async function getRoomMap(): Promise<RoomMap> {
+  return loadRoomMap();
+}
+
 async function ensureRoomSession(
   roomId: string,
   roomName: string,

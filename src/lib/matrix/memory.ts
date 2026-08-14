@@ -120,6 +120,11 @@ export async function getRecentConversationSummaries(roomId: string, limit = 4):
   return list.slice(-limit);
 }
 
+/** Full conversation index (all rooms) — used by the admin oversight UI. */
+export async function getConversationIndex(): Promise<ConversationIndex> {
+  return loadConversationIndex();
+}
+
 // ── Daily logs ─────────────────────────────────────────────────────────────
 
 function logFileForToday(): string {
