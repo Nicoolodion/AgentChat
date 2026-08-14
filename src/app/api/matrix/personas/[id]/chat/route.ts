@@ -83,6 +83,15 @@ export async function POST(
       try {
         sendSseEvent(controller, "session", { session: { id: persona.agentSessionId, status: "thinking" } });
 
+        // Post an "I'm on it" notice to Matrix for long-looking tasks.
+        if (persona.roomId && env.MATRIX_HOMESERVER_URL) {
+          const seemsLong = /search|research|analyze|generate|create|build|download|fetch|convert|write a|make a|find|compare|summarize/i.test(message);
+          if (seemsLong) {
+            const { sendNotice } = await import("@/lib/matrix/client");
+            await sendNotice(persona.roomId, `On it — working on: "${message.slice(0, 100)}"`).catch(() => undefined);
+          }
+        }
+
         const completion = await runAgentExecution({
           sessionId: persona.agentSessionId,
           userMessage: message,

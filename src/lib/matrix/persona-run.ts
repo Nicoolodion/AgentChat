@@ -16,7 +16,7 @@ import { claimAgentSessionForRun, agentSignals } from "@/lib/agent/runner-store"
 import { resolveOwner } from "./modes";
 import { buildPersonaInstructions } from "./personas";
 import { PERSONA_TOOL_SCHEMAS, PERSONA_TOOL_PROMPT } from "./persona-memory";
-import { sendText } from "./client";
+import { sendText, sendNotice } from "./client";
 import type { Persona } from "./personas";
 import { logAction } from "./memory";
 
@@ -25,6 +25,12 @@ export type PersonaRunResult = {
   reasoning?: string;
   error?: string;
 };
+
+/** Estimate whether a task will take long (heuristic: mentions tool use, search, etc). */
+function looksLong(message: string): boolean {
+  const m = message.toLowerCase();
+  return /search|research|analyze|generate|create|build|download|fetch|convert|write a|make a|find|compare|summarize/.test(m);
+}
 
 /**
  * Run a message through a persona: inject personality + memory tools, call the
@@ -52,6 +58,13 @@ export async function runPersonaMessage(
       content: message,
       userKey: owner.userKey,
     });
+  }
+
+  // For long-looking tasks, send an "I'm on it" notice to the Matrix room so
+  // the operator isn't left waiting with no feedback.
+  const isFirstRun = opts.skipPersistence === true;
+  if (!isFirstRun && opts.postToMatrix !== false && persona.roomId && env.MATRIX_HOMESERVER_URL && looksLong(message)) {
+    await sendNotice(persona.roomId, `On it — working on: "${message.slice(0, 100)}"`).catch(() => undefined);
   }
 
   const priorConversation = await getConversationForModel({

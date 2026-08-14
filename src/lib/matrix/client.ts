@@ -203,6 +203,87 @@ export async function sendText(
   return res.event_id;
 }
 
+/** Upload media to the Matrix media store, returning the mxc:// URI. */
+export async function uploadMedia(
+  data: Buffer | Uint8Array,
+  mimeType: string,
+  filename?: string,
+): Promise<string> {
+  const token = await resolveToken();
+  const url = `${base()}/_matrix/media/v3/upload`;
+  const sp = new URLSearchParams();
+  if (filename) sp.set("filename", filename);
+  const res = await fetch(`${url}?${sp.toString()}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": mimeType,
+    },
+    body: (data instanceof Uint8Array ? data : new Uint8Array(data)) as BodyInit,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Matrix media upload failed (${res.status}): ${text}`);
+  }
+  const json = (await res.json()) as { content_uri?: string };
+  if (!json.content_uri) throw new Error("Media upload returned no content_uri");
+  return json.content_uri;
+}
+
+type MediaInfo = {
+  mimetype?: string;
+  size?: number;
+  w?: number;
+  h?: number;
+  duration?: number;
+};
+
+/** Send a media event (m.image / m.video / m.file / m.audio) to a room. */
+export async function sendMedia(
+  roomId: string,
+  msgtype: "m.image" | "m.video" | "m.file" | "m.audio",
+  mxcUri: string,
+  body: string,
+  info?: MediaInfo,
+): Promise<string> {
+  const token = await resolveToken();
+  const txId = `$${randomBytes(8).toString("hex")}-${Date.now()}`;
+  const content: Record<string, unknown> = {
+    msgtype,
+    body,
+    url: mxcUri,
+  };
+  if (info) content.info = info;
+  const res = await httpJson<{ event_id: string }>(
+    "PUT",
+    `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txId}`,
+    token,
+    content,
+  );
+  return res.event_id;
+}
+
+/** Convenience: upload a buffer + send it as media in one call. */
+export async function sendMediaFile(
+  roomId: string,
+  data: Buffer,
+  mimeType: string,
+  filename: string,
+  opts: { width?: number; height?: number; duration?: number } = {},
+): Promise<string> {
+  const mxc = await uploadMedia(data, mimeType, filename);
+  const msgtype =
+    mimeType.startsWith("image/") ? "m.image"
+    : mimeType.startsWith("video/") ? "m.video"
+    : mimeType.startsWith("audio/") ? "m.audio"
+    : "m.file";
+  const info: MediaInfo = { mimetype: mimeType, size: data.length };
+  if (opts.width) info.w = opts.width;
+  if (opts.height) info.h = opts.height;
+  if (opts.duration) info.duration = opts.duration;
+  return sendMedia(roomId, msgtype, mxc, filename, info);
+}
+
 /** Send a notice (used for system/oversight replies so they read as the bot). */
 export function sendNotice(roomId: string, text: string): Promise<string> {
   return sendTextRaw(roomId, text, "m.notice");
@@ -332,7 +413,15 @@ async function getRoomMembers(roomId: string, token: string): Promise<string[]> 
 }
 
 /** Backfill recent message events for context (spec §11 get_room_history). */
-export type HistoryEvent = { eventId: string; sender: string; body: string; ts: number };
+export type HistoryEvent = {
+  eventId: string;
+  sender: string;
+  body: string;
+  ts: number;
+  msgtype?: string;
+  mxcUrl?: string;
+  info?: { mimetype?: string; size?: number; w?: number; h?: number };
+};
 
 export async function getRoomHistory(roomId: string, limit = 20): Promise<HistoryEvent[]> {
   const token = await resolveToken();
@@ -346,13 +435,20 @@ export async function getRoomHistory(roomId: string, limit = 20): Promise<Histor
   const events: HistoryEvent[] = [];
   for (const ev of res.chunk ?? []) {
     if (ev.type !== "m.room.message") continue;
-    const body = ev.content?.body;
+    const content = ev.content ?? {};
+    const body = content.body;
     if (typeof body !== "string") continue;
+    const msgtype = typeof content.msgtype === "string" ? content.msgtype : undefined;
+    const mxcUrl = typeof content.url === "string" ? content.url : undefined;
+    const info = content.info as { mimetype?: string; size?: number; w?: number; h?: number } | undefined;
     events.push({
       eventId: ev.event_id ?? "",
       sender: ev.sender ?? "",
       body,
       ts: ev.origin_server_ts ?? 0,
+      msgtype,
+      mxcUrl,
+      info,
     });
   }
   return events;
@@ -365,7 +461,15 @@ export type SyncResult = {
   invites: string[];
 };
 
-type InboundEvent = { eventId: string; sender: string; body: string; ts: number };
+type InboundEvent = {
+  eventId: string;
+  sender: string;
+  body: string;
+  ts: number;
+  msgtype?: string;
+  mxcUrl?: string;
+  info?: { mimetype?: string; size?: number; w?: number; h?: number };
+};
 
 /** Perform one incremental /sync poll. Returns only m.room.message text events. */
 export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
@@ -389,13 +493,23 @@ export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
     const events: InboundEvent[] = [];
     for (const ev of roomData.timeline?.events ?? []) {
       if (ev.type !== "m.room.message") continue;
-      const body = ev.content?.body;
-      if (typeof body !== "string" || !body.trim()) continue;
+      const content = ev.content ?? {};
+      const body = content.body;
+      if (typeof body !== "string") continue;
+      // For media events (m.image etc), body is often the filename and may be
+      // empty for some clients — accept it as long as there's a url.
+      const msgtype = typeof content.msgtype === "string" ? content.msgtype : undefined;
+      const mxcUrl = typeof content.url === "string" ? content.url : undefined;
+      const info = content.info as { mimetype?: string; size?: number; w?: number; h?: number } | undefined;
+      if (!body.trim() && !mxcUrl) continue;
       events.push({
         eventId: ev.event_id ?? "",
         sender: ev.sender ?? "",
         body,
         ts: ev.origin_server_ts ?? Date.now(),
+        msgtype,
+        mxcUrl,
+        info,
       });
     }
     const nameEvent = roomData.state?.events?.find((s) => s.type === "m.room.name");
@@ -410,6 +524,34 @@ export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
 /** Reset sync state so the next sync is full-state (used on reconnect). */
 export function resetSync(): void {
   activeSync = {};
+}
+
+/** Download media from a mxc:// URI. Returns the binary + content-type. */
+export async function downloadMedia(mxcUri: string): Promise<{ data: Buffer; contentType: string }> {
+  // mxc://server/mediaId
+  const match = mxcUri.match(/^mxc:\/\/([^/]+)\/(.+)$/);
+  if (!match) throw new Error(`Invalid mxc URI: ${mxcUri}`);
+  const [, server, mediaId] = match;
+  const token = await resolveToken();
+  const url = `${base()}/_matrix/client/v1/media/download/${encodeURIComponent(server)}/${encodeURIComponent(mediaId)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+    redirect: "follow",
+  });
+  if (!res.ok) {
+    throw new Error(`Media download failed (${res.status}) for ${mxcUri}`);
+  }
+  const data = Buffer.from(await res.arrayBuffer());
+  const contentType = res.headers.get("content-type") ?? "application/octet-stream";
+  return { data, contentType };
+}
+
+/** Convert an mxc:// URI to an HTTP URL (for client-side preview). */
+export function mxcToHttp(mxcUri: string): string {
+  const match = mxcUri.match(/^mxc:\/\/([^/]+)\/(.+)$/);
+  if (!match) return mxcUri;
+  const [, server, mediaId] = match;
+  return `${base()}/_matrix/client/v1/media/download/${encodeURIComponent(server)}/${encodeURIComponent(mediaId)}`;
 }
 
 export { LOCK_RETRY_MS };

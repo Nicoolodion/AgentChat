@@ -6,8 +6,10 @@ import {
   ArrowLeft,
   Bot,
   Brain,
+  BrainCircuit,
   ChevronDown,
   ChevronRight,
+  Edit2,
   FileText,
   Folder,
   Loader2,
@@ -17,10 +19,13 @@ import {
   Send,
   Sparkles,
   Server,
+  Trash2,
   Wrench,
   X,
+  Activity as ActivityIcon,
 } from "lucide-react";
 import { cn } from "@/lib/ui";
+import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -80,9 +85,10 @@ type ToolActivity = {
   status: "running" | "done" | "error";
   durationMs?: number;
   error?: string;
+  args?: string;
 };
 
-type SidePanel = "personality" | "memory" | null;
+type SidePanel = "personality" | "memory" | "activity" | "files" | null;
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -121,6 +127,17 @@ async function consumeSse(
   }
 }
 
+function summarizeArgs(args: Record<string, unknown>): string {
+  const entries = Object.entries(args);
+  if (entries.length === 0) return "";
+  const parts = entries.slice(0, 2).map(([k, v]) => {
+    const s = typeof v === "string" ? v : JSON.stringify(v);
+    return `${k}=${s.length > 60 ? s.slice(0, 57) + "…" : s}`;
+  });
+  if (entries.length > 2) parts.push(`+${entries.length - 2}`);
+  return parts.join(", ");
+}
+
 // ── Main component ────────────────────────────────────────────────────────
 
 export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
@@ -129,6 +146,7 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<Persona | null>(null);
   const refreshTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const refresh = useCallback(async () => {
@@ -147,7 +165,6 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
       }
     } catch (e) {
       setError((e as Error).message);
-    } finally {
       setLoading(false);
     }
   }, [selectedId]);
@@ -256,15 +273,16 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
               </div>
             ) : (
               state.personas.map((p) => (
-                <button
+                <div
                   key={p.id}
-                  onClick={() => setSelectedId(p.id)}
                   className={cn(
-                    "flex w-full items-center gap-2.5 border-l-2 px-3 py-2.5 text-left transition",
+                    "group flex items-center gap-2.5 border-l-2 px-3 py-2.5 text-left transition",
                     selectedId === p.id
                       ? "border-teal-400 bg-teal-500/5"
                       : "border-transparent hover:bg-slate-900/60",
                   )}
+                  onClick={() => setSelectedId(p.id)}
+                  role="button"
                 >
                   <div className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-sm font-semibold",
                     selectedId === p.id ? "bg-teal-500/20 text-teal-300" : "bg-slate-800 text-slate-400")}>
@@ -274,7 +292,16 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
                     <p className={cn("truncate text-sm font-medium", selectedId === p.id ? "text-white" : "text-slate-300")}>{p.name}</p>
                     <p className="truncate text-[10px] text-slate-600">{p.model?.split("/").pop() ?? "no model"}</p>
                   </div>
-                </button>
+                  <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setEditing(p); }}
+                      className="rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-teal-300"
+                      title="Edit"
+                    >
+                      <Edit2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
               ))
             )}
           </div>
@@ -283,7 +310,7 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
         {/* Main panel: Chat */}
         <main className="flex min-w-0 flex-1 flex-col">
           {selectedPersona ? (
-            <PersonaChat personaId={selectedPersona.id} personaName={selectedPersona.name} personaModel={selectedPersona.model} />
+            <PersonaChat personaId={selectedPersona.id} personaName={selectedPersona.name} personaModel={selectedPersona.model} agentSessionId={selectedPersona.agentSessionId} />
           ) : (
             <div className="flex flex-1 items-center justify-center text-slate-600">
               {state?.enabled ? "Select or create a persona to start chatting." : "Configure Matrix to get started."}
@@ -299,13 +326,21 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
           onCreated={(id) => { setCreating(false); setSelectedId(id); void refresh(); }}
         />
       )}
+      {/* Edit persona modal */}
+      {editing && (
+        <EditPersonaModal
+          persona={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); void refresh(); }}
+        />
+      )}
     </div>
   );
 }
 
 // ── Persona chat panel ────────────────────────────────────────────────────
 
-function PersonaChat({ personaId, personaName, personaModel }: { personaId: string; personaName: string; personaModel: string }) {
+function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: { personaId: string; personaName: string; personaModel: string; agentSessionId: string }) {
   const [session, setSession] = useState<SessionData | null>(null);
   const [loading, setLoading] = useState(true);
   const [input, setInput] = useState("");
@@ -315,20 +350,9 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
   const [toolActivity, setToolActivity] = useState<ToolActivity[]>([]);
   const [sidePanel, setSidePanel] = useState<SidePanel>(null);
   const [error, setError] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<{ path: string; name: string; mimeType: string } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const load = async () => {
-    try {
-      const res = await fetch(`/api/matrix/personas/${personaId}/session`, {
-        cache: "no-store",
-        headers: { "X-Requested-With": "ChatInterface" },
-      });
-      if (res.ok) setSession((await res.json()) as SessionData);
-    } catch { /* ignore */ } finally {
-      setLoading(false);
-    }
-  };
 
   useEffect(() => {
     let active = true;
@@ -346,7 +370,6 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
       }
     };
     void run(true);
-    // Poll for updates every 5s (catches first-run messages + Matrix replies)
     pollTimer.current = setInterval(() => { if (active) void run(false); }, 5_000);
     return () => {
       active = false;
@@ -391,7 +414,7 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
             setStreamReasoning((prev) => prev + (data.text as string ?? ""));
             break;
           case "tool_start":
-            setToolActivity((prev) => [...prev, { id: data.toolCallId as string, name: data.toolName as string, status: "running" }]);
+            setToolActivity((prev) => [...prev, { id: data.toolCallId as string, name: data.toolName as string, status: "running", args: summarizeArgs(data.arguments as Record<string, unknown>) }]);
             break;
           case "tool_done":
             setToolActivity((prev) => prev.map((t) => t.id === data.toolCallId ? { ...t, status: data.ok ? "done" : "error", durationMs: data.durationMs as number, error: data.error as string } : t));
@@ -416,6 +439,13 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
     }
   };
 
+  const load = async () => {
+    try {
+      const res = await fetch(`/api/matrix/personas/${personaId}/session`, { cache: "no-store", headers: { "X-Requested-With": "ChatInterface" } });
+      if (res.ok) setSession((await res.json()) as SessionData);
+    } catch { /* ignore */ }
+  };
+
   const messages = session?.chat?.messages ?? [];
   const isRunning = session?.sessionStatus === "thinking" || session?.sessionStatus === "executing" || sending;
 
@@ -435,8 +465,14 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-lg p-1.5 transition", sidePanel === "memory" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Memory & Storage">
+          <button onClick={() => setSidePanel(sidePanel === "files" ? null : "files")} className={cn("rounded-lg p-1.5 transition", sidePanel === "files" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Workspace Files">
             <Folder className="h-4 w-4" />
+          </button>
+          <button onClick={() => setSidePanel(sidePanel === "activity" ? null : "activity")} className={cn("rounded-lg p-1.5 transition", sidePanel === "activity" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Activity & Thoughts">
+            <ActivityIcon className="h-4 w-4" />
+          </button>
+          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-lg p-1.5 transition", sidePanel === "memory" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Persona Memory & Storage">
+            <BrainCircuit className="h-4 w-4" />
           </button>
           <button onClick={() => setSidePanel(sidePanel === "personality" ? null : "personality")} className={cn("rounded-lg p-1.5 transition", sidePanel === "personality" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Personality">
             <Brain className="h-4 w-4" />
@@ -475,18 +511,19 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
                       <ChevronRight className="h-3 w-3 text-teal-400/60" />
                     )}
                     <span className="font-mono text-slate-300">{t.name}</span>
+                    {t.args && <span className="truncate text-slate-600">({t.args})</span>}
                     {t.durationMs != null && <span className="text-slate-600">({Math.round(t.durationMs)}ms)</span>}
                     {t.error && <span className="text-red-400">— {t.error}</span>}
                   </div>
                 ))}
               </div>
             )}
-            {/* Streaming reasoning */}
+            {/* Streaming reasoning (collapsible, only during run) */}
             {streamReasoning && (
-              <div className="rounded-xl border border-white/5 bg-slate-900/40 p-3">
-                <p className="mb-1 text-xs font-medium text-slate-500">thinking…</p>
-                <pre className="whitespace-pre-wrap text-[11px] leading-relaxed text-slate-400">{streamReasoning}</pre>
-              </div>
+              <details className="rounded-xl border border-white/5 bg-slate-900/40 p-3" open>
+                <summary className="cursor-pointer text-xs font-medium text-slate-500">thinking…</summary>
+                <pre className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-400">{streamReasoning}</pre>
+              </details>
             )}
             {/* Streaming content */}
             {streamContent && (
@@ -536,9 +573,81 @@ function PersonaChat({ personaId, personaName, personaModel }: { personaId: stri
       {sidePanel === "personality" && session && (
         <PersonalityPanel personaId={personaId} personaModel={personaModel} initialContent={session.personality} onClose={() => setSidePanel(null)} />
       )}
+      {sidePanel === "files" && (
+        <FilesPanel agentSessionId={agentSessionId} onClose={() => setSidePanel(null)} onPreview={setPreviewFile} />
+      )}
       {sidePanel === "memory" && (
         <MemoryPanel personaId={personaId} onClose={() => setSidePanel(null)} />
       )}
+      {sidePanel === "activity" && (
+        <ActivityPanel personaId={personaId} onClose={() => setSidePanel(null)} />
+      )}
+
+      {/* File preview overlay */}
+      {previewFile && (
+        <FilePreviewModal file={previewFile} agentSessionId={agentSessionId} onClose={() => setPreviewFile(null)} />
+      )}
+    </div>
+  );
+}
+
+// ── File preview overlay ──────────────────────────────────────────────────
+
+function FilePreviewModal({ file, agentSessionId, onClose }: {
+  file: { path: string; name: string; mimeType: string };
+  agentSessionId: string;
+  onClose: () => void;
+}) {
+  const url = `/api/agent/sessions/${agentSessionId}/files/download?path=${encodeURIComponent(file.path)}&mimeType=${encodeURIComponent(file.mimeType)}`;
+  const isImage = file.mimeType.startsWith("image/");
+  const isText = file.mimeType.startsWith("text/") || file.mimeType === "application/json";
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [loading, setLoading] = useState(isText);
+
+  useEffect(() => {
+    if (!isText) return;
+    let active = true;
+    const run = async () => {
+      try {
+        const res = await fetch(url);
+        if (!active) return;
+        if (res.ok) setTextContent(await res.text());
+      } catch { /* ignore */ } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void run();
+    return () => { active = false; };
+  }, [url, isText]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-900" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between border-b border-white/10 p-3">
+          <span className="truncate font-mono text-xs text-slate-400">{file.path}</span>
+          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto p-4">
+          {isImage ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={url} alt={file.name} className="mx-auto max-h-[70vh] rounded-lg" />
+          ) : isText ? (
+            loading ? (
+              <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin text-slate-600" /></div>
+            ) : (
+              <pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300">{textContent}</pre>
+            )
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-2 py-12 text-slate-500">
+              <FileText className="h-8 w-8" />
+              <p className="text-sm">{file.mimeType}</p>
+              <a href={url} download={file.name} className="mt-2 rounded-lg bg-teal-500/15 px-3 py-1.5 text-xs text-teal-300 ring-1 ring-teal-500/30 hover:bg-teal-500/25">Download</a>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -552,7 +661,7 @@ function MessageBubble({ role, content, reasoning, createdAt, personaName, strea
   streaming?: boolean;
 }) {
   const isUser = role === "user";
-  const [showReasoning, setShowReasoning] = useState(false);
+  const reasoningText = reasoning?.trim();
 
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
@@ -567,15 +676,11 @@ function MessageBubble({ role, content, reasoning, createdAt, personaName, strea
       )}>
         <p className="whitespace-pre-wrap break-words">{content}</p>
       </div>
-      {reasoning && (
-        <button onClick={() => setShowReasoning(!showReasoning)} className="text-[11px] text-slate-500 hover:text-slate-300">
-          {showReasoning ? "▼ hide reasoning" : "▶ show reasoning"}
-        </button>
-      )}
-      {reasoning && showReasoning && (
-        <div className="max-w-[85%] rounded-lg border border-white/5 bg-slate-950/50 p-3">
-          <pre className="whitespace-pre-wrap text-[11px] leading-relaxed text-slate-400">{reasoning}</pre>
-        </div>
+      {reasoningText && (
+        <details className="max-w-[85%]">
+          <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300">show reasoning</summary>
+          <pre className="mt-1 whitespace-pre-wrap rounded-lg border border-white/5 bg-slate-950/50 p-3 text-[11px] leading-relaxed text-slate-400">{reasoningText}</pre>
+        </details>
       )}
     </div>
   );
@@ -659,37 +764,7 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
               onKeyDown={(e) => e.key === "Enter" && submit()}
             />
           </div>
-          {/* Model picker */}
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400">Model</label>
-            <div className="relative">
-              <button
-                onClick={() => setModelOpen(!modelOpen)}
-                className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
-              >
-                <span className="truncate">{selectedModel || defaultModel || "Select model…"}</span>
-                <ChevronDown className={cn("h-4 w-4 shrink-0 text-slate-400 transition", modelOpen && "rotate-180")} />
-              </button>
-              {modelOpen && (
-                <div className="absolute z-10 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-white/10 bg-slate-900 shadow-xl">
-                  {models.length === 0 ? (
-                    <div className="px-3 py-2 text-xs text-slate-500">Loading models…</div>
-                  ) : (
-                    models.map((m) => (
-                      <button
-                        key={m.id}
-                        onClick={() => { setSelectedModel(m.id); setModelOpen(false); }}
-                        className={cn("flex w-full items-center justify-between px-3 py-2 text-left text-sm transition hover:bg-slate-800", selectedModel === m.id ? "text-teal-300" : "text-slate-300")}
-                      >
-                        <span className="truncate">{m.id}</span>
-                        {selectedModel === m.id && <ChevronRight className="h-3 w-3 shrink-0" />}
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
+          <ModelPicker models={models} selectedModel={selectedModel} defaultModel={defaultModel} onSelect={setSelectedModel} open={modelOpen} onToggle={() => setModelOpen(!modelOpen)} />
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-400">Base personality (optional)</label>
             <textarea
@@ -714,6 +789,177 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ── Edit persona modal ───────────────────────────────────────────────────
+
+function EditPersonaModal({ persona, onClose, onSaved }: { persona: Persona; onClose: () => void; onSaved: () => void }) {
+  const [name, setName] = useState(persona.name);
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [selectedModel, setSelectedModel] = useState(persona.model);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      try {
+        const res = await fetch("/api/models", { cache: "no-store" });
+        if (!active) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (active) setModels((data.models ?? []) as ModelInfo[]);
+        }
+      } catch { /* ignore */ }
+    };
+    void run();
+    return () => { active = false; };
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/matrix/personas/${persona.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+        body: JSON.stringify({ name: name.trim(), model: selectedModel }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => null);
+        throw new Error(j?.error ?? `Error ${res.status}`);
+      }
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const del = async () => {
+    if (!confirm(`Delete persona "${persona.name}"? This cannot be undone.`)) return;
+    setBusy(true);
+    try {
+      await fetch(`/api/matrix/personas/${persona.id}`, {
+        method: "DELETE",
+        headers: { "X-Requested-With": "ChatInterface" },
+      });
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-slate-900" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between border-b border-white/10 p-4">
+          <h2 className="font-semibold text-white">Edit Persona</h2>
+          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="space-y-4 p-4">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-400">Name</label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+            />
+          </div>
+          <ModelPicker models={models} selectedModel={selectedModel} defaultModel={selectedModel} onSelect={setSelectedModel} open={modelOpen} onToggle={() => setModelOpen(!modelOpen)} />
+          {error && <p className="text-xs text-red-400">{error}</p>}
+        </div>
+        <div className="flex items-center justify-between border-t border-white/10 p-4">
+          <button onClick={del} disabled={busy} className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400 transition hover:bg-red-500/20 disabled:opacity-40">
+            <Trash2 className="h-4 w-4" /> Delete
+          </button>
+          <div className="flex items-center gap-2">
+            <button onClick={onClose} className="rounded-lg px-4 py-2 text-sm text-slate-400 hover:text-slate-200">Cancel</button>
+            <button onClick={save} disabled={busy} className="rounded-lg bg-teal-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-teal-400 disabled:opacity-40">
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Model picker (shared) ─────────────────────────────────────────────────
+
+function ModelPicker({ models, selectedModel, defaultModel, onSelect, open, onToggle }: {
+  models: ModelInfo[];
+  selectedModel: string;
+  defaultModel: string;
+  onSelect: (m: string) => void;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div>
+      <label className="mb-1 block text-xs font-medium text-slate-400">Model</label>
+      <div className="relative">
+        <button
+          onClick={onToggle}
+          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+        >
+          <span className="truncate">{selectedModel || defaultModel || "Select model…"}</span>
+          <ChevronDown className={cn("h-4 w-4 shrink-0 text-slate-400 transition", open && "rotate-180")} />
+        </button>
+        {open && (
+          <div className="absolute z-10 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-white/10 bg-slate-900 shadow-xl">
+            {models.length === 0 ? (
+              <div className="px-3 py-2 text-xs text-slate-500">Loading models…</div>
+            ) : (
+              models.map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => { onSelect(m.id); onToggle(); }}
+                  className={cn("flex w-full items-center justify-between px-3 py-2 text-left text-sm transition hover:bg-slate-800", selectedModel === m.id ? "text-teal-300" : "text-slate-300")}
+                >
+                  <span className="truncate">{m.id}</span>
+                  {selectedModel === m.id && <ChevronRight className="h-3 w-3 shrink-0" />}
+                </button>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Files panel (reuses AgentFileExplorer from the main app) ─────────────
+
+function FilesPanel({ agentSessionId, onClose, onPreview }: {
+  agentSessionId: string;
+  onClose: () => void;
+  onPreview: (file: { path: string; name: string; mimeType: string }) => void;
+}) {
+  return (
+    <div className="absolute inset-y-0 right-0 z-40 flex w-[460px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
+      <div className="flex items-center justify-between border-b border-white/10 p-3">
+        <h3 className="flex items-center gap-2 text-sm font-medium text-white">
+          <Folder className="h-4 w-4 text-teal-400" /> Workspace Files
+        </h3>
+        <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1">
+        <AgentFileExplorer sessionId={agentSessionId} onPreview={onPreview} />
+      </div>
+      <p className="border-t border-white/5 px-3 py-2 text-[10px] text-slate-600">
+        The sandbox workspace — files the persona creates during runs.
+      </p>
     </div>
   );
 }
@@ -773,7 +1019,110 @@ function PersonalityPanel({ personaId, personaModel, initialContent, onClose }: 
   );
 }
 
-// ── Memory panel ───────────────────────────────────────────────────────────
+// ── Activity panel (thoughts, tool usage history, tasks) ──────────────────
+
+function ActivityPanel({ personaId, onClose }: { personaId: string; onClose: () => void }) {
+  const [tab, setTab] = useState<"logs" | "tasks">("logs");
+  const [logs, setLogs] = useState<string>("");
+  const [tasks, setTasks] = useState<unknown[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    const run = async () => {
+      setLoading(true);
+      try {
+        if (tab === "logs") {
+          const res = await fetch("/api/matrix/logs?limit=200", { cache: "no-store" });
+          if (!active) return;
+          if (res.ok) {
+            const data = await res.json();
+            setLogs(data.content ?? "");
+          }
+        } else {
+          const res = await fetch("/api/matrix/state", { cache: "no-store" });
+          if (!active) return;
+          if (res.ok) {
+            const data = await res.json();
+            setTasks(data.tasks ?? []);
+          }
+        }
+      } catch { /* ignore */ } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void run();
+    return () => { active = false; };
+  }, [tab, personaId]);
+
+  const logLines = logs.split("\n").filter(Boolean).slice(-100);
+
+  return (
+    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
+      <div className="flex items-center justify-between border-b border-white/10 p-3">
+        <h3 className="flex items-center gap-2 text-sm font-medium text-white">
+          <ActivityIcon className="h-4 w-4 text-teal-400" /> Activity & Thoughts
+        </h3>
+        <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="flex gap-1 border-b border-white/10 p-2">
+        <button onClick={() => setTab("logs")} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "logs" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+          Logs & Thoughts
+        </button>
+        <button onClick={() => setTab("tasks")} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "tasks" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+          Scheduled Tasks
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {loading ? (
+          <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin text-slate-600" /></div>
+        ) : tab === "logs" ? (
+          <div className="space-y-0.5">
+            {logLines.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-600">No activity logged yet.</p>
+            ) : (
+              logLines.map((line, i) => (
+                <div key={i} className="font-mono text-[11px] leading-relaxed text-slate-400">
+                  <span className="text-slate-600">{line.slice(0, 25)}</span>
+                  <span className="text-slate-300">{line.slice(25)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {Array.isArray(tasks) && tasks.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-600">No scheduled tasks.</p>
+            ) : (
+              Array.isArray(tasks) && tasks.map((t, i) => {
+                const task = t as { id?: string; name?: string; status?: string; schedule?: string; lastRunAt?: string };
+                return (
+                  <div key={task.id ?? i} className="rounded-lg border border-white/5 bg-slate-900/40 p-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-200">{task.name ?? "unnamed"}</span>
+                      <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium",
+                        task.status === "pending" ? "bg-amber-500/10 text-amber-300" :
+                        task.status === "running" ? "bg-teal-500/10 text-teal-300" :
+                        "bg-slate-700/40 text-slate-400")}>
+                        {task.status ?? "unknown"}
+                      </span>
+                    </div>
+                    {task.schedule && <p className="mt-0.5 text-[10px] text-slate-600">schedule: {task.schedule}</p>}
+                    {task.lastRunAt && <p className="text-[10px] text-slate-600">last run: {fmtTime(task.lastRunAt)}</p>}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Memory panel (reuse AgentFileExplorer for workspace, custom for persona memory) ─
 
 type FileEntry = { name: string; path: string; type: "file" | "directory"; size: number };
 

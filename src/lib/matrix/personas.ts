@@ -249,6 +249,25 @@ export async function updatePersonaModel(id: string, model: string): Promise<boo
   });
 }
 
+export async function updatePersona(id: string, updates: { name?: string; model?: string }): Promise<Persona | null> {
+  const { prisma } = await import("@/lib/prisma");
+  await withLock(PERSONAS_FILE, async () => {
+    const store = await loadStore();
+    const persona = store.personas.find((p) => p.id === id);
+    if (!persona) return;
+    if (updates.name) persona.name = updates.name.trim().slice(0, 80);
+    if (updates.model) persona.model = updates.model;
+    await saveStore(store);
+    if (updates.model) {
+      await prisma.chat.update({
+        where: { id: persona.chatId },
+        data: { model: updates.model },
+      }).catch(() => undefined);
+    }
+  });
+  return getPersona(id);
+}
+
 export async function deletePersona(id: string): Promise<boolean> {
   return withLock(PERSONAS_FILE, async () => {
     const store = await loadStore();
@@ -282,6 +301,14 @@ export async function buildPersonaInstructions(persona: Persona, _userMessage: s
     `# Autonomous Behavior\nYou are an autonomous persona running over Matrix. ` +
     `You can work independently, schedule tasks, and proactively manage your memory. ` +
     `Think about what you should remember and what you could do to be more useful.\n`,
+  );
+  parts.push(
+    `# Response Style\n` +
+    `Your reply is the ONLY thing the user sees — your internal reasoning is hidden automatically.\n` +
+    `- Keep your final answer focused and direct. Give the result, not your working.\n` +
+    `- Do NOT narrate your thought process, do NOT show your analysis steps, do NOT repeat the question.\n` +
+    `- If you used tools, briefly state the outcome, not the raw tool output or your investigation trail.\n` +
+    `- Be concise. If a longer answer is genuinely needed, structure it; otherwise reply in a sentence or two.\n`,
   );
 
   return parts.join("\n");
