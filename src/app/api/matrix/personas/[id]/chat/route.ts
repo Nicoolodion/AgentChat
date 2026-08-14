@@ -121,10 +121,12 @@ export async function POST(
           sendSseEvent(controller, "error", { message: "Failed to save response." });
         }
 
-        // Post to Matrix room (best-effort).
+        // Post to Matrix room (best-effort, but log errors).
         if (persona.roomId && env.MATRIX_HOMESERVER_URL) {
           const { sendText } = await import("@/lib/matrix/client");
-          await sendText(persona.roomId, completion.content).catch(() => undefined);
+          await sendText(persona.roomId, completion.content).catch((e: unknown) => {
+            console.error(`[Persona Chat] Matrix sendText failed for ${persona.name}:`, e);
+          });
         }
 
         sendSseEvent(controller, "done", {

@@ -249,6 +249,17 @@ export async function joinRoom(roomIdOrAlias: string): Promise<string> {
   return res.room_id;
 }
 
+/** Invite a user to a room. */
+export async function inviteUser(roomId: string, userId: string): Promise<void> {
+  const token = await resolveToken();
+  await httpJson(
+    "POST",
+    `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/invite`,
+    token,
+    { user_id: userId },
+  );
+}
+
 /** Create a room (spec §5 rooms). inviteIds may be empty. */
 export async function createRoom(input: {
   name: string;

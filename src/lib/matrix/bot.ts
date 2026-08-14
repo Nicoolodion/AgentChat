@@ -116,6 +116,9 @@ class MatrixBot implements MatrixOutput {
     setSchedulerOutput(this);
     startTaskScheduler();
 
+    // Fixup: invite owner to persona rooms + clean up stale tasks.
+    void this.fixupPersonas().catch(() => undefined);
+
     console.log(`[Matrix Bot] started as ${who} (server ${env.MATRIX_SERVER_NAME ?? "(derived)"})`);
     void this.syncLoop();
   }
@@ -143,6 +146,37 @@ class MatrixBot implements MatrixOutput {
 
   async typing(roomId: string, on: boolean): Promise<void> {
     await client.sendTyping(roomId, on);
+  }
+
+  /**
+   * Startup fixup: invite the owner to all persona rooms (handles personas
+   * created before the invite fix), and delete stale "immediate" tasks that
+   * have no target room (leftover from the old admin UI).
+   */
+  private async fixupPersonas(): Promise<void> {
+    const ownerUserId = env.MATRIX_OWNER_USER_ID;
+    if (ownerUserId) {
+      const { listPersonas } = await import("./personas");
+      const personas = await listPersonas();
+      for (const persona of personas) {
+        if (!persona.roomId) continue;
+        await client.inviteUser(persona.roomId, ownerUserId).catch((e: unknown) => {
+          // M_FORBIDDEN = already invited/member; ignore those.
+          const err = e as { errcode?: string };
+          if (err?.errcode === "M_FORBIDDEN" || String(e).includes("already")) return;
+          console.error(`[Matrix Bot] invite ${ownerUserId} to ${persona.roomId} failed:`, e);
+        });
+      }
+    }
+    // Delete stale "immediate" tasks with no target room.
+    const { listTasks, deleteTask } = await import("./tasks");
+    const tasks = await listTasks();
+    for (const task of tasks) {
+      if (task.schedule === "immediate" && !task.targetRoom) {
+        await deleteTask(task.id).catch(() => undefined);
+        await logAction(`startup: deleted stale task ${task.id} (${task.name})`).catch(() => undefined);
+      }
+    }
   }
 
   // ── Sync loop with exponential backoff ─────────────────────────────────

@@ -96,7 +96,9 @@ export async function runPersonaMessage(
     });
 
     if (opts.postToMatrix !== false && persona.roomId && env.MATRIX_HOMESERVER_URL) {
-      await sendText(persona.roomId, completion.content || "(no response)").catch(() => undefined);
+      await sendText(persona.roomId, completion.content || "(no response)").catch((e: unknown) => {
+        console.error(`[Persona Run] Matrix sendText failed for ${persona.name}:`, e);
+      });
     }
 
     await logAction(`persona-run: ${persona.name} run completed (${completion.toolCallsCount} tool calls, ${completion.usageTotalTokens ?? 0} tokens)`).catch(() => undefined);

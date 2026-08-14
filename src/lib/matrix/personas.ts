@@ -198,10 +198,13 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   let roomId: string | null = null;
   if (env.MATRIX_HOMESERVER_URL) {
     try {
+      const invite: string[] = [];
+      if (env.MATRIX_OWNER_USER_ID) invite.push(env.MATRIX_OWNER_USER_ID);
       roomId = await createRoom({
         name: input.name,
         topic: `Persona: ${input.name} — an autonomous agent with persistent memory.`,
         preset: "trusted_private_chat",
+        invite,
       });
     } catch (err) {
       console.error(`[Persona] Failed to create Matrix room for ${input.name}:`, err);
