@@ -126,6 +126,50 @@ const envSchema = z.object({
   // Push (self-hosted ntfy / UnifiedPush). No Firebase.
   NTFY_BASE_URL: z.string().optional(),
   NTFY_DEFAULT_AUTH: z.string().optional(),
+
+  // ── Matrix / Conduit integration (Agent Matrix spec) ──────────────────────
+  // Self-gating: if MATRIX_HOMESERVER_URL is unset the bot, scheduler, and
+  // matrix tool all stay idle (matches the mailbox/notify pattern).
+  // Homeserver base URL as seen from the bot (in-stack, e.g.
+  // http://conduit:6167 — NOT the public https URL).
+  MATRIX_HOMESERVER_URL: z.string().url().optional(),
+  // Public server_name users see (e.g. matrix.nicoolodion.com). Falls back to
+  // the host portion of MATRIX_HOMESERVER_URL when omitted.
+  MATRIX_SERVER_NAME: z.string().optional(),
+  // Bot credentials. ACCESS_TOKEN takes precedence; otherwise the bot logs in
+  // with username+password on first start and caches the resulting token in
+  // the memory dir (rotatable via the /matrix tool or a server restart).
+  MATRIX_BOT_USER_ID: z.string().optional(), // e.g. @agent:matrix.nicoolodion.com
+  MATRIX_BOT_USERNAME: z.string().optional(), // localpart, e.g. "agent"
+  MATRIX_BOT_PASSWORD: z.string().optional(),
+  MATRIX_BOT_ACCESS_TOKEN: z.string().optional(),
+  // The trusted human operator. Matrix user id whose messages the bot treats
+  // as commands/conversation (everything else is ignored). e.g.
+  // @user:matrix.nicoolodion.com
+  MATRIX_OWNER_USER_ID: z.string().optional(),
+  // The existing chatinterface user the bot acts on behalf of for agent runs
+  // (chat persistence + agent sessions are created under this account). Must
+  // already exist in the chatinterface DB. In guest/local mode this is the
+  // GUEST_USERNAME by default.
+  MATRIX_OWNER_USERNAME: z.string().optional(),
+  // Room ids the bot joins + their roles. Comma-separated "roomId:role" pairs,
+  // e.g. "!general:...:general,!control:...:control,!thoughts:...:thoughts".
+  // Roles: general | control | thoughts. If unset the bot auto-joins every
+  // room it is invited to and treats all as "general" except DMs.
+  MATRIX_ROOM_MAP: z.string().optional(),
+  // Default runtime mode for new rooms/DMs. chat | agent | persona.
+  MATRIX_DEFAULT_MODE: z.enum(["chat", "agent", "persona"]).default("agent"),
+  // Model used for matrix-driven agent/persona runs + chat-mode completions.
+  // Defaults to DEFAULT_MODEL.
+  MATRIX_MODEL: z.string().optional(),
+  // Persisted state root for memory files + task store + cached token.
+  MATRIX_DATA_DIR: z.string().default("data/matrix"),
+  // Scheduler tick interval (seconds). Reads tasks.json and runs due tasks.
+  MATRIX_SCHEDULER_INTERVAL_SECONDS: z.coerce.number().int().positive().default(30),
+  // Per-room concurrency: a message already being processed blocks new ones
+  // in the same room until it finishes (prevents interleaved agent runs).
+  // This is the max parallel rooms processed at once across the whole bot.
+  MATRIX_MAX_CONCURRENT_ROOMS: z.coerce.number().int().positive().default(4),
 });
 
 export const env = envSchema.parse({
@@ -179,4 +223,18 @@ export const env = envSchema.parse({
   MAIL_INBOX_POLL_SECONDS: process.env.MAIL_INBOX_POLL_SECONDS,
   NTFY_BASE_URL: process.env.NTFY_BASE_URL,
   NTFY_DEFAULT_AUTH: process.env.NTFY_DEFAULT_AUTH,
+  MATRIX_HOMESERVER_URL: process.env.MATRIX_HOMESERVER_URL,
+  MATRIX_SERVER_NAME: process.env.MATRIX_SERVER_NAME,
+  MATRIX_BOT_USER_ID: process.env.MATRIX_BOT_USER_ID,
+  MATRIX_BOT_USERNAME: process.env.MATRIX_BOT_USERNAME,
+  MATRIX_BOT_PASSWORD: process.env.MATRIX_BOT_PASSWORD,
+  MATRIX_BOT_ACCESS_TOKEN: process.env.MATRIX_BOT_ACCESS_TOKEN,
+  MATRIX_OWNER_USER_ID: process.env.MATRIX_OWNER_USER_ID,
+  MATRIX_OWNER_USERNAME: process.env.MATRIX_OWNER_USERNAME,
+  MATRIX_ROOM_MAP: process.env.MATRIX_ROOM_MAP,
+  MATRIX_DEFAULT_MODE: process.env.MATRIX_DEFAULT_MODE,
+  MATRIX_MODEL: process.env.MATRIX_MODEL,
+  MATRIX_DATA_DIR: process.env.MATRIX_DATA_DIR,
+  MATRIX_SCHEDULER_INTERVAL_SECONDS: process.env.MATRIX_SCHEDULER_INTERVAL_SECONDS,
+  MATRIX_MAX_CONCURRENT_ROOMS: process.env.MATRIX_MAX_CONCURRENT_ROOMS,
 });

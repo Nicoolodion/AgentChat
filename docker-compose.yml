@@ -420,6 +420,60 @@ services:
         max-size: "5m"
         max-file: "2"
 
+  # ── Conduit (Matrix homeserver) ────────────────────────────────────────────
+  # Self-hosted Matrix server for Agent<->User messaging, scheduled tasks and
+  # the persona/agent/chat runtime modes (Agent Matrix spec). Runs under the
+  # "matrix" profile so a non-Matrix deploy omits it; start with:
+  #   docker compose --profile full --profile matrix up -d
+  #
+  # Two reachability paths:
+  #   1. In-stack: the app/bot container reaches it at http://conduit:6167 over
+  #      app-net (set MATRIX_HOMESERVER_URL=http://conduit:6167 in .env).
+  #   2. Host: the reverse proxy reaches it at http://192.168.0.36:6167. This
+  #      deploy uses NginxProxyManager as a SEPARATE container on the host bridge
+  #      (not in this compose stack, so it can't resolve the `conduit` service
+  #      name) — 6167 is published to the host so NPM can proxy matrix.<domain>
+  #      -> 192.168.0.36:6167. Bound to the host LAN IP (not 0.0.0.0) so it is
+  #      NOT reachable from the public internet except through NPM+TLS.
+  # Config: deploy/conduit.toml (hardened; edit server_name + emergency_password).
+  # Data persists under data/conduit (DB + media). The bot itself runs inside
+  # the app container (src/lib/matrix) and connects over app-net, so no separate
+  # bot image is needed (spec §12).
+  conduit:
+    image: docker.io/matrixconduit/matrix-conduit:latest
+    container_name: chatinterface-conduit
+    restart: unless-stopped
+    pull_policy: always
+    profiles: ["matrix"]
+    networks:
+      - app-net
+    ports:
+      # Bind to the host LAN IP (NPM is a separate container on this host). If
+      # your Unraid LAN IP differs, edit the left side — or use "127.0.0.1:6167"
+      # only when the proxy runs on the compose daemon's host loopback.
+      - "192.168.0.36:6167:6167"
+    volumes:
+      # Absolute bind (see app service note): survives deploys + recreates and
+      # stays consistent when compose is driven from inside a container.
+      - ${HOST_DEPLOY_PATH}/deploy/conduit.toml:/etc/conduit/conduit.toml:ro
+      - ${HOST_DEPLOY_PATH}/data/conduit:/var/lib/matrix-conduit
+    environment:
+      - CONDUIT_CONFIG=/etc/conduit/conduit.toml
+    healthcheck:
+      # Conduit has no first-class healthcheck; treat a 200 on /_matrix/client/versions as healthy.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6167/_matrix/client/versions >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 networks:
   app-net:
     driver: bridge

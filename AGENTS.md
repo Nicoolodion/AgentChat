@@ -87,3 +87,53 @@ explicitly; otherwise it is treated as a NanoGPT model. The model picker in the
 UI already lists every available model with the correct prefix from the live
 `/models` catalog, so selecting from there is always safe.
 
+## Matrix / Conduit integration (new, optional)
+
+A self-hosted Matrix homeserver (Conduit) as a secure Agent<->User transport,
+with three runtime modes (`chat` / `agent` / `persona`), a file-based memory
+system, a cron/task scheduler, and oversight slash-commands — implemented in
+`src/lib/matrix/`. Fully **self-gating**: unset `MATRIX_HOMESERVER_URL` and the
+bot, scheduler, and `matrix_*` agent tool all stay idle (zero cost for non-
+Matrix deploys). Spec: `Agent_matrix_implementation_spec.md`.
+
+- **No new bot image.** The bot runs in-process (`instrumentation.ts` →
+  `startMatrixBot`) and reaches Conduit in-stack at `http://conduit:6167`. It
+  reuses the *same* agent pipeline (`runAgentExecution`) as web/mobile/email —
+  no second engine. Agent/persona runs create a persistent Chat + AgentSession
+  per Matrix room (mapped in `data/matrix/rooms.json`), so conversation memory
+  persists across messages without stuffing prompts.
+- **Compose:** the `conduit` service is under the `matrix` profile (start with
+  `docker compose --profile full --profile matrix up -d`). Config:
+  `deploy/conduit.toml` (hardened; edit `server_name` + `emergency_password` +
+  keep `allow_registration=false`). Persisted at `./data/conduit`. Two
+  reachability paths: the in-app bot reaches it at `http://conduit:6167` over
+  `app-net`, while the reverse proxy reaches it at the host-published
+  `192.168.0.36:6167` (this deploy uses NginxProxyManager as a SEPARATE
+  container on the host bridge — it can't resolve the `conduit` service name, so
+  6167 is bound to the host LAN IP, not to the container name). Proxy +
+  `.well-known`: `deploy/nginx-matrix.conf.example` (matrix.<domain>, no basic
+  auth — clients send access tokens). In NPM's GUI: Proxy Host → matrix.<domain>
+  → Forward Hostname/IP `192.168.0.36`, Port `6167`, Scheme `http`.
+- **Env** (all optional, in `.env.example`): `MATRIX_HOMESERVER_URL`,
+  `MATRIX_SERVER_NAME`, `MATRIX_BOT_*` (access token OR user/pass; token cached
+  in `data/matrix/token.json`), `MATRIX_OWNER_USER_ID` (trusted human),
+  `MATRIX_OWNER_USERNAME` (existing chatinterface user the bot acts on behalf
+  of — its `userKey` is resolved the same way as the headless task launcher),
+  `MATRIX_ROOM_MAP` (`roomId:role,…` roles `general|control|thoughts`),
+  `MATRIX_DEFAULT_MODE`, `MATRIX_MODEL`, `MATRIX_DATA_DIR`,
+  `MATRIX_SCHEDULER_INTERVAL_SECONDS`.
+- **State** (files under `MATRIX_DATA_DIR`): `personality.md`, `projects.md`,
+  `facts.md`, `mode_status.json`, `conversation_index.json`, `tasks.json`,
+  `rooms.json`, `logs/<date>.log`, `token.json`. Memory is never dumped whole
+  into prompts — `memory.retrieveRelevant()` selects by keyword overlap + recency.
+- **Oversight** (in the command/control room or DM): `/mode`, `/tasks`,
+  `/task <id>|create|pause|resume|delete`, `/memory`, `/logs`, `/status`,
+  `/room`, `/help`. Read-only mirror at `GET /api/matrix/state` (cookie-authed).
+- **Matrix as an agent tool** (spec §11): when enabled, `matrix_*` tools
+  (`matrix_send_message`, `matrix_list_rooms`, `matrix_room_history`,
+  `matrix_create_task`, `matrix_list_tasks`, `matrix_task_control`,
+  `matrix_set_mode`) are appended to the agent schemas
+  (`getAgentToolSchemas`) + dispatched server-side in the orchestrator's
+  `executeSandboxTool` (like `send_email`). E2EE/Olm is out of scope for the
+  transport (private single-operator instance); `allow_encryption=true` leaves
+  the door open for a focused follow-up.

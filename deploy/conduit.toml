@@ -1,0 +1,56 @@
+# conduit.toml — hardened Conduit (Matrix homeserver) config.
+#
+# Mounted into the `conduit` compose service at /etc/conduit/conduit.toml.
+# The reverse proxy terminates TLS; Conduit listens on 0.0.0.0:6167 over the
+# internal docker network only. See Agent_matrix_implementation_spec.md §2/§4.
+#
+# SECURITY: disable registration + federation after the admin/user/agent
+# accounts are created (allow_registration=false, allow_federation=false by
+# default). Enable federation only deliberately via the delegation notes in
+# deploy/nginx-matrix.conf.example (spec §3.4 / §4.2).
+
+[global]
+# The public Matrix server name users + federation see. Should match the
+# matrix.<your-domain> reverse-proxy host (spec §2.3).
+server_name = "matrix.nicoolodion.com"
+
+# Internal bind (reverse proxy reaches it on the docker network, port 6167).
+address = "0.0.0.0"
+port = 6167
+
+# Recommended rocksdb backend (spec §2.1).
+database_backend = "rocksdb"
+database_path = "/var/lib/matrix-conduit/"
+
+# ── Security hardening (spec §4) ───────────────────────────────────────────
+# No public registration. Create admin/user/agent accounts via the admin API
+# (the conduit emergency user, or `CONDUIT_CONFIG="" conduit ...`) on first boot,
+# then keep this false.
+allow_registration = false
+# Keep empty/unset when registration is disabled. Only set temporarily during
+# initial account setup if you prefer registration over the admin API.
+# registration_token = "change-me-to-a-long-random-token"
+
+# Federation off by default. Disable until .well-known delegation + DNS verified.
+allow_federation = false
+
+# E2EE enabled so rooms MAY be encrypted (the bot transport uses unencrypted
+# rooms by default; turn on E2EE per room if you later add Olm support).
+allow_encryption = true
+# Permit room creation for the admin/user account.
+allow_room_creation = true
+
+# 20 MiB default max request size (spec §2.3).
+max_request_size = 20971520
+
+# Start restrictive; raise to "debug" only while troubleshooting (spec §2.3).
+log = "warn"
+
+# Strong emergency password for the built-in conduit user (spec §2.3 / §4.3).
+# CHANGE THIS. Generate with: openssl rand -base64 32
+emergency_password = "CHANGE_ME_to_a_long_random_string"
+
+# Trusted keys / signing key path (Conduit default).
+# trusted_servers = ["matrix.org"]
+
+# TURN is out of scope unless voice is requested (spec §2.5).

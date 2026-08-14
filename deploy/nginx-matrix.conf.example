@@ -1,0 +1,81 @@
+# nginx-matrix.conf.example — reverse-proxy configuration for Conduit.
+#
+# This deploy uses NginxProxyManager (jlesage/nginx-proxy-manager) as a
+# SEPARATE container on the host bridge, NOT inside this docker-compose stack.
+# Because NPM can't resolve the `conduit` service name, Conduit publishes port
+# 6167 to the host LAN IP (192.168.0.36:6167) and NPM proxies to that address.
+# Conduit must NOT do its own TLS (spec §3.3). Do NOT apply basic auth here —
+# Matrix clients send access tokens (spec §3.5).
+#
+# In NPM's GUI this maps to: Proxy Host -> matrix.nicoolodion.com ->
+#   Forward Hostname/IP: 192.168.0.36  Forward Port: 6167  Scheme: http
+# The snippets below are the raw nginx equivalent (for reference / a non-NPM
+# setup); NPM generates these from its web UI.
+
+# Replace matrix.nicoolodion.com + the upstream IP/port as needed. The `conduit`
+# service in docker-compose.yml publishes 6167 to 192.168.0.36:6167; the in-app
+# bot still reaches it directly at http://conduit:6167 over app-net.
+
+server {
+    listen 443 ssl http2;
+    server_name matrix.nicoolodion.com;
+
+    # TLS (Let's Encrypt) — same pattern as your other subdomains.
+    ssl_certificate     /etc/letsencrypt/live/matrix.nicoolodion.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/matrix.nicoolodion.com/privkey.pem;
+
+    # Matrix clients may upload media; keep the default body cap in sync with
+    # Conduit's max_request_size (20 MiB).
+    client_max_body_size 25M;
+
+    # ── Client-Server API + media (spec §3.3) ──────────────────────────────
+    location /_matrix {
+        proxy_pass http://192.168.0.36:6167;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+        proxy_buffering off;          # /sync is long-polling — do not buffer
+    }
+
+    # Admin / legacy endpoints (restrict to an internal allowlist, spec §4.5).
+    location /_conduit {
+        # allow 127.0.0.1;
+        # allow 192.168.0.0/16;
+        # deny all;
+        proxy_pass http://192.168.0.36:6167;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ── .well-known delegation (spec §3.4) ─────────────────────────────────
+    # If server_name == matrix.<domain> hosting the server there, delegation
+    # is optional. Serve these anyway so clients resolve cleanly. Serve the
+    # client well-known with a permissive CORS header (spec §3.4).
+    location /.well-known/matrix/server {
+        default_type application/json;
+        return 200 '{"m.server":"matrix.nicoolodion.com:443"}';
+        add_header Access-Control-Allow-Origin *;
+    }
+    location /.well-known/matrix/client {
+        default_type application/json;
+        return 200 '{"m.homeserver":{"base_url":"https://matrix.nicoolodion.com"}}';
+        add_header Access-Control-Allow-Origin *;
+    }
+}
+
+# Federation (port 8448) — UNCOMMENT only when allow_federation=true in
+# conduit.toml and DNS + well-known are verified (spec §3.6). The well-known
+# approach above delegates federation to 443, so a separate 8448 listener is
+# optional.
+#
+# server {
+#     listen 8448 ssl http2;
+#     server_name matrix.nicoolodion.com;
+#     ssl_certificate     /etc/letsencrypt/live/matrix.nicoolodion.com/fullchain.pem;
+#     ssl_certificate_key /etc/letsencrypt/live/matrix.nicoolodion.com/privkey.pem;
+#     location / { proxy_pass http://192.168.0.36:6167; proxy_set_header Host $host; }
+# }

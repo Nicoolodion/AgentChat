@@ -32,6 +32,14 @@ export async function register() {
     const { startMailboxPoller } = await import("@/lib/mailbox");
     startMailboxPoller();
 
+    // Start the Matrix bot + task scheduler (Agent Matrix spec). Self-gating:
+    // a no-op when MATRIX_HOMESERVER_URL is unset, so non-Matrix deployments are
+    // unaffected. The bot registers the matrix agent tool + output sink itself.
+    const { startMatrixBot } = await import("@/lib/matrix");
+    void startMatrixBot().catch((err) => {
+      console.error("[Startup] Matrix bot failed to start:", err);
+    });
+
     setInterval(() => {
       void cleanupOldWorkspaces().catch(() => {});
     }, 24 * 60 * 60 * 1000);

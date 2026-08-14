@@ -2979,6 +2979,27 @@ print(json.dumps(out))
         return { ok: false, error: `send_email failed: ${msg}` };
       }
     }
+    // ── Matrix tools (spec §11) ────────────────────────────────────────────
+    // Server-side dispatch (like send_email): the sandbox has no Matrix creds.
+    // Routed to the matrix tool executor, which posts through the live bot's
+    // registered output sink. Only advertised when MATRIX_HOMESERVER_URL is set
+    // (see getAgentToolSchemas + buildSystemPrompt).
+    case "matrix_send_message":
+    case "matrix_list_rooms":
+    case "matrix_room_history":
+    case "matrix_create_task":
+    case "matrix_list_tasks":
+    case "matrix_task_control":
+    case "matrix_set_mode": {
+      const { executeMatrixTool } = await import("@/lib/matrix/matrix-tool");
+      const res = await executeMatrixTool(toolName, args);
+      return {
+        ok: res.ok,
+        result: res.result,
+        error: res.error,
+        stdout: res.ok ? `matrix tool ${toolName} ok` : `${toolName}: ${res.error ?? "failed"}`,
+      };
+    }
     default:
       return { ok: false, error: `Unknown tool: ${toolName}` };
   }

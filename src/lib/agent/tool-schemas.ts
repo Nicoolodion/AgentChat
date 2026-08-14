@@ -1,5 +1,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions/completions";
 
+import { getMatrixToolSchemas, matrixToolEnabled, MATRIX_TOOL_PROMPT } from "@/lib/matrix/matrix-tool";
+
 export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
     type: "function",
@@ -718,6 +720,7 @@ export function getAgentToolSchemas(ocrActive: boolean, whisperActive = true): C
     buildOcrToolSchema(ocrActive),
     buildAudioToolSchema(whisperActive),
     buildVideoToolSchema(whisperActive),
+    ...getMatrixToolSchemas(),
   ];
 }
 
@@ -858,6 +861,12 @@ export function buildSystemPrompt(
       `The user is in ${country} (${language}), timezone ${tz}. ` +
       `When a request is ambiguous about country/region (e.g. "current polls", "last election", "news", "salary"), ` +
       `assume ${country} unless the message explicitly says otherwise.`;
+  }
+
+  // Matrix-as-a-tool: when the Matrix integration is enabled, advertise the
+  // matrix_* tools + their usage in the system prompt (spec §11).
+  if (matrixToolEnabled()) {
+    prompt += `\n\n---\n\n# Matrix Transport\n\nThe server has a private Matrix homeserver you can message through.${MATRIX_TOOL_PROMPT}`;
   }
 
   return prompt;
