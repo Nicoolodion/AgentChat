@@ -5,6 +5,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
 import type { Pluggable } from "unified";
+
+import { getBasicAuthHeader } from "@/lib/basic-auth";
 import {
   Bot,
   Brain,
@@ -79,6 +81,7 @@ async function apiFetch<T>(input: string, init?: RequestInit): Promise<T> {
     headers: {
       "Content-Type": "application/json",
       "X-Requested-With": "ChatInterface",
+      ...(getBasicAuthHeader() ? { Authorization: getBasicAuthHeader() } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -335,10 +338,21 @@ function AssistantBubble({
         const total = message.usageTotalTokens ?? p + c;
         const cached = message.usageCachedTokens;
         const energy = message.energyJoules;
+        const energyKwh = message.energyKwh;
         const dur = message.energyDurationSeconds;
-        if (!p && !c && !energy) return null;
+        if (!p && !c && !energy && !energyKwh) return null;
+        const energyText = energyKwh != null
+          ? `${energyKwh.toFixed(4)} kWh`
+          : energy != null
+            ? energy >= 1
+              ? `${energy.toFixed(1)} J`
+              : `${(energy * 1000).toFixed(1)} mJ`
+            : null;
         return (
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9px] text-slate-600">
+          <div
+            className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9px] text-slate-600"
+            title="Provider-reported token & energy usage for this response"
+          >
             <span>
               p {p} / c {c}
               {cached ? ` / cached ${cached}` : ""}
@@ -349,9 +363,9 @@ function AssistantBubble({
                 {total} / {Math.round(activeModelContextLength / 1000)}k ctx
               </span>
             )}
-            {energy != null && (
+            {energyText && (
               <span title="Provider-reported energy for this response">
-                {energy >= 1 ? `${energy.toFixed(1)} J` : `${(energy * 1000).toFixed(1)} mJ`}
+                {energyText}
                 {dur != null ? ` · ${(dur * 1000).toFixed(0)} ms` : ""}
               </span>
             )}
@@ -1954,53 +1968,55 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     {webSearchActive ? "web search on" : "web search off"}
                   </span>
                 </div>
-                <button
-                  onClick={() => {
-                    if (agent.isAgentMode && (stream.sending || agent.isExecuting)) {
-                      stream.cancel();
-                      void agent.stopAgent();
-                    } else if (stream.sending) {
-                      stream.cancel();
-                    } else {
-                      void sendMessage();
-                    }
-                  }}
-                  disabled={!stream.sending && !messageInput.trim() && !pendingAttachments.length}
-                  className="pressable inline-flex h-8 items-center gap-1.5 border border-accent bg-accent px-3 font-mono text-[11px] font-semibold uppercase tracking-wide text-[#04121a] hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-accent"
-                >
-                  {stream.sending || agent.isExecuting ? (
-                    agent.isAgentMode ? (
-                      <>
-                        <Square className="h-3 w-3 fill-current" />
-                        Stop Agent
-                      </>
-                    ) : (
-                      <>
-                        <Square className="h-3 w-3 fill-current" />
-                        Stop
-                      </>
-                    )
-                  ) : agent.isAgentMode ? (
-                    <Bot className="h-3.5 w-3.5" />
-                  ) : (
-                    <CornerDownLeft className="h-3.5 w-3.5" />
-                  )}
-                  {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
-                </button>
-                {agent.isAgentMode && agent.isExecuting && (
+                <div className="flex items-center gap-1.5">
                   <button
                     onClick={() => {
-                      stream.cancel();
-                      void agent.stopAgent(true);
+                      if (agent.isAgentMode && (stream.sending || agent.isExecuting)) {
+                        stream.cancel();
+                        void agent.stopAgent();
+                      } else if (stream.sending) {
+                        stream.cancel();
+                      } else {
+                        void sendMessage();
+                      }
                     }}
-                    className="pressable inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[11px] text-slate-400 transition hover:border-line-strong hover:text-slate-200"
-                    title="Finish the current tool, then stop"
-                    aria-label="Stop after current tool"
+                    disabled={!stream.sending && !messageInput.trim() && !pendingAttachments.length}
+                    className="pressable inline-flex h-8 items-center gap-1.5 border border-accent bg-accent px-3 font-mono text-[11px] font-semibold uppercase tracking-wide text-[#04121a] hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-accent"
                   >
-                    <Square className="h-3 w-3 fill-current" />
-                    <span className="hidden sm:inline">after tool</span>
+                    {stream.sending || agent.isExecuting ? (
+                      agent.isAgentMode ? (
+                        <>
+                          <Square className="h-3 w-3 fill-current" />
+                          Stop Agent
+                        </>
+                      ) : (
+                        <>
+                          <Square className="h-3 w-3 fill-current" />
+                          Stop
+                        </>
+                      )
+                    ) : agent.isAgentMode ? (
+                      <Bot className="h-3.5 w-3.5" />
+                    ) : (
+                      <CornerDownLeft className="h-3.5 w-3.5" />
+                    )}
+                    {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
                   </button>
-                )}
+                  {agent.isAgentMode && agent.isExecuting && (
+                    <button
+                      onClick={() => {
+                        stream.cancel();
+                        void agent.stopAgent(true);
+                      }}
+                      className="pressable inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[11px] text-slate-400 transition hover:border-line-strong hover:text-slate-200"
+                      title="Finish the current tool, then stop"
+                      aria-label="Stop after current tool"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      <span className="hidden sm:inline">Stop after tool</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 

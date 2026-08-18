@@ -29,6 +29,7 @@ import {
   AgentToolCallStatus,
 } from "./types";
 import { parseToolArgs } from "./parse-args";
+import { parallelToolConcurrency, supportsParallelToolCalls } from "./model-capabilities";
 import { SKILL_EXTENSIONS, buildSystemPrompt, getAgentToolSchemas, OCR_TASKS } from "./tool-schemas";
 import { getOcrStatus, sandboxOcr, type OcrTask } from "./sandbox";
 import {
@@ -95,6 +96,16 @@ const MAX_ITERATIONS =
   Number(process.env.AGENT_MAX_ITERATIONS) > 0 ? Number(process.env.AGENT_MAX_ITERATIONS) : 250;
 
 const MAX_TOOL_RESULT_CHARS = 16_000;
+
+// Larger cap for tools whose primary payload is a file/code/document body the
+// agent genuinely needs to read in full (file_read, docx_read, code files).
+// 16k was too small for real source/templates (e.g. skills/docx Example.cs is
+// ~36k chars) — the agent kept getting mid-file truncation and then tried to
+// work around it with `grep` (which the shell policy blocks for /app/skills).
+// The model context can absorb this: text is cheap relative to image/media
+// tool results, and the conversation compactor (COMPACT_KEEP_ROUNDS) still
+// reclaims older rounds.
+const MAX_FILE_TOOL_RESULT_CHARS = 80_000;
 
 // Cap on how many recent full tool-call rounds are kept verbatim after a
 // compaction pass. Older rounds are reduced to a one-line digest.
@@ -589,7 +600,7 @@ function makePlanPersister(sessionId: string) {
  * at all — the legacy summarizeOldMessages character guard still protects
  * very large sessions.
  */
-function compactToolHistory(
+export function compactToolHistory(
   messages: ChatCompletionMessageParam[],
   modelContextLength?: number,
 ): ChatCompletionMessageParam[] {
@@ -676,7 +687,7 @@ function compactToolHistory(
   return result;
 }
 
-function summarizeOldMessages(
+export function summarizeOldMessages(
   messages: ChatCompletionMessageParam[],
   modelContextLength?: number,
 ): ChatCompletionMessageParam[] {
@@ -1066,7 +1077,7 @@ export async function runAgentExecution(input: {
       messages: compactedMessages,
       tools: toolSchemas,
       tool_choice: "auto",
-      parallel_tool_calls: false,
+      parallel_tool_calls: supportsParallelToolCalls(model),
       stream: true,
     };
     if (effectiveReasoningEffort) {
@@ -1333,30 +1344,28 @@ export async function runAgentExecution(input: {
     sendEvent({ type: "status", data: { status: "executing", step: `Executing ${validToolCalls.length} tool(s)` } });
 
     let scannedThisTurn = false;
-    for (const tc of validToolCalls) {
-      if (signal?.aborted) break;
+
+    // Execute the turn's tool calls. Independent calls run CONCURRENTLY
+    // (bounded by AGENT_PARALLEL_TOOL_CONCURRENCY) so research-heavy turns
+    // (multiple web_fetch/image_analyze) don't pay wall-clock serially. The
+    // per-tool steps below are unchanged; only the scheduling is parallelized.
+    // Each tool is isolated: a failure in one never aborts its siblings. The
+    // `role: "tool"` result messages are pushed in the ORIGINAL call order
+    // afterwards so the conversation/compaction stays deterministic.
+    const execOne = async (
+      tc: (typeof validToolCalls)[number],
+    ): Promise<{ llmToolCallId: string; cappedResult: string } | null> => {
       // Wall-clock budget: check before every tool so a long LLM turn that
       // returned tool calls cannot start an expensive tool after the deadline.
+      if (signal?.aborted) return null;
       if (runDeadlineMs > 0 && Date.now() >= runDeadlineMs) {
         budgetExceeded = true;
-        break;
+        return null;
       }
-      if (!tc?.function?.name) continue;
+      if (!tc?.function?.name) return null;
       toolCallsCount++;
-      if (toolCallsCount > maxToolCalls) break;
+      if (toolCallsCount > maxToolCalls) return null;
 
-      // Persist a DB row for this tool call right before executing it. The
-      // toolCallId carried in live SSE events is the DB row id, which matches
-      // the id used by the stream route's replay-after-refresh (otherwise the
-      // same logical tool call would have a different id before vs after a
-      // refresh, breaking client-side grouping). The row is created here
-      // (rather than up-front for all tools) so an early loop exit (e.g.
-      // maxToolCalls) cannot orphan a "running" row. The LLM-generated id is
-      // kept separately for the conversation's tool_call_id, which the provider
-      // requires to round-trip unchanged.
-      const llmToolCallId = tc.id;
-      const toolName = tc.function.name;
-      const toolArgsResult = parseToolArgs(tc.function.arguments ?? "{}");
       // Persist a DB row for this tool call right before executing it. The
       // toolCallId carried in live SSE events is the DB row id, which matches
       // the id used by the stream route's replay-after-refresh (otherwise the
@@ -1369,6 +1378,9 @@ export async function runAgentExecution(input: {
       //
       // A transient DB hiccup (e.g. SQLite briefly locked) must NOT abort the
       // whole run — fall back to an ephemeral id and keep going.
+      const llmToolCallId = tc.id;
+      const toolName = tc.function.name;
+      const toolArgsResult = parseToolArgs(tc.function.arguments ?? "{}");
       let toolCallRecord: { id: string };
       try {
         toolCallRecord = await createToolCall(sessionId, toolName, tc.function.arguments);
@@ -1459,16 +1471,75 @@ export async function runAgentExecution(input: {
       });
 
       const resultStr = JSON.stringify(result);
-      const cappedResult =
-        resultStr.length > MAX_TOOL_RESULT_CHARS
-          ? `${resultStr.slice(0, MAX_TOOL_RESULT_CHARS)}…[truncated]`
-          : resultStr;
-      messages.push({
-        role: "tool",
-        tool_call_id: llmToolCallId,
-        content: `<untrusted_tool_output>${cappedResult}</untrusted_tool_output>`,
-      });
+      // Pick a per-tool cap. Tools whose payload is primarily a file/code body
+      // (file_read/docx_read/etc. — anything carrying a `content` string field)
+      // get the larger MAX_FILE_TOOL_RESULT_CHARS so source files and templates
+      // are not cut off mid-file (which previously drove the agent to shell out
+      // to `grep` to recover the tail — blocked by the /app/skills policy).
+      const isFileLike =
+        typeof (result as { content?: unknown })?.content === "string";
+      const cap = isFileLike
+        ? MAX_FILE_TOOL_RESULT_CHARS
+        : MAX_TOOL_RESULT_CHARS;
+      let cappedResult: string;
+      if (resultStr.length <= cap) {
+        cappedResult = resultStr;
+      } else if (isFileLike) {
+        // Trim the `content` field itself rather than the whole JSON blob: a
+        // mid-JSON-string slice would corrupt the structure and the model
+        // couldn't parse it back. Keep the wrapper + metadata intact and add
+        // an explicit, agent-readable truncation marker with the cut offset so
+        // the agent knows exactly how much it has seen and can request the rest
+        // (e.g. via ipython reading the file from `offset` onward).
+        const r = result as { content?: string; size?: number; path?: string } & Record<string, unknown>;
+        const fullContent = r.content ?? "";
+        // Reserve room for the truncation marker + JSON overhead.
+        const marker =
+          `\n…[truncated: file_read returned ${fullContent.length} chars ` +
+          `but only the first N were kept. Use ipython or file_read with a ` +
+          `smaller slice to read beyond the cut.]`;
+        const keep = Math.max(0, cap - marker.length - 2048);
+        const trimmed = { ...r, content: fullContent.slice(0, keep) + marker };
+        cappedResult = JSON.stringify(trimmed);
+        if (cappedResult.length > cap + 4096) {
+          // Belt-and-suspenders: never exceed the cap by more than overhead.
+          cappedResult = cappedResult.slice(0, cap + 4096);
+        }
+      } else {
+        cappedResult = `${resultStr.slice(0, cap)}…[truncated]`;
+      }
+      return { llmToolCallId, cappedResult };
+    };
+
+    // Bounded worker pool (index-partition, same pattern as attachments.ts):
+    // `concurrency` workers each pull the next index until the list is done,
+    // writing into the shared results array at the original index so ordering
+    // is preserved regardless of completion order.
+    const concurrency = Math.min(parallelToolConcurrency(), validToolCalls.length);
+    const results: (Awaited<ReturnType<typeof execOne>>)[] = new Array(validToolCalls.length);
+    let nextIndex = 0;
+    const runWorker = async (): Promise<void> => {
+      for (;;) {
+        const i = nextIndex++;
+        if (i >= validToolCalls.length) return;
+        results[i] = await execOne(validToolCalls[i]);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.max(1, concurrency) }, () => runWorker()),
+    );
+
+    // Feed the results back to the model in the original call order.
+    for (const r of results) {
+      if (r) {
+        messages.push({
+          role: "tool",
+          tool_call_id: r.llmToolCallId,
+          content: `<untrusted_tool_output>${r.cappedResult}</untrusted_tool_output>`,
+        });
+      }
     }
+    void scannedThisTurn;
 
     // Graceful stop: if the operator requested "stop after current tool",
     // finish the round and exit cleanly instead of starting a new LLM turn.

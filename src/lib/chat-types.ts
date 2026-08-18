@@ -117,6 +117,8 @@ export type ModelInfo = {
   supportsReasoning?: boolean;
   supportsReasoningEffort?: boolean;
   supportsStreaming?: boolean;
+  /** Provider-reported: can the model emit several tool calls in one turn? */
+  supportsParallelTools?: boolean;
   maxOutputTokens?: number;
   maxImages?: number;
   inputPricePerMillion?: number;

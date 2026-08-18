@@ -15,6 +15,22 @@ const KNOWN_BAD_KEYS = new Set([
 
 const isProduction = process.env.NODE_ENV === "production";
 
+// Random 32-byte base64 key generated once per process. Used ONLY as a dev/test
+// fallback when no real APP_ENCRYPTION_KEY is configured and the app is not
+// running in production. A random key means data encrypted under it cannot be
+// decrypted after a restart — but a missing key in dev already made chat
+// storage unusable, so this is strictly better for local experimentation, and
+// the vitest suite (which imports modules that parse env at import time) no
+// longer fails on the hardcoded known-bad defaults.
+function randomDevKey(): string {
+  return Buffer.from(
+    Array.from({ length: 32 }, () => Math.floor(Math.random() * 256)),
+  ).toString("base64");
+}
+
+const devEncryptionKey = randomDevKey();
+const devSessionKey = randomDevKey();
+
 const encryptionKeySchema = (devDefault: string) => {
   const base = z.string().refine((val) => {
     if (KNOWN_BAD_KEYS.has(val)) {
@@ -49,12 +65,8 @@ const envSchema = z.object({
   COOKIE_NAME: z.string().default("chatinterface_session"),
   COOKIE_SECURE: boolLike.optional(),
   SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
-  APP_ENCRYPTION_KEY: encryptionKeySchema(
-    "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
-  ),
-  SESSION_ENCRYPTION_KEY: encryptionKeySchema(
-    "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
-  ),
+  APP_ENCRYPTION_KEY: encryptionKeySchema(devEncryptionKey),
+  SESSION_ENCRYPTION_KEY: encryptionKeySchema(devSessionKey),
   GUEST_USERNAME: z.string().default("local-user"),
   RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(25),
@@ -74,6 +86,12 @@ const envSchema = z.object({
   AGENT_MAX_RUN_SECONDS: z.coerce.number().int().nonnegative().default(0),
   AGENT_IMAGE_ANALYZE_MAX_BATCH: z.coerce.number().int().positive().default(15),
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: z.coerce.number().int().positive().default(2),
+  // Parallel tool execution. "auto" (default) derives the capability from the
+  // provider-reported model catalog + a model-id heuristic; "on"/"off" force
+  // it. Independent tool calls (multiple web_fetch/image_analyze) run
+  // concurrently within a turn, bounded by AGENT_PARALLEL_TOOL_CONCURRENCY.
+  AGENT_PARALLEL_TOOL_CALLS: z.enum(["on", "off", "auto"]).default("auto"),
+  AGENT_PARALLEL_TOOL_CONCURRENCY: z.coerce.number().int().positive().default(4),
   AGENT_WORKSPACE_DIR: z.string().default("data/agent-workspaces"),
   // Optional override models for image analysis. When set, image_analyze routes
   // to AGENT_VISION_MODEL first (instead of the session model) and falls back to
@@ -202,6 +220,8 @@ export const env = envSchema.parse({
   AGENT_MAX_RUN_SECONDS: process.env.AGENT_MAX_RUN_SECONDS,
   AGENT_IMAGE_ANALYZE_MAX_BATCH: process.env.AGENT_IMAGE_ANALYZE_MAX_BATCH,
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: process.env.AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY,
+  AGENT_PARALLEL_TOOL_CALLS: process.env.AGENT_PARALLEL_TOOL_CALLS,
+  AGENT_PARALLEL_TOOL_CONCURRENCY: process.env.AGENT_PARALLEL_TOOL_CONCURRENCY,
   AGENT_WORKSPACE_DIR: process.env.AGENT_WORKSPACE_DIR,
   AGENT_VISION_MODEL: process.env.AGENT_VISION_MODEL,
   AGENT_VISION_FALLBACK_MODEL: process.env.AGENT_VISION_FALLBACK_MODEL,

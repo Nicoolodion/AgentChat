@@ -154,6 +154,10 @@ services:
     environment:
       - SANDBOX_LOG_LEVEL=info
       - SANDBOX_MAX_EXECUTION_TIME=300
+      # Default-deny egress policy for user code (ipython/shell): public
+      # internet + allowlisted LAN services only. Set to "off" only for
+      # LAN-lab setups that need unrestricted sandbox egress.
+      - SANDBOX_EGRESS_MODE=enforce
       # OCR / PP-OCRv6 tuning (CPU-only; the host is an i5-9500T, 6C/6T, no GPU).
       # Uses the onnxruntime engine (~25x faster than transformers on CPU).
       # cpus was 2.0 → starved the CPU-bound paddleocr pipeline and multi-page

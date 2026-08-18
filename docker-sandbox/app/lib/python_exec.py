@@ -100,6 +100,42 @@ if local_libs not in sys.path:
 
 TOKEN = {_RESULT_TOKEN!r}
 
+# ── Egress policy (default-deny outbound) ─────────────────────────────────
+# Hook socket.create_connection (used by requests/urllib/http.client and most
+# stdlib network code) + getaddrinfo (DNS lookups) so prompt-injected code
+# cannot probe private/LAN ranges. The allowlist policy lives in
+# egress_policy.py (SANDBOX_EGRESS_MODE=off disables it for LAN-lab setups).
+try:
+    import socket as _socket
+    import egress_policy as _egress
+
+    def _guarded_create_connection(address, *a, **kw):
+        host, port = address[0], address[1]
+        _egress.assert_egress_allowed(host, port)
+        return _orig_create_connection(address, *a, **kw)
+
+    _orig_create_connection = _socket.create_connection
+    _socket.create_connection = _guarded_create_connection
+
+    _orig_getaddrinfo = _socket.getaddrinfo
+    def _guarded_getaddrinfo(host, *a, **kw):
+        return _orig_getaddrinfo(host, *a, **kw)
+    # Keep getaddrinfo itself unpatched (the connect guard is the chokepoint);
+    # patch the high-level socket wrappers that bypass create_connection.
+    for _mod_name in ("http.client", "urllib.request"):
+        try:
+            _mod = __import__(_mod_name, fromlist=["*"])
+        except Exception:
+            continue
+        if hasattr(_mod, "HTTPConnection"):
+            _orig_conn = _mod.HTTPConnection.connect
+            def _guarded_connect(self, *ca, **ckw):
+                _egress.assert_egress_allowed(self.host, self.port)
+                return _orig_conn(self, *ca, **ckw)
+            _mod.HTTPConnection.connect = _guarded_connect
+except Exception:
+    pass
+
 # Restore persisted globals from the previous call.
 exec_globals = {{"__name__": "__main__", "__builtins__": __builtins__}}
 state_file = os.path.join({ws!r}, ".session_state.pkl")

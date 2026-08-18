@@ -536,7 +536,15 @@ BLACKLISTED_SHELL_PATTERNS = [
     # not airtight: a determined caller can evade string matching, which is why
     # OS-level execution containment (separate container / bwrap / Landlock) is
     # the real fix for findings 2.1 and 2.3.
-    re.compile(r"/app/(lib|scripts|skills)", re.IGNORECASE),
+    #
+    # /app/lib and /app/scripts are server code: always blocked. /app/skills is
+    # the user-facing skill/asset tree (mounted read-only, and already served by
+    # file_read). Blocking it outright forced the agent to work around file_read
+    # truncation by shelling out to `grep /app/skills/...` — which then hit this
+    # policy and 403'd. So /app/skills is allowed for *read-only* commands only;
+    # see _is_shell_skills_readonly. Anything that writes to / executes from
+    # /app/skills continues to be blocked.
+    re.compile(r"/app/(lib|scripts)", re.IGNORECASE),
     re.compile(r"/proc/(self|\d+)/(environ|fd|maps|mem)", re.IGNORECASE),
     re.compile(r"/sys/(kernel|class|devices)", re.IGNORECASE),
     re.compile(r"/\.dockerenv", re.IGNORECASE),
@@ -550,10 +558,105 @@ BLACKLISTED_SHELL_PATTERNS = [
 RESTRICTED_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
+def _is_shell_skills_readonly(command: str) -> bool:
+    """Return True if `command` touches /app/skills only in read-only ways.
+
+    /app/skills is the user-facing skill/asset tree (mounted read-only in the
+    container) and file_read already serves it. But because file_read used to
+    truncate large files (e.g. skills/docx/.../Example.cs, ~36k chars), the
+    agent fell back to `grep -n -A 30 ... /app/skills/... | head` — which the
+    blanket /app/(lib|scripts|skills) pattern blocked. We now allow read-only
+    shell access to /app/skills so that fallback works; anything that writes
+    to, redirects into, or executes files under /app/skills is still blocked.
+
+    Defense-in-depth only — string matching is evadable; the read-only mount
+    is the real guarantee.
+    """
+    if "/app/skills" not in command and "skills/" not in command:
+        return False
+
+    # Redirect operators that would write/truncate/clobber a file. `>>` and `>`
+    # at the start of a redirect are the obvious cases; also catch `tee` which
+    # writes its stdin to a file argument.
+    if re.search(r">>{0,1}\s*/app/skills", command, re.IGNORECASE):
+        return False
+    if re.search(r">\s*['\"]?/app/skills", command, re.IGNORECASE):
+        return False
+    if re.search(r"\btee\b", command, re.IGNORECASE):
+        return False
+    # Writing modes of dd / cp / mv / install / rsync targeting /app/skills.
+    if re.search(r"\bdd\b.*of=/app/skills", command, re.IGNORECASE):
+        return False
+    if re.search(r"\b(cp|mv|install|rsync)\b.*\s+/app/skills", command, re.IGNORECASE):
+        return False
+
+    # Commands that execute a file (i.e. treat a /app/skills path as a program
+    # to run, not as data). The blocked-but-relevant forms are a bare path
+    # invocation, `source`/`.`, `sh`/`bash`/`python`/`node`/`dotnet` with the
+    # skills path as a script argument. Reading tools (grep/sed -n/cat/head/
+    # tail/awk/wc/file/strings/cut/tr/less) are allowed.
+    exec_invokers = [
+        r"^\s*/app/skills/\S+",                       # run the file directly
+        r"\b(source|\.)\s+/app/skills",               # shell source
+        r"\b(sh|bash|dash|zsh|ksh)\s+/app/skills",
+        r"\b(python3?|pypy3?)\s+/app/skills",
+        r"\b(node|npm|npx)\s+/app/skills",
+        r"\b(dotnet)\s+\S+\s+/app/skills",            # dotnet <cmd> <script>
+        r"\b(perl|ruby)\s+/app/skills",
+        r"\bexec\s+/app/skills",
+    ]
+    for pat in exec_invokers:
+        if re.search(pat, command, re.IGNORECASE):
+            return False
+
+    return True
+
+
 def is_shell_blacklisted(command: str) -> bool:
     for pattern in BLACKLISTED_SHELL_PATTERNS:
         if pattern.search(command):
             return True
+    # /app/skills is allowed only for read-only commands; anything else that
+    # touches it (writes/redirects/exec) is blocked. /app/lib and /app/scripts
+    # are blocked unconditionally (handled by BLACKLISTED_SHELL_PATTERNS).
+    if ("/app/skills" in command or "skills/" in command) and not _is_shell_skills_readonly(command):
+        return True
+    return False
+
+
+# ── Shell egress defense-in-depth ─────────────────────────────────────────────
+# `sh -c` cannot be intercepted at the socket level (unlike ipython, which runs
+# through the patched Python wrapper), so we pre-scan the command for obvious
+# private-range targeting and for curl/wget flags that bypass normal DNS
+# resolution (--resolve/--connect-to/--interface pin an address even for a
+# public hostname). This complements the Python-level socket guard and the
+# HTTP(S)_PROXY env vars exported for shell subprocesses; it is string
+# matching, not a security boundary (the per-session UID + container netns
+# remain the real containment).
+import ipaddress as _ipaddress
+
+_PRIVATE_IP_RE = re.compile(
+    r"(?:^|[\s'\"])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"169\.254\.\d{1,3}\.\d{1,3})(?:[\s'\"]|$)",
+    re.IGNORECASE,
+)
+# Flags that let curl/wget reach an arbitrary address despite a public URL.
+_EGRESS_BYPASS_FLAGS = re.compile(
+    r"(?:--resolve|--connect-to|--interface|--dns-servers|-k|--insecure|"
+    r"--no-check-certificate|--local-port)", re.IGNORECASE,
+)
+
+
+def shell_command_has_blocked_egress(command: str) -> bool:
+    """True when the shell command visibly targets a private/LAN address or
+    uses flags that could bypass the egress policy."""
+    if _PRIVATE_IP_RE.search(command):
+        return True
+    if _EGRESS_BYPASS_FLAGS.search(command):
+        return True
     return False
 
 
@@ -571,6 +674,14 @@ def exec_shell() -> Response:
 
     if is_shell_blacklisted(command):
         return make_error("Command blocked by security policy", 403)
+
+    if shell_command_has_blocked_egress(command):
+        return make_error(
+            "Command targets a private/LAN address or uses an egress-bypass "
+            "flag (sandbox egress policy). Use web_fetch/web_download for "
+            "fetching external URLs.",
+            403,
+        )
 
     session_workspace = ensure_session_dirs(session_id)
     cwd = session_workspace

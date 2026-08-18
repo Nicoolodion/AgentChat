@@ -166,7 +166,22 @@ export async function POST(
 
     const stream = new ReadableStream({
       async start(controller) {
-        let completionResult: { content: string; reasoning?: string; toolCallsCount: number; runDurationMs?: number } | null = null;
+        let completionResult: {
+          content: string;
+          reasoning?: string;
+          toolCallsCount: number;
+          runDurationMs?: number;
+          usagePromptTokens?: number;
+          usageCompletionTokens?: number;
+          usageTotalTokens?: number;
+          usageCachedTokens?: number;
+          energyJoules?: number;
+          energyKwh?: number;
+          energyDurationSeconds?: number;
+          providerModel?: string;
+          ttftMs?: number;
+          avgTokensPerSecond?: number;
+        } | null = null;
 
         const ac = new AbortController();
         activeAgents.set(sessionId, ac);
@@ -198,6 +213,16 @@ export async function POST(
               content: completionResult.content,
               reasoning: completionResult.reasoning,
               userKey: auth.userKey,
+              usagePromptTokens: completionResult.usagePromptTokens,
+              usageCompletionTokens: completionResult.usageCompletionTokens,
+              usageTotalTokens: completionResult.usageTotalTokens,
+              usageCachedTokens: completionResult.usageCachedTokens,
+              energyJoules: completionResult.energyJoules,
+              energyKwh: completionResult.energyKwh,
+              energyDurationSeconds: completionResult.energyDurationSeconds,
+              providerModel: completionResult.providerModel,
+              ttftMs: completionResult.ttftMs,
+              avgTokensPerSecond: completionResult.avgTokensPerSecond,
             });
           } catch (dbError) {
             console.error("[DB Write Error]", dbError);

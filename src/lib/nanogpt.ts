@@ -144,6 +144,7 @@ type NeuralwattModelRow = {
       streaming?: boolean;
       system_role?: boolean;
       developer_role?: boolean;
+      parallel_tools?: boolean;
     };
     limits?: {
       max_context_length?: number | null;
@@ -179,6 +180,7 @@ function normalizeNeuralwattRow(row: NeuralwattModelRow): ModelInfo {
     supportsReasoning: caps.reasoning,
     supportsReasoningEffort: caps.reasoning_effort,
     supportsStreaming: caps.streaming,
+    supportsParallelTools: caps.parallel_tools,
     maxOutputTokens: limits.max_output_tokens ?? undefined,
     maxImages: limits.max_images ?? undefined,
     inputPricePerMillion: pricing.input_per_million,
@@ -264,7 +266,7 @@ export async function fetchModelCatalog(): Promise<ModelInfo[]> {
 }
 
 /** Find a model in the (cached) combined catalog. Synchronous lookup only. */
-function lookupCachedModel(modelId: string): ModelInfo | undefined {
+export function lookupCachedModel(modelId: string): ModelInfo | undefined {
   if (!catalogCache) return undefined;
   return catalogCache.models.find((m) => m.id === modelId);
 }

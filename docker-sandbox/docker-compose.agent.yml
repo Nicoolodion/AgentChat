@@ -35,6 +35,10 @@ services:
       - SANDBOX_MAX_EXECUTION_TIME=300
       - SANDBOX_DEFAULT_TIMEOUT=60
       - TMPDIR=/tmp
+      # Default-deny egress policy for user code (ipython/shell): public
+      # internet + allowlisted LAN services only. Set to "off" only for
+      # LAN-lab setups that need unrestricted sandbox egress.
+      - SANDBOX_EGRESS_MODE=enforce
       # OCR / PP-OCRv6 tuning (CPU-only).
       - OCR_THREADS=4
       - OCR_PORT=8181

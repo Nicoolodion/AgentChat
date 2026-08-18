@@ -3,17 +3,26 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { Loader2, Lock, UserRound } from "lucide-react";
+import { Loader2, Lock, Shield, UserRound } from "lucide-react";
+
+import { attachBasicAuth, setBasicAuthCredentials } from "@/lib/basic-auth";
 
 type AuthCardProps = {
   mode: "login" | "register";
   registrationEnabled: boolean;
 };
 
-async function requestJson<T>(url: string, payload: unknown): Promise<T> {
+async function requestJson<T>(url: string, payload: unknown, basicAuth?: { username: string; password: string }): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "ChatInterface",
+  };
+  if (basicAuth?.username || basicAuth?.password) {
+    headers.Authorization = `Basic ${btoa(`${basicAuth.username}:${basicAuth.password}`)}`;
+  }
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+    headers,
     body: JSON.stringify(payload),
   });
 
@@ -29,6 +38,8 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
   const router = useRouter();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [proxyUser, setProxyUser] = useState("");
+  const [proxyPassword, setProxyPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [registered, setRegistered] = useState(false);
@@ -40,12 +51,20 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
     setError(null);
     setLoading(true);
 
+    // Persist the basic-auth creds so subsequent fetches (chat, SSE stream,
+    // uploads) carry the Authorization header. Empty fields clear it.
+    const basicAuth =
+      proxyUser.trim() || proxyPassword
+        ? { username: proxyUser.trim(), password: proxyPassword }
+        : undefined;
+    setBasicAuthCredentials(basicAuth?.username ?? "", basicAuth?.password ?? "");
+
     try {
       if (isLogin) {
-        await requestJson("/api/auth/login", { username, password });
+        await requestJson("/api/auth/login", { username, password }, basicAuth);
         router.replace("/chat/new-chat");
       } else {
-        await requestJson("/api/auth/register", { username, password });
+        await requestJson("/api/auth/register", { username, password }, basicAuth);
         setRegistered(true);
       }
     } catch (err) {
@@ -112,6 +131,45 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
                 />
               </div>
             </label>
+
+            <div className="border border-line/60 bg-surface-soft/30 px-3 py-2.5">
+              <p className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wide text-slate-500">
+                <Shield className="h-3 w-3" />
+                Proxy / Basic Auth
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-600">
+                Only if a reverse proxy (e.g. nginx auth_basic) protects this app.
+              </p>
+              <div className="mt-2 space-y-2">
+                <label className="block">
+                  <span className="mb-1 block font-mono text-[10px] uppercase tracking-wide text-slate-500">Proxy username</span>
+                  <div className="flex items-center gap-2 border border-line bg-background px-2.5 transition focus-within:border-accent/60">
+                    <UserRound className="h-3.5 w-3.5 text-slate-500" />
+                    <input
+                      value={proxyUser}
+                      onChange={(event) => setProxyUser(event.target.value)}
+                      autoComplete="username"
+                      placeholder="nginx basic-auth user"
+                      className="w-full bg-transparent py-1.5 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base"
+                    />
+                  </div>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block font-mono text-[10px] uppercase tracking-wide text-slate-500">Proxy password</span>
+                  <div className="flex items-center gap-2 border border-line bg-background px-2.5 transition focus-within:border-accent/60">
+                    <Lock className="h-3.5 w-3.5 text-slate-500" />
+                    <input
+                      type="password"
+                      value={proxyPassword}
+                      onChange={(event) => setProxyPassword(event.target.value)}
+                      autoComplete="current-password"
+                      placeholder="nginx basic-auth password"
+                      className="w-full bg-transparent py-1.5 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base"
+                    />
+                  </div>
+                </label>
+              </div>
+            </div>
 
             <button
               type="submit"

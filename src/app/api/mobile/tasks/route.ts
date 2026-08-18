@@ -39,7 +39,29 @@ export async function GET(request: Request) {
     orderBy: { createdAt: "desc" },
     take: limit,
     include: {
-      chat: { select: { encryptedTitle: true, model: true, updatedAt: true } },
+      chat: {
+        select: {
+          encryptedTitle: true,
+          model: true,
+          updatedAt: true,
+          // Plaintext usage/energy columns on the last assistant message, so
+          // the phone can show token/energy per task without decryption.
+          messages: {
+            where: { role: "assistant" },
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: {
+              usagePromptTokens: true,
+              usageCompletionTokens: true,
+              usageTotalTokens: true,
+              usageCachedTokens: true,
+              energyJoules: true,
+              energyKwh: true,
+              energyDurationSeconds: true,
+            },
+          },
+        },
+      },
       agentSession: { select: { id: true, status: true } },
     },
   });
@@ -49,6 +71,7 @@ export async function GET(request: Request) {
     try {
       if (t.chat?.encryptedTitle) title = decryptString(t.chat.encryptedTitle, auth.userKey);
     } catch { /* fall back */ }
+    const lastMsg = t.chat?.messages?.[0];
     return {
       id: t.id,
       chatId: t.chatId,
@@ -62,6 +85,17 @@ export async function GET(request: Request) {
       startedAt: t.startedAt?.toISOString() ?? null,
       completedAt: t.completedAt?.toISOString() ?? null,
       errorMessage: t.errorMessage,
+      usage: lastMsg
+        ? {
+            usagePromptTokens: lastMsg.usagePromptTokens ?? undefined,
+            usageCompletionTokens: lastMsg.usageCompletionTokens ?? undefined,
+            usageTotalTokens: lastMsg.usageTotalTokens ?? undefined,
+            usageCachedTokens: lastMsg.usageCachedTokens ?? undefined,
+            energyJoules: lastMsg.energyJoules ?? undefined,
+            energyKwh: lastMsg.energyKwh ?? undefined,
+            energyDurationSeconds: lastMsg.energyDurationSeconds ?? undefined,
+          }
+        : undefined,
     };
   });
 

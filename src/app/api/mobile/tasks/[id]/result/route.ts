@@ -44,6 +44,17 @@ export async function GET(
 
   let result = "";
   let reasoning: string | undefined;
+  const usage = messages.length > 0
+    ? {
+        usagePromptTokens: messages[0].usagePromptTokens ?? undefined,
+        usageCompletionTokens: messages[0].usageCompletionTokens ?? undefined,
+        usageTotalTokens: messages[0].usageTotalTokens ?? undefined,
+        usageCachedTokens: messages[0].usageCachedTokens ?? undefined,
+        energyJoules: messages[0].energyJoules ?? undefined,
+        energyKwh: messages[0].energyKwh ?? undefined,
+        energyDurationSeconds: messages[0].energyDurationSeconds ?? undefined,
+      }
+    : undefined;
   if (messages.length > 0) {
     try {
       result = decryptString(messages[0].encryptedContent, auth.userKey);
@@ -65,6 +76,7 @@ export async function GET(
     model: task.chat.model,
     result,
     reasoning,
+    usage,
     artifacts: (task.agentSession?.artifacts ?? []).map((a) => ({
       id: a.id,
       fileName: a.fileName,

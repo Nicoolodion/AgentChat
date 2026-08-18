@@ -4,6 +4,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Paperclip } from "lucide-react";
 
+type TaskUsage = {
+  usagePromptTokens?: number;
+  usageCompletionTokens?: number;
+  usageTotalTokens?: number;
+  usageCachedTokens?: number;
+  energyJoules?: number;
+  energyKwh?: number;
+  energyDurationSeconds?: number;
+};
+
 type TaskRow = {
   id: string;
   chatId: string | null;
@@ -13,6 +23,7 @@ type TaskRow = {
   active: boolean;
   createdAt: string;
   completedAt: string | null;
+  usage?: TaskUsage | null;
 };
 
 type Props = {
@@ -224,6 +235,11 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
             <p className="mt-1 font-mono text-xs text-slate-300">
               {t.model ?? defaultModel} — {new Date(t.createdAt).toLocaleString()}
             </p>
+            {t.usage && (
+              <p className="mt-1 font-mono text-[10px] text-slate-600">
+                {formatTaskUsage(t.usage)}
+              </p>
+            )}
           </a>
         ))}
       </div>
@@ -272,6 +288,24 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
       </footer>
     </div>
   );
+}
+
+function formatTaskUsage(u: TaskUsage): string {
+  const parts: string[] = [];
+  const total = u.usageTotalTokens ?? (u.usagePromptTokens ?? 0) + (u.usageCompletionTokens ?? 0);
+  if (total > 0) {
+    parts.push(total >= 1000 ? `${(total / 1000).toFixed(1)}k tokens` : `${total} tokens`);
+  }
+  const energy =
+    u.energyKwh != null
+      ? `${u.energyKwh.toFixed(4)} kWh`
+      : u.energyJoules != null
+        ? u.energyJoules >= 1
+          ? `${u.energyJoules.toFixed(1)} J`
+          : `${(u.energyJoules * 1000).toFixed(1)} mJ`
+        : null;
+  if (energy) parts.push(energy);
+  return parts.length ? parts.join(" · ") : "";
 }
 
 function StatusBadge({ status }: { status: string }) {

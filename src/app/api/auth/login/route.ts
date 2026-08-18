@@ -9,8 +9,8 @@ import { enforceRateLimit } from "@/lib/rate-limit";
 import { requireCsrfHeader } from "@/lib/csrf";
 
 const schema = z.object({
-  username: z.string().min(3).max(32),
-  password: z.string().min(10).max(128),
+  username: z.string().min(3, "Username must be 3-32 characters.").max(32, "Username must be 3-32 characters."),
+  password: z.string().min(10, "Password must be at least 10 characters.").max(128, "Password must be at most 128 characters."),
 });
 
 export async function POST(request: Request) {
@@ -37,7 +37,16 @@ export async function POST(request: Request) {
 
   const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    return jsonError("Invalid login payload.", 400);
+    // Surface the specific validation problem instead of a generic 400 so the
+    // user can tell what to fix (or whether the request body was mangled by a
+    // proxy / basic-auth layer in front of the app).
+    const firstIssue = parsed.error.issues[0];
+    const detail = firstIssue
+      ? firstIssue.code === "invalid_type" && "received" in firstIssue && firstIssue.received === "undefined"
+        ? `Missing field: ${firstIssue.path.join(".") ?? "body"}`
+        : firstIssue.message
+      : "Invalid request body";
+    return jsonError(detail, 400);
   }
 
   try {

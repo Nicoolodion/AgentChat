@@ -3,6 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentArtifact, AgentSession, AgentToolCall } from "@/lib/agent/types";
 import { NEW_CHAT_ID } from "@/lib/chat-types";
+import { getBasicAuthHeader } from "@/lib/basic-auth";
+
+// Merge the (optional) reverse-proxy basic-auth header into a fetch call so a
+// nginx auth_basic layer in front of the app lets agent requests through.
+function authHeaders(headers: Record<string, string> = {}): Record<string, string> {
+  const basic = getBasicAuthHeader();
+  return basic ? { ...headers, Authorization: basic } : headers;
+}
 
 export type TerminalEntry =
   | { type: "status"; message: string; timestamp: number }
@@ -87,7 +95,7 @@ export function useAgent(chatId: string | undefined) {
       try {
         const res = await fetch("/api/agent/sessions", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+          headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
           body: JSON.stringify({ chatId }),
         });
         const data = (await res.json().catch(() => ({}))) as { session?: AgentSession; error?: string };
@@ -196,7 +204,7 @@ export function useAgent(chatId: string | undefined) {
     try {
       const res = await fetch(`/api/agent/sessions/${state.agentSession.id}/stop`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+        headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
         body: graceful ? JSON.stringify({ graceful: true }) : undefined,
       });
       if (!res.ok) console.warn("[Agent Stop] failed", res.status);
@@ -322,7 +330,7 @@ export function useAgent(chatId: string | undefined) {
             try {
               const res = await fetch("/api/agent/sessions", {
                 method: "POST",
-                headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+                headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
                 body: JSON.stringify({ chatId }),
               });
               const data = (await res.json().catch(() => ({}))) as { session?: AgentSession; error?: string };
@@ -417,7 +425,7 @@ export function useAgent(chatId: string | undefined) {
       try {
         const response = await fetch(`/api/agent/sessions/${sessionId}/execute`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+          headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
           body: JSON.stringify({ message, attachments }),
           signal: abortRef.current.signal,
         });
@@ -541,7 +549,7 @@ export function useAgent(chatId: string | undefined) {
               setState((s) => ({ ...s, isAgentMode: true, modeLocked: true, sidebarOpen: true, isInitializing: true }));
               fetch("/api/agent/sessions", {
                 method: "POST",
-                headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+                headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
                 body: JSON.stringify({ chatId }),
               })
                 .then((r) => r.json().catch(() => ({})))
