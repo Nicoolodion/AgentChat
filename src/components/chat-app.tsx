@@ -2327,6 +2327,10 @@ function forwardAgentEvent(
       return { event: "artifact", data };
     case "done":
       return { event: "done", data };
+    // Working-plan updates (`plan_update`) are forwarded so the Plan panel
+    // updates live during a run instead of only on page refresh.
+    case "plan_update":
+      return { event: "plan_update", data };
     default:
       return null;
   }
