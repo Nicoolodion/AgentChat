@@ -25,6 +25,8 @@ import {
   Activity as ActivityIcon,
 } from "lucide-react";
 import { cn } from "@/lib/ui";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -601,14 +603,29 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
   agentSessionId: string;
   onClose: () => void;
 }) {
-  const url = `/api/agent/sessions/${agentSessionId}/files/download?path=${encodeURIComponent(file.path)}&mimeType=${encodeURIComponent(file.mimeType)}`;
-  const isImage = file.mimeType.startsWith("image/");
-  const isText = file.mimeType.startsWith("text/") || file.mimeType === "application/json";
+  const url = `/api/agent/sessions/${agentSessionId}/files/download?path=${encodeURIComponent(file.path)}&preview=1&mimeType=${encodeURIComponent(file.mimeType)}`;
+  const downloadUrl = `/api/agent/sessions/${agentSessionId}/files/download?path=${encodeURIComponent(file.path)}&mimeType=${encodeURIComponent(file.mimeType)}`;
+
+  const mime = file.mimeType.toLowerCase();
+  const isImage = mime.startsWith("image/");
+  const isPdf = mime === "application/pdf";
+  const isMarkdown = mime === "text/markdown" || mime.endsWith("/x-markdown") || /\.mdx?$/i.test(file.name);
+  const isText =
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime.includes("javascript") ||
+    mime.includes("xml") ||
+    mime.includes("x-python") ||
+    mime.includes("typescript") ||
+    /\.(md|mdx|json|js|mjs|cjs|ts|tsx|jsx|py|css|scss|sh|yaml|yml|toml|ini|env|sql|xml|svg)$/i.test(file.name);
+  const isAudio = mime.startsWith("audio/");
+  const isVideo = mime.startsWith("video/");
+
   const [textContent, setTextContent] = useState<string | null>(null);
-  const [loading, setLoading] = useState(isText);
+  const [loading, setLoading] = useState(isText || isMarkdown);
 
   useEffect(() => {
-    if (!isText) return;
+    if (!(isText || isMarkdown)) return;
     let active = true;
     const run = async () => {
       try {
@@ -621,7 +638,7 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
     };
     void run();
     return () => { active = false; };
-  }, [url, isText]);
+  }, [url, isText, isMarkdown]);
 
   return (
     <div className="animate-overlay-in fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm" onClick={onClose}>
@@ -636,17 +653,72 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
           {isImage ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={url} alt={file.name} className="mx-auto max-h-[70vh] rounded-lg" />
-          ) : isText ? (
+          ) : isPdf ? (
+            <iframe src={url} className="h-[70vh] w-full border border-line bg-white" title={file.name} />
+          ) : isText || isMarkdown ? (
             loading ? (
               <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin text-slate-600" /></div>
+            ) : isMarkdown ? (
+              <div className="text-sm leading-relaxed text-slate-200">
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
+                    h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
+                    h3: ({ children }) => <h3 className="mb-1 mt-1 font-display text-sm font-semibold text-white">{children}</h3>,
+                    p: ({ children }) => <p className="mb-1.5 leading-relaxed">{children}</p>,
+                    ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
+                    ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
+                    li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
+                    a: ({ href, children }) => (
+                      <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
+                        {children}
+                      </a>
+                    ),
+                    blockquote: ({ children }) => (
+                      <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">{children}</blockquote>
+                    ),
+                    hr: () => <hr className="my-2 border-line" />,
+                    table: ({ children }) => (
+                      <div className="my-2 overflow-x-auto">
+                        <table className="min-w-full border-collapse border border-line text-sm text-slate-100">{children}</table>
+                      </div>
+                    ),
+                    th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
+                    td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
+                    pre: ({ children }) => (
+                      <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300">
+                        {children}
+                      </pre>
+                    ),
+                    code: ({ className, children }) => {
+                      const isBlock = className?.includes("language-");
+                      if (isBlock) return <>{children}</>;
+                      return (
+                        <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-accent">{children}</code>
+                      );
+                    },
+                  }}
+                >
+                  {textContent ?? ""}
+                </ReactMarkdown>
+              </div>
             ) : (
-              <pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-300">{textContent}</pre>
+              <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-slate-300">{textContent}</pre>
             )
+          ) : isAudio ? (
+            <div className="flex min-h-[240px] items-center justify-center">
+              <audio src={url} controls className="w-full max-w-md" />
+            </div>
+          ) : isVideo ? (
+            <div className="flex min-h-[240px] items-center justify-center">
+              <video src={url} controls className="max-h-[70vh] max-w-full" />
+            </div>
           ) : (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-slate-500">
               <FileText className="h-8 w-8" />
               <p className="text-sm">{file.mimeType}</p>
-              <a href={url} download={file.name} className="mt-2 border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40">Download</a>
+              <a href={downloadUrl} download={file.name} className="mt-2 border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40">Download</a>
             </div>
           )}
         </div>

@@ -2144,6 +2144,44 @@ function FilePreviewDialog({
   const url = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}&preview=1&mimeType=${encodeURIComponent(file.mimeType)}`;
   const downloadUrl = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}&mimeType=${encodeURIComponent(file.mimeType)}`;
 
+  const mime = file.mimeType.toLowerCase();
+  const isImage = mime.startsWith("image/");
+  const isPdf = mime === "application/pdf";
+  const isMarkdown = mime === "text/markdown" || mime.endsWith("/x-markdown") || /\.mdx?$/i.test(file.name);
+  const isText =
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime.includes("javascript") ||
+    mime.includes("xml") ||
+    mime.includes("x-python") ||
+    mime.includes("typescript") ||
+    /\.(md|mdx|json|js|mjs|cjs|ts|tsx|jsx|py|css|scss|sh|yaml|yml|toml|ini|env|sql|xml|svg)$/i.test(file.name);
+  const isAudio = mime.startsWith("audio/");
+  const isVideo = mime.startsWith("video/");
+
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [loading, setLoading] = useState(isText || isMarkdown);
+
+  useEffect(() => {
+    if (!(isText || isMarkdown)) return;
+    let active = true;
+    const run = async () => {
+      try {
+        const res = await fetch(url);
+        if (!active) return;
+        if (res.ok) setTextContent(await res.text());
+      } catch {
+        /* ignore */
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, [url, isText, isMarkdown]);
+
   return (
     <div
       className="animate-overlay-in absolute inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm"
@@ -2182,19 +2220,73 @@ function FilePreviewDialog({
           </div>
         </div>
         <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
-          {file.mimeType.startsWith("image/") ? (
+          {isImage ? (
             <img src={url} alt={file.name} className="mx-auto max-h-[78vh] w-auto max-w-full" />
-          ) : file.mimeType === "application/pdf" ? (
+          ) : isPdf ? (
             <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={file.name} />
-          ) : file.mimeType.startsWith("text/") || file.mimeType === "application/json" ? (
-            <iframe
-              src={url}
-              // sandbox without allow-scripts: renders HTML visually but never
-              // executes untrusted scripts in the app's own origin.
-              sandbox=""
-              className="h-[78vh] w-full border border-line bg-white"
-              title={file.name}
-            />
+          ) : isText || isMarkdown ? (
+            loading ? (
+              <div className="flex justify-center py-8">
+                <Loader2 className="h-5 w-5 animate-spin text-slate-600" />
+              </div>
+            ) : (
+              <div className="text-sm leading-relaxed text-slate-200">
+                {isMarkdown ? (
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    components={{
+                      h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
+                      h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
+                      h3: ({ children }) => <h3 className="mb-1 mt-1 font-display text-sm font-semibold text-white">{children}</h3>,
+                      p: ({ children }) => <p className="mb-1.5 leading-relaxed">{children}</p>,
+                      ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
+                      ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
+                      li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
+                      a: ({ href, children }) => (
+                        <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
+                          {children}
+                        </a>
+                      ),
+                      blockquote: ({ children }) => (
+                        <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">{children}</blockquote>
+                      ),
+                      hr: () => <hr className="my-2 border-line" />,
+                      table: ({ children }) => (
+                        <div className="my-2 overflow-x-auto">
+                          <table className="min-w-full border-collapse border border-line text-sm text-slate-100">{children}</table>
+                        </div>
+                      ),
+                      th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
+                      td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
+                      pre: ({ children }) => (
+                        <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300">
+                          {children}
+                        </pre>
+                      ),
+                      code: ({ className, children }) => {
+                        const isBlock = className?.includes("language-");
+                        if (isBlock) return <>{children}</>;
+                        return (
+                          <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-accent">{children}</code>
+                        );
+                      },
+                    }}
+                  >
+                    {textContent ?? ""}
+                  </ReactMarkdown>
+                ) : (
+                  <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-slate-300">{textContent}</pre>
+                )}
+              </div>
+            )
+          ) : isAudio ? (
+            <div className="flex min-h-[240px] items-center justify-center">
+              <audio src={url} controls className="w-full max-w-md" />
+            </div>
+          ) : isVideo ? (
+            <div className="flex min-h-[240px] items-center justify-center">
+              <video src={url} controls className="max-h-[78vh] max-w-full" />
+            </div>
           ) : (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
               <File className="h-10 w-10 text-accent" />

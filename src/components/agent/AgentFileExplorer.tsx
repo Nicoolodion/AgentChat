@@ -6,8 +6,12 @@ import {
   FolderOpen,
   File,
   FileImage,
+  FileSpreadsheet,
   FileText,
   Globe,
+  Archive,
+  Music,
+  Film,
   RefreshCw,
   Upload,
   Download,
@@ -91,20 +95,26 @@ export function AgentFileExplorer({
   function getIcon(file: SandboxFileInfo, isOpen?: boolean) {
     if (file.isDirectory) return isOpen ? FolderOpen : Folder;
     if (file.mimeType?.startsWith("image/")) return FileImage;
+    if (file.mimeType?.startsWith("audio/")) return Music;
+    if (file.mimeType?.startsWith("video/")) return Film;
     if (file.mimeType === "application/pdf") return FileText;
     if (file.mimeType === "text/html") return Globe;
+    if (file.mimeType === "application/zip" || file.mimeType?.includes("compressed")) return Archive;
     if (file.mimeType?.startsWith("text/")) return FileText;
-    if (file.mimeType?.includes("officedocument.wordprocessingml")) return FileText;
+    if (file.mimeType?.includes("officedocument")) return FileSpreadsheet;
     return File;
   }
 
   function getIconColor(file: SandboxFileInfo): string {
     if (file.isDirectory) return "text-amber-300";
     if (file.mimeType?.startsWith("image/")) return "text-teal-300";
+    if (file.mimeType?.startsWith("audio/")) return "text-pink-400";
+    if (file.mimeType?.startsWith("video/")) return "text-purple-400";
     if (file.mimeType === "application/pdf") return "text-red-400";
     if (file.mimeType === "text/html") return "text-blue-400";
+    if (file.mimeType === "application/zip" || file.mimeType?.includes("compressed")) return "text-amber-400";
     if (file.mimeType?.startsWith("text/")) return "text-slate-300";
-    if (file.mimeType?.includes("officedocument.wordprocessingml")) return "text-blue-400";
+    if (file.mimeType?.includes("officedocument")) return "text-blue-400";
     return "text-slate-400";
   }
 
@@ -119,10 +129,15 @@ export function AgentFileExplorer({
     if (!file.mimeType) return false;
     const previewable = [
       "image/",
-      "application/pdf",
+      "audio/",
+      "video/",
       "text/",
       "text/html",
       "application/json",
+      "application/pdf",
+      "application/zip",
+      "application/x-zip-compressed",
+      "application/vnd.openxmlformats-officedocument",
     ];
     return previewable.some((p) => file.mimeType!.startsWith(p));
   }
