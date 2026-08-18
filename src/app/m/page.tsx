@@ -20,7 +20,7 @@ export default async function MobilePage() {
   const isGuest = !auth || auth.isGuest;
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100">
+    <main className="min-h-screen bg-background text-foreground">
       <MobileTaskApp
         defaultModel={env.DEFAULT_MODEL}
         userId={userId}

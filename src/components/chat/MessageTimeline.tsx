@@ -91,7 +91,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   return (
     <div className="relative pl-7">
       {/* Vertical rail */}
-      <div className="pointer-events-none absolute left-2 top-3 bottom-3 w-px bg-gradient-to-b from-teal-400/50 via-white/10 to-white/5" />
+      <div className="pointer-events-none absolute left-2 top-3 bottom-3 w-px bg-gradient-to-b from-accent/50 via-line to-line/40" />
       <ol className="space-y-3">
         {steps.map((step, idx) => (
           <li key={step.id} className="relative">
@@ -104,8 +104,8 @@ export const MessageTimeline = memo(function MessageTimeline({
 
         {isStreaming && steps.length === 0 && (
           <li className="relative">
-            <span className="absolute -left-4 top-2 h-2 w-2 rounded-full bg-teal-300 animate-pulse" />
-            <span className="ml-2 text-xs text-slate-400">Thinking…</span>
+            <span className="absolute -left-4 top-2 h-1.5 w-1.5 animate-pulse bg-accent" />
+            <span className="ml-2 font-mono text-xs text-slate-500">thinking…</span>
           </li>
         )}
         {isStreaming &&
@@ -117,9 +117,9 @@ export const MessageTimeline = memo(function MessageTimeline({
             return false;
           })() && (
             <li className="relative">
-              <span className="absolute -left-4 top-2 flex h-2 w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-teal-400 opacity-75" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-teal-300" />
+              <span className="absolute -left-4 top-2 flex h-1.5 w-1.5">
+                <span className="absolute inline-flex h-full w-full animate-ping bg-accent opacity-60" />
+                <span className="relative inline-flex h-1.5 w-1.5 bg-accent" />
               </span>
             </li>
           )}
@@ -132,10 +132,10 @@ function StepDot({ step }: { step: TimelineStep }) {
   if (step.kind === "reasoning") {
     return (
       <span
-        className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center rounded-full border border-violet-300/40 bg-violet-400/10"
+        className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-agent/40 bg-background"
         aria-hidden
       >
-        <Brain className="h-2.5 w-2.5 text-violet-200" />
+        <Brain className="h-2.5 w-2.5 text-agent" />
       </span>
     );
   }
@@ -143,27 +143,27 @@ function StepDot({ step }: { step: TimelineStep }) {
     const status = step.call.status;
     const dotCls =
       status === "running"
-        ? "bg-amber-300 animate-pulse"
+        ? "bg-warn animate-pulse"
         : status === "success"
-          ? "bg-emerald-300"
-          : "bg-rose-300";
+          ? "bg-ok"
+          : "bg-danger";
     return (
       <span
         className={cn(
-          "absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center rounded-full border border-white/15 bg-slate-900",
+          "absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-line bg-surface",
         )}
         aria-hidden
       >
-        <span className={cn("h-1.5 w-1.5 rounded-full", dotCls)} />
+        <span className={cn("h-1.5 w-1.5", dotCls)} />
       </span>
     );
   }
   return (
     <span
-      className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center rounded-full border border-teal-300/40 bg-teal-400/10"
+      className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-accent/40 bg-background"
       aria-hidden
     >
-      <MessageSquareText className="h-2.5 w-2.5 text-teal-200" />
+      <MessageSquareText className="h-2.5 w-2.5 text-accent" />
     </span>
   );
 }
@@ -183,25 +183,25 @@ function ReasoningStep({ text }: { text: string }) {
   const preview = useMemo(() => buildPreview(text, 140), [text]);
 
   return (
-    <div className="rounded-lg border border-violet-300/15 bg-violet-400/5">
+    <div className="border border-agent/20 bg-agent-dim/10">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[11px] font-medium text-violet-200 hover:bg-violet-400/5"
+        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left font-mono text-[11px] font-medium text-agent hover:bg-agent-dim/10"
         aria-expanded={open}
       >
         {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
         <Brain className="h-3 w-3 shrink-0" />
         <span className="truncate">{open ? "Reasoning" : preview}</span>
-        <span className="ml-auto text-[10px] text-violet-300/70">{text.length} chars</span>
+        <span className="ml-auto text-[10px] text-agent/60">{text.length} chars</span>
       </button>
       {open && (
-        <div className="border-t border-violet-300/10 px-2.5 py-2 text-[11px] leading-relaxed text-slate-200">
+        <div className="animate-rise-in border-t border-agent/10 px-2.5 py-2 text-[11px] leading-relaxed text-slate-300">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
               pre: ({ children }) => (
-                <pre className="overflow-x-auto rounded-md bg-slate-950/80 p-2 text-[10px] leading-relaxed text-slate-200">
+                <pre className="overflow-x-auto border border-line bg-background p-2 text-[10px] leading-relaxed text-slate-300">
                   {children}
                 </pre>
               ),
@@ -209,7 +209,7 @@ function ReasoningStep({ text }: { text: string }) {
                 const isBlock = className?.includes("language-");
                 if (isBlock) return <>{children}</>;
                 return (
-                  <code className="rounded bg-white/10 px-1 py-0.5 font-mono text-[10px] text-slate-100">
+                  <code className="bg-surface-raised px-1 py-0.5 font-mono text-[10px] text-agent">
                     {children}
                   </code>
                 );
@@ -255,24 +255,24 @@ function ToolStep({
   return (
     <div
       className={cn(
-        "rounded-lg border bg-slate-900/40",
-        status === "running" && "border-amber-300/30",
-        status === "success" && "border-emerald-300/20",
-        status === "error" && "border-rose-300/30",
+        "border bg-background/60",
+        status === "running" && "border-warn/30",
+        status === "success" && "border-ok/20",
+        status === "error" && "border-danger/30",
       )}
     >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-white/5"
+        className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-soft"
         aria-expanded={open}
       >
         {open ? <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" /> : <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />}
-        <Wrench className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-        <span className="font-mono font-semibold text-violet-200">{call.toolName}</span>
+        <Wrench className="h-3.5 w-3.5 shrink-0 text-agent" />
+        <span className="font-mono font-semibold text-agent">{call.toolName}</span>
         {label && (
           <span
-            className="ml-1.5 min-w-0 flex-1 truncate font-mono text-[11px] text-slate-300"
+            className="ml-1.5 min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400"
             title={label}
           >
             · {label}
@@ -280,19 +280,19 @@ function ToolStep({
         )}
         {!label && <span className="flex-1" />}
         {status === "running" && (
-          <span className="ml-auto flex shrink-0 items-center gap-1 text-[10px] text-amber-300">
+          <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-warn">
             <Loader2 className="h-3 w-3 animate-spin" />
             running
           </span>
         )}
         {status === "success" && (
-          <span className="ml-auto flex shrink-0 items-center gap-1 text-[10px] text-emerald-300">
+          <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-ok">
             <Check className="h-3 w-3" />
             {call.durationMs ? `${call.durationMs}ms` : "done"}
           </span>
         )}
         {status === "error" && (
-          <span className="ml-auto flex shrink-0 items-center gap-1 text-[10px] text-rose-300">
+          <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-danger">
             <AlertTriangle className="h-3 w-3" />
             failed
           </span>
@@ -300,23 +300,23 @@ function ToolStep({
       </button>
 
       {open && (
-        <div className="border-t border-white/5 px-2.5 py-2 text-[10px] text-slate-300">
+        <div className="animate-rise-in border-t border-line px-2.5 py-2 text-[10px] text-slate-400">
           {outputs.length === 0 && status === "running" && (
-            <div className="flex items-center gap-1.5 py-1 text-slate-500">
+            <div className="flex items-center gap-1.5 py-1 font-mono text-slate-500">
               <Loader2 className="h-3 w-3 animate-spin" />
               <span>{isStreaming ? "Executing…" : "Waiting for output…"}</span>
             </div>
           )}
           {outputs.length > 0 && (
             <div className="mt-1">
-              <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded bg-slate-950/60 p-2 font-mono text-[10px] leading-relaxed text-slate-300">
+              <pre className="max-h-96 overflow-auto whitespace-pre-wrap border border-line bg-background p-2 font-mono text-[10px] leading-relaxed text-slate-400">
                 {displayOutput}
               </pre>
               {outputTruncated && (
                 <button
                   type="button"
                   onClick={() => setShowFull((v) => !v)}
-                  className="mt-1 text-[10px] text-teal-300 underline underline-offset-2 hover:text-teal-200"
+                  className="mt-1 font-mono text-[10px] text-accent underline underline-offset-2 hover:text-accent/80"
                 >
                   {showFull
                     ? "Hide full output"
@@ -344,37 +344,37 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
     return null;
   }
   return (
-    <div className="rounded-lg border border-white/5 bg-slate-900/30 px-2.5 py-2 text-sm text-slate-100">
+    <div className="border border-line/60 bg-surface-soft/40 px-3 py-2 text-sm leading-relaxed text-slate-100">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          h1: ({ children }) => <h1 className="mb-2 mt-1 text-base font-semibold text-white">{children}</h1>,
-          h2: ({ children }) => <h2 className="mb-2 mt-1 text-sm font-semibold text-white">{children}</h2>,
-          h3: ({ children }) => <h3 className="mb-1 mt-1 text-sm font-semibold text-white">{children}</h3>,
-          p: ({ children }) => <p className="mb-1.5 text-sm leading-relaxed">{children}</p>,
-          ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc text-sm">{children}</ul>,
-          ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal text-sm">{children}</ol>,
+          h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
+          h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
+          h3: ({ children }) => <h3 className="mb-1 mt-1 font-display text-sm font-semibold text-white">{children}</h3>,
+          p: ({ children }) => <p className="mb-1.5 leading-relaxed">{children}</p>,
+          ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
+          ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
           li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
           a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noopener noreferrer" className="text-teal-300 underline underline-offset-2 hover:text-teal-200">
+            <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
               {children}
             </a>
           ),
           blockquote: ({ children }) => (
-            <blockquote className="mb-1.5 border-l-2 border-teal-300/40 pl-2 italic text-slate-300">
+            <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">
               {children}
             </blockquote>
           ),
-          hr: () => <hr className="my-2 border-white/10" />,
+          hr: () => <hr className="my-2 border-line" />,
           table: ({ children }) => (
             <div className="my-2 overflow-x-auto">
-              <table className="min-w-full border-collapse border border-white/10 text-sm text-slate-100">{children}</table>
+              <table className="min-w-full border-collapse border border-line text-sm text-slate-100">{children}</table>
             </div>
           ),
-          th: ({ children }) => <th className="border border-white/10 bg-white/5 px-2 py-1 font-semibold">{children}</th>,
-          td: ({ children }) => <td className="border border-white/10 px-2 py-1">{children}</td>,
+          th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
+          td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
           pre: ({ children }) => (
-            <pre className="my-1.5 overflow-x-auto rounded-lg border border-white/10 bg-slate-900/80 p-2 text-[11px] leading-relaxed text-slate-200">
+            <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300">
               {children}
             </pre>
           ),
@@ -382,7 +382,7 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
             const isBlock = className?.includes("language-");
             if (isBlock) return <>{children}</>;
             return (
-              <code className="rounded bg-white/10 px-1 py-0.5 font-mono text-[11px] text-slate-100">
+              <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-accent">
                 {children}
               </code>
             );

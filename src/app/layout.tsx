@@ -5,6 +5,7 @@ import { APP_VERSION } from "@/lib/version";
 
 const spaceGrotesk = Space_Grotesk({
   variable: "--font-space-grotesk",
+  weight: ["500", "600", "700"],
   subsets: ["latin"],
 });
 
@@ -33,7 +34,7 @@ export default function RootLayout({
         {children}
         <div
           aria-hidden
-          className="pointer-events-none fixed bottom-2 right-3 z-50 select-none font-mono text-[11px] tabular-nums text-slate-500/70"
+          className="pointer-events-none fixed bottom-1.5 right-2.5 z-50 select-none font-mono text-[10px] tabular-nums text-slate-600"
         >
           {APP_VERSION}
         </div>

@@ -1,121 +1,251 @@
 @import "tailwindcss";
 
+/* ── Precision Terminal: design tokens ───────────────────────────────────
+   A border-led, monochrome-charcoal operational console. Surfaces are
+   near-black graphite; hairlines do the separating; semantic color is
+   sparse and purposeful. */
+
 :root {
-  --background: #020617;
-  --foreground: #f8fafc;
-  --surface: #0f172a;
-  --surface-soft: #1e293b;
+  /* Canvas */
+  --background: #0a0c10;
+  --foreground: #e6e9ee;
+  --surface: #101319;
+  --surface-soft: #161a22;
+  --surface-raised: #1b2029;
+
+  /* Lines */
+  --line: rgba(148, 163, 184, 0.14);
+  --line-strong: rgba(148, 163, 184, 0.26);
+
+  /* Roles */
   --accent: #2dd4bf;
-  --accent-warm: #fb923c;
+  --accent-dim: #134e4a;
+  --agent: #a78bfa;
+  --agent-dim: #312e81;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+
+  /* Type */
+  --font-sans: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: var(--font-ibm-plex-mono), "Cascadia Code", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-space-grotesk);
-  --font-mono: var(--font-ibm-plex-mono);
+  --color-surface: var(--surface);
+  --color-surface-soft: var(--surface-soft);
+  --color-surface-raised: var(--surface-raised);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-accent-dim: var(--accent-dim);
+  --color-agent: var(--agent);
+  --color-agent-dim: var(--agent-dim);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}
+
+html {
+  color-scheme: dark;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: var(--font-space-grotesk), sans-serif;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  letter-spacing: -0.006em;
 }
 
+/* Display type keeps its own voice (Space Grotesk) via the font utility
+   classes; the app-wide default above is the workhorse system stack. */
+.font-display {
+  font-family: var(--font-space-grotesk), "Segoe UI", system-ui, sans-serif;
+}
+
+/* Hairline scrollbars — thin, quiet, never a design element */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
+  scrollbar-color: rgba(148, 163, 184, 0.25) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 0;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.35);
 }
 
 ::selection {
   background: color-mix(in oklab, var(--accent), white 15%);
-  color: #00151b;
+  color: #04120f;
+}
+
+/* ── Focus: visible, consistent, 2px offset ring ──────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* ── Motion: reduced by default, expressive only on demand ────────────── */
+/* The default transition curve across the whole surface: fast enough to be
+   responsive (150ms baseline), decelerating sharply, and scoped to the
+   properties that matter instead of `all`. */
+:root {
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 @keyframes title-fade-in {
-  0% { opacity: 0; transform: translateY(-3px); filter: blur(2px); }
-  100% { opacity: 1; transform: translateY(0); filter: blur(0); }
+  0% { opacity: 0; transform: translateY(-2px); }
+  100% { opacity: 1; transform: translateY(0); }
 }
 
 .animated-title {
-  animation: title-fade-in 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes drop-glow {
-  0% { opacity: 0.45; transform: scale(0.99); }
-  100% { opacity: 1; transform: scale(1); }
+  animation: title-fade-in 0.35s var(--ease-out) both;
 }
 
 @keyframes chip-in {
-  0% { opacity: 0; transform: translateY(4px) scale(0.96); }
-  100% { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-.animate-drop-glow {
-  animation: drop-glow 160ms ease-out both;
+  0% { opacity: 0; transform: translateY(3px); }
+  100% { opacity: 1; transform: translateY(0); }
 }
 
 .animate-chip-in {
-  animation: chip-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: chip-in 160ms var(--ease-out) both;
 }
 
-/* Light theme overrides */
+@keyframes drop-glow {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+.animate-drop-glow {
+  animation: drop-glow 120ms ease-out both;
+}
+
+/* ── Entrance vocabulary ─────────────────────────────────────────────────
+   Small, purposeful stagings for surfaces that appear or open. All use
+   transform + opacity only, all stay under 250ms, and the reduced-motion
+   block below collapses them to a 0.01ms fade. */
+@keyframes rise-in {
+  0% { opacity: 0; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.animate-rise-in {
+  animation: rise-in 180ms var(--ease-out) both;
+}
+
+@keyframes menu-in {
+  0% { opacity: 0; transform: translateY(-3px) scale(0.985); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.animate-menu-in {
+  animation: menu-in 150ms var(--ease-out) both;
+  transform-origin: top left;
+}
+
+@keyframes overlay-in {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+.animate-overlay-in {
+  animation: overlay-in 150ms ease-out both;
+}
+
+@keyframes panel-in {
+  0% { opacity: 0; transform: translateX(12px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+
+.animate-panel-in {
+  animation: panel-in 220ms var(--ease-out) both;
+}
+
+@keyframes drawer-in {
+  0% { opacity: 0; transform: translateY(8px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.animate-drawer-in {
+  animation: drawer-in 200ms var(--ease-out) both;
+}
+
+/* Press feedback: 0.98 scale, instant, never runs under reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .pressable {
+    transition: transform 100ms var(--ease-out), background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), opacity 150ms var(--ease-out);
+  }
+  .pressable:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ── Light theme overrides ──────────────────────────────────────────────
+   Kept deliberately minimal: graphite flips to paper, hairlines to ink at
+   low alpha. Semantic colors carry over unchanged. */
 .theme-light {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --background: #f4f5f7;
+  --foreground: #16181d;
   --surface: #ffffff;
-  --surface-soft: #f1f5f9;
-  --accent: #0d9488;
-  --accent-warm: #ea580c;
+  --surface-soft: #eceef1;
+  --surface-raised: #e2e5ea;
+  --line: rgba(15, 23, 42, 0.12);
+  --line-strong: rgba(15, 23, 42, 0.24);
 }
 
-.theme-light .bg-\[radial-gradient\(\.\.\.\)\] {
-  background: linear-gradient(135deg, #f8fafc, #f1f5f9, #e2e8f0) !important;
-}
-
-/* Dark slate surfaces (any opacity variant, incl. /80) → light surfaces
-   so the agent sidebar, chat panel and code blocks all flip to white. */
 .theme-light [class*="bg-slate-950"] {
-  background-color: #ffffff;
+  background-color: var(--surface);
 }
-
 .theme-light [class*="bg-slate-900"],
 .theme-light [class*="bg-slate-800"] {
-  background-color: #f1f5f9;
+  background-color: var(--surface-soft);
 }
-
-/* Solid white surfaces stay white; translucent white tints become faint slate
-   card surfaces so they remain visible against the light background. */
 .theme-light .bg-white {
   background-color: #ffffff;
 }
-
 .theme-light [class*="bg-white/"] {
   background-color: rgba(15, 23, 42, 0.04);
 }
-
-.theme-light .border-white\/10,
-.theme-light .border-white\/15,
 .theme-light [class*="border-white/"] {
-  border-color: rgba(15, 23, 42, 0.12);
+  border-color: var(--line);
 }
-
 .theme-light .text-slate-100,
 .theme-light .text-slate-200,
 .theme-light .text-slate-300 {
-  color: #334155;
+  color: #2a2e37;
 }
-
 .theme-light .text-slate-400,
 .theme-light .text-slate-500 {
-  color: #64748b;
+  color: #5c6470;
 }
-
 .theme-light .text-white {
-  color: #0f172a;
+  color: #16181d;
 }
-
-/* Keep scrollbar track legible on light backgrounds */
 .theme-light * {
-  scrollbar-color: rgba(100, 116, 139, 0.4) transparent;
+  scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
 }

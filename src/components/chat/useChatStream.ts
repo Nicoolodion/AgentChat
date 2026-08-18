@@ -27,7 +27,7 @@ import type {
   ReasoningEffort,
   UploadedAttachment,
 } from "@/lib/chat-types";
-import { encodeUserAttachmentsPayload } from "@/lib/chat-types";
+import { decodeUserAttachmentsPayload, encodeUserAttachmentsPayload } from "@/lib/chat-types";
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -68,6 +68,8 @@ export type UseChatStream = {
   }) => Promise<void>;
   cancel: () => void;
   restore: (sessionIdOverride?: string) => void;
+  /** Retry the last failed exchange by re-sending the most recent user message. */
+  retry: () => void;
   applyAssistantMessage: (msg: ChatMessage) => void;
   reset: (newMessages: ChatMessage[]) => void;
   /**
@@ -97,6 +99,12 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // `sending` as a ref so `send`'s guard doesn't list it in the useCallback dep
   // array (which would churn the callback identity on every stream transition).
   const sendingRef = useRef(false);
+  // Mirror of `messages` so retry() can read the latest list without being
+  // recreated on every message update (same pattern as sendingRef).
+  const messagesRef = useRef<ChatMessage[]>(chat.messages);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const lastSyncedChatIdRef = useRef<string | null>(null);
   // The chat id an in-flight send is streaming against. Lets the resync
   // effect abort only sends that belong to a *different* chat than the one we
@@ -166,6 +174,45 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     setMessages(newMessages);
     setToolOutputs({});
     setToolArguments({});
+  }, []);
+
+  // Retry the last failed exchange: re-send the most recent user message and
+  // drop the trailing failed/stub assistant message so the retry starts from
+  // the user turn. No-op when there is nothing to retry or a send is running.
+  // `send` is routed through sendRef because it is defined later in the hook
+  // (same temporal-dead-zone pattern as restoreRef).
+  const sendRef = useRef<typeof send>(null as unknown as typeof send);
+  const retry = useCallback(() => {
+    if (sendingRef.current) return;
+    const msgs = messagesRef.current ?? [];
+    let userIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]!.role === "user") {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx === -1) return;
+    const userMsg = msgs[userIdx]!;
+    // Strip the failed assistant message (and anything after it) so the
+    // retried stream appends a fresh response.
+    const trimmed = msgs.slice(0, userIdx + 1);
+    setMessages(trimmed);
+    setToolOutputs({});
+    setToolArguments({});
+    const atts = decodeUserAttachmentsPayload(userMsg.toolPayload);
+    void sendRef.current({
+      text: userMsg.content.replace(/\n\nAttached files:[\s\S]*$/, "").trimEnd(),
+      attachments: atts.map((a) => ({
+        id: a.id,
+        fileName: a.fileName,
+        mimeType: a.mimeType,
+        size: a.size,
+        kind: a.kind,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+      })),
+    });
   }, []);
 
   const applyAssistantMessage = useCallback((msg: ChatMessage) => {
@@ -840,6 +887,12 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     restoreRef.current = restore;
   }, [restore]);
 
+  // Keep sendRef in sync so retry() (defined earlier) can call the latest
+  // send() without referencing `send` in its closure.
+  useEffect(() => {
+    sendRef.current = send;
+  }, [send]);
+
   // Trigger restore on chat change
   useEffect(() => {
     if (chat.agentSession?.id) {
@@ -860,6 +913,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     send,
     cancel,
     restore,
+    retry,
     applyAssistantMessage,
     reset,
     adoptChatId,

@@ -18,22 +18,21 @@ export function AgentModeToggle({
       type="button"
       onClick={onToggle}
       disabled={isInitializing || locked}
-      className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm transition disabled:opacity-60 disabled:cursor-not-allowed"
-      style={{
-        borderColor: isOn ? "rgba(167,139,250,0.5)" : "rgba(255,255,255,0.15)",
-        backgroundColor: isOn ? "rgba(167,139,250,0.15)" : "rgba(15,23,42,1)",
-        color: isOn ? "#c4b5fd" : "#94a3b8",
-      }}
       aria-pressed={isOn}
       aria-label="Toggle agent mode"
       title={locked ? "Mode is locked after first message" : "Toggle agent mode"}
+      className={`inline-flex h-8 items-center gap-1.5 border px-2.5 font-mono text-[11px] transition disabled:opacity-60 disabled:cursor-not-allowed ${
+        isOn
+          ? "border-agent/50 bg-agent-dim/25 text-agent"
+          : "border-line bg-surface text-slate-400 hover:border-line-strong hover:text-slate-200"
+      }`}
     >
       {isInitializing ? (
-        <Loader2 className="h-4 w-4 animate-spin" />
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
       ) : locked ? (
-        <Lock className="h-3.5 w-3.5" />
+        <Lock className="h-3 w-3" />
       ) : (
-        <Bot className="h-4 w-4" />
+        <Bot className="h-3.5 w-3.5" />
       )}
       <span className="hidden sm:inline">{locked ? "Agent Locked" : "Agent"}</span>
     </button>

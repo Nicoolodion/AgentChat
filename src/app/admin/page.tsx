@@ -19,7 +19,7 @@ export default async function AdminPage() {
   const matrixEnabled = Boolean(env.MATRIX_HOMESERVER_URL);
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100">
+    <main className="min-h-screen bg-background text-foreground">
       <MatrixAdmin matrixEnabled={matrixEnabled} />
     </main>
   );

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { Paperclip } from "lucide-react";
 
 type TaskRow = {
   id: string;
@@ -154,30 +155,30 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
   return (
     <div className="mx-auto flex min-h-screen max-w-2xl flex-col px-4 py-4">
       <header className="mb-3 flex items-center justify-between">
-        <h1 className="text-lg font-semibold">Tasks</h1>
-        <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300">{defaultModel}</span>
+        <h1 className="font-display text-base font-semibold text-white">Tasks</h1>
+        <span className="border border-line bg-surface px-2 py-0.5 font-mono text-[10px] text-slate-400">{defaultModel}</span>
       </header>
 
-      <div className="mb-4 rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+      <div className="mb-4 border border-line bg-surface">
         <textarea
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={isGuest ? "Describe a task…" : "Schreibe eine Aufgabe…"}
           rows={4}
-          className="w-full resize-none rounded-lg bg-slate-950 p-3 text-sm outline-none ring-1 ring-slate-800 focus:ring-teal-500"
+          className="w-full resize-none bg-transparent px-3 py-2.5 text-base text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void submit();
           }}
         />
-        <div className="mt-2 flex items-center justify-between">
+        <div className="flex items-center justify-between border-t border-line px-2.5 py-1.5">
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => fileInput.current?.click()}
-              className="rounded-lg px-2 py-1.5 text-sm text-slate-300 hover:bg-slate-800"
+              className="rounded-sm px-2 py-1.5 font-mono text-xs text-slate-400 hover:bg-surface-soft hover:text-white"
               aria-label="Attach files"
             >
-              📎
+              <Paperclip className="h-3.5 w-3.5" />
             </button>
             <input
               ref={fileInput}
@@ -191,43 +192,43 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
               }}
             />
             {pendingFiles.length > 0 && (
-              <span className="text-xs text-slate-400">{pendingFiles.length} file(s)</span>
+              <span className="font-mono text-[11px] text-slate-500">{pendingFiles.length} file(s)</span>
             )}
           </div>
           <button
             type="button"
             onClick={() => void submit()}
             disabled={loading || !prompt.trim()}
-            className="rounded-lg bg-teal-600 px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            className="border border-accent bg-accent px-3.5 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-wide text-[#04121a] disabled:opacity-40"
           >
             {loading ? "…" : "Send"}
           </button>
         </div>
-        {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
+        {error && <p className="px-3 pb-2 font-mono text-[11px] text-danger">{error}</p>}
       </div>
 
-      <div className="flex-1 space-y-2 overflow-y-auto">
+      <div className="flex-1 space-y-1.5 overflow-y-auto">
         {tasks.length === 0 && (
-          <p className="py-8 text-center text-sm text-slate-500">No tasks yet.</p>
+          <p className="py-8 text-center font-mono text-xs text-slate-600">No tasks yet.</p>
         )}
         {tasks.map((t) => (
           <a
             key={t.id}
             href={t.chatId ? `/chat/${t.chatId}` : "#"}
-            className="block rounded-lg border border-slate-800 bg-slate-900/40 p-3 hover:bg-slate-900"
+            className="block border border-line bg-surface-soft/50 p-3 transition hover:border-line-strong hover:bg-surface-soft"
           >
             <div className="flex items-center justify-between">
-              <span className="text-xs uppercase tracking-wide text-slate-400">{t.source}</span>
+              <span className="font-mono text-[10px] uppercase tracking-wide text-slate-500">{t.source}</span>
               <StatusBadge status={t.status} />
             </div>
-            <p className="mt-1 text-sm text-slate-200">
+            <p className="mt-1 font-mono text-xs text-slate-300">
               {t.model ?? defaultModel} — {new Date(t.createdAt).toLocaleString()}
             </p>
           </a>
         ))}
       </div>
 
-      <footer className="mt-3 text-center text-xs text-slate-600">
+      <footer className="mt-3 text-center font-mono text-[11px] text-slate-600">
         <button
           type="button"
           onClick={() => setShowLocale((v) => !v)}
@@ -243,20 +244,20 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
                 value={locale?.country ?? ""}
                 onChange={(e) => setLocale({ country: e.target.value.toUpperCase().slice(0, 2), language: locale?.language ?? null })}
                 placeholder="AT"
-                className="w-16 rounded bg-slate-950 p-1.5 text-center outline-none ring-1 ring-slate-800"
+                className="w-16 border border-line bg-background p-1.5 text-center font-mono text-xs text-white outline-none"
               />
               <input
                 aria-label="Language code"
                 value={locale?.language ?? ""}
                 onChange={(e) => setLocale({ country: locale?.country ?? null, language: e.target.value.slice(0, 16) })}
                 placeholder="de-AT"
-                className="w-24 rounded bg-slate-950 p-1.5 outline-none ring-1 ring-slate-800"
+                className="w-24 border border-line bg-background p-1.5 font-mono text-xs text-white outline-none"
               />
             </div>
             <button
               type="button"
               onClick={() => void saveLocale(locale?.country ?? "", locale?.language ?? "")}
-              className="rounded bg-teal-600 px-3 py-1 text-white"
+              className="border border-accent bg-accent px-3 py-1 font-mono text-[11px] font-semibold text-[#04121a]"
             >
               Save locale
             </button>
@@ -275,14 +276,14 @@ export function MobileTaskApp({ defaultModel, isGuest }: Props) {
 
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
-    queued: "bg-slate-700 text-slate-200",
-    running: "bg-blue-600 text-white",
-    done: "bg-teal-600 text-white",
-    error: "bg-red-600 text-white",
-    suppressed: "bg-slate-700 text-slate-400",
+    queued: "border-line bg-surface-soft text-slate-400",
+    running: "border-agent/50 bg-agent-dim/25 text-agent",
+    done: "border-ok/50 bg-ok/10 text-ok",
+    error: "border-danger/50 bg-danger/10 text-danger",
+    suppressed: "border-line bg-surface-soft text-slate-500",
   };
   return (
-    <span className={`rounded px-1.5 py-0.5 text-xs ${map[status] ?? "bg-slate-700 text-slate-200"}`}>
+    <span className={`border px-1.5 py-0.5 font-mono text-[10px] ${map[status] ?? "border-line bg-surface-soft text-slate-400"}`}>
       {status}
     </span>
   );

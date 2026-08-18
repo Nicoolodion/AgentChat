@@ -210,52 +210,52 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
   const selectedPersona = state?.personas.find((p) => p.id === selectedId) ?? null;
 
   return (
-    <div className="flex h-screen flex-col bg-slate-950 text-slate-100">
+    <div className="flex h-screen flex-col bg-background text-foreground">
       {/* Top bar */}
-      <header className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-3">
+      <header className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-teal-500/10 text-teal-400 ring-1 ring-teal-500/30">
-            <Sparkles className="h-5 w-5" />
+          <div className="flex h-8 w-8 items-center justify-center border border-accent/40 bg-accent-dim/20 text-accent">
+            <Sparkles className="h-4 w-4" />
           </div>
           <div>
-            <h1 className="text-base font-semibold tracking-tight text-white">Personas</h1>
-            <p className="font-mono text-[11px] text-slate-500">
+            <h1 className="font-display text-sm font-semibold tracking-tight text-white">Personas</h1>
+            <p className="font-mono text-[10px] text-slate-500">
               {state?.serverName ?? (matrixEnabled ? "loading…" : "not configured")}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {state && (
             <div className="mr-2 flex items-center gap-2">
-              <span className={cn("flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium",
-                state.running ? "bg-teal-500/10 text-teal-300" : "bg-slate-700/40 text-slate-400")}>
-                <span className={cn("h-1.5 w-1.5 rounded-full", state.running ? "animate-pulse bg-teal-400" : "bg-slate-500")} />
+              <span className={cn("flex items-center gap-1.5 border px-2 py-0.5 font-mono text-[10px]",
+                state.running ? "border-ok/40 bg-ok/10 text-ok" : "border-line bg-surface-soft text-slate-500")}>
+                <span className={cn("h-1 w-1", state.running ? "animate-pulse bg-ok" : "bg-slate-500")} />
                 {state.running ? "Online" : "Offline"}
               </span>
             </div>
           )}
-          <Link href="/chat/new-chat" className="hidden items-center gap-1.5 rounded-lg border border-white/10 bg-slate-800/60 px-3 py-2 text-sm text-slate-300 transition hover:bg-slate-700/60 hover:text-white sm:inline-flex">
-            <ArrowLeft className="h-4 w-4" /> Chat
+          <Link href="/chat/new-chat" className="hidden items-center gap-1.5 border border-line bg-surface px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white sm:inline-flex">
+            <ArrowLeft className="h-3.5 w-3.5" /> Chat
           </Link>
-          <button onClick={() => void refresh()} title="Refresh" className="rounded-lg border border-white/10 bg-slate-800/60 p-2 text-slate-300 transition hover:bg-slate-700/60 hover:text-white">
-            <RefreshCw className="h-4 w-4" />
+          <button onClick={() => void refresh()} title="Refresh" className="border border-line bg-surface p-1.5 text-slate-400 transition hover:border-line-strong hover:text-white">
+            <RefreshCw className="h-3.5 w-3.5" />
           </button>
         </div>
       </header>
 
       {error && (
-        <div className="mx-4 mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-300">{error}</div>
+        <div className="mx-4 mt-3 border border-danger/40 bg-danger/10 px-4 py-2 font-mono text-xs text-danger">{error}</div>
       )}
 
       <div className="flex min-h-0 flex-1">
         {/* Sidebar: Persona list */}
-        <aside className="flex w-60 shrink-0 flex-col border-r border-white/10">
-          <div className="border-b border-white/10 p-3">
+        <aside className="flex w-60 shrink-0 flex-col border-r border-line">
+          <div className="border-b border-line p-3">
             <button
               onClick={() => setCreating(true)}
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-teal-500/15 px-3 py-2 text-sm font-medium text-teal-300 ring-1 ring-teal-500/30 transition hover:bg-teal-500/25"
+              className="flex w-full items-center justify-center gap-1.5 border border-accent/40 bg-accent-dim/20 px-3 py-1.5 font-mono text-[11px] font-medium text-accent transition hover:bg-accent-dim/35"
             >
-              <Plus className="h-4 w-4" /> New Persona
+              <Plus className="h-3.5 w-3.5" /> New Persona
             </button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -264,44 +264,47 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
             ) : !state?.enabled ? (
               <div className="px-4 py-8 text-center">
                 <Server className="mx-auto mb-2 h-8 w-8 text-slate-600" />
-                <p className="text-xs text-slate-500">Matrix not configured</p>
+                <p className="font-mono text-[11px] text-slate-500">Matrix not configured</p>
               </div>
             ) : state.personas.length === 0 ? (
               <div className="px-4 py-8 text-center">
                 <Bot className="mx-auto mb-2 h-8 w-8 text-slate-600" />
-                <p className="text-xs text-slate-500">No personas yet</p>
+                <p className="font-mono text-[11px] text-slate-500">No personas yet</p>
               </div>
             ) : (
               state.personas.map((p) => (
-                <div
+                <button
                   key={p.id}
+                  type="button"
                   className={cn(
-                    "group flex items-center gap-2.5 border-l-2 px-3 py-2.5 text-left transition",
+                    "group flex w-full items-center gap-2.5 border-l-2 px-3 py-2 text-left transition focus-visible:relative focus-visible:z-10",
                     selectedId === p.id
-                      ? "border-teal-400 bg-teal-500/5"
-                      : "border-transparent hover:bg-slate-900/60",
+                      ? "border-accent bg-accent-dim/15"
+                      : "border-transparent hover:bg-surface-soft",
                   )}
                   onClick={() => setSelectedId(p.id)}
-                  role="button"
+                  aria-pressed={selectedId === p.id}
                 >
-                  <div className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-sm font-semibold",
-                    selectedId === p.id ? "bg-teal-500/20 text-teal-300" : "bg-slate-800 text-slate-400")}>
+                  <span className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-sm font-mono text-sm font-semibold",
+                    selectedId === p.id ? "border border-accent/40 bg-accent-dim/25 text-accent" : "border border-line bg-surface text-slate-400")}>
                     {p.name.charAt(0).toUpperCase()}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className={cn("truncate text-sm font-medium", selectedId === p.id ? "text-white" : "text-slate-300")}>{p.name}</p>
-                    <p className="truncate text-[10px] text-slate-600">{p.model?.split("/").pop() ?? "no model"}</p>
-                  </div>
-                  <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className={cn("block truncate text-sm font-medium", selectedId === p.id ? "text-white" : "text-slate-300")}>{p.name}</span>
+                    <span className="block truncate font-mono text-[10px] text-slate-600">{p.model?.split("/").pop() ?? "no model"}</span>
+                  </span>
+                  <span className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
+                      type="button"
                       onClick={(e) => { e.stopPropagation(); setEditing(p); }}
-                      className="rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-teal-300"
+                      className="rounded-sm p-1 text-slate-500 transition hover:bg-surface-raised hover:text-accent"
                       title="Edit"
+                      aria-label={`Edit ${p.name}`}
                     >
                       <Edit2 className="h-3 w-3" />
                     </button>
-                  </div>
-                </div>
+                  </span>
+                </button>
               ))
             )}
           </div>
@@ -312,7 +315,7 @@ export function MatrixAdmin({ matrixEnabled }: { matrixEnabled: boolean }) {
           {selectedPersona ? (
             <PersonaChat personaId={selectedPersona.id} personaName={selectedPersona.name} personaModel={selectedPersona.model} agentSessionId={selectedPersona.agentSessionId} />
           ) : (
-            <div className="flex flex-1 items-center justify-center text-slate-600">
+            <div className="flex flex-1 items-center justify-center font-mono text-xs text-slate-600">
               {state?.enabled ? "Select or create a persona to start chatting." : "Configure Matrix to get started."}
             </div>
           )}
@@ -452,29 +455,29 @@ function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* Persona header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-2.5">
+      <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2">
         <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-500/10 text-sm font-semibold text-teal-300">
+          <div className="flex h-7 w-7 items-center justify-center rounded-sm border border-accent/40 bg-accent-dim/20 font-mono text-xs font-semibold text-accent">
             {personaName.charAt(0).toUpperCase()}
           </div>
-          <h2 className="font-medium text-white">{personaName}</h2>
+          <h2 className="text-sm font-medium text-white">{personaName}</h2>
           {isRunning && (
-            <span className="flex items-center gap-1 text-xs text-teal-300">
+            <span className="flex items-center gap-1 font-mono text-[11px] text-accent">
               <Loader2 className="h-3 w-3 animate-spin" /> thinking…
             </span>
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={() => setSidePanel(sidePanel === "files" ? null : "files")} className={cn("rounded-lg p-1.5 transition", sidePanel === "files" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Workspace Files">
+          <button onClick={() => setSidePanel(sidePanel === "files" ? null : "files")} className={cn("rounded-sm p-1.5 transition", sidePanel === "files" ? "bg-surface-raised text-accent" : "text-slate-500 hover:text-slate-200")} title="Workspace Files">
             <Folder className="h-4 w-4" />
           </button>
-          <button onClick={() => setSidePanel(sidePanel === "activity" ? null : "activity")} className={cn("rounded-lg p-1.5 transition", sidePanel === "activity" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Activity & Thoughts">
+          <button onClick={() => setSidePanel(sidePanel === "activity" ? null : "activity")} className={cn("rounded-sm p-1.5 transition", sidePanel === "activity" ? "bg-surface-raised text-accent" : "text-slate-500 hover:text-slate-200")} title="Activity & Thoughts">
             <ActivityIcon className="h-4 w-4" />
           </button>
-          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-lg p-1.5 transition", sidePanel === "memory" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Persona Memory & Storage">
+          <button onClick={() => setSidePanel(sidePanel === "memory" ? null : "memory")} className={cn("rounded-sm p-1.5 transition", sidePanel === "memory" ? "bg-surface-raised text-accent" : "text-slate-500 hover:text-slate-200")} title="Persona Memory & Storage">
             <BrainCircuit className="h-4 w-4" />
           </button>
-          <button onClick={() => setSidePanel(sidePanel === "personality" ? null : "personality")} className={cn("rounded-lg p-1.5 transition", sidePanel === "personality" ? "bg-slate-700/60 text-teal-300" : "text-slate-400 hover:text-slate-200")} title="Personality">
+          <button onClick={() => setSidePanel(sidePanel === "personality" ? null : "personality")} className={cn("rounded-sm p-1.5 transition", sidePanel === "personality" ? "bg-surface-raised text-accent" : "text-slate-500 hover:text-slate-200")} title="Personality">
             <Brain className="h-4 w-4" />
           </button>
         </div>
@@ -487,7 +490,7 @@ function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: {
         ) : (
           <div className="mx-auto max-w-3xl space-y-4">
             {messages.length === 0 && !streamContent && !sending && (
-              <div className="py-12 text-center text-sm text-slate-600">
+              <div className="py-12 text-center font-mono text-xs text-slate-600">
                 No messages yet. The persona is introducing itself…
                 <Loader2 className="ml-2 inline h-4 w-4 animate-spin" />
               </div>
@@ -497,32 +500,32 @@ function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: {
             ))}
             {/* Tool activity */}
             {toolActivity.length > 0 && (
-              <div className="space-y-1.5 rounded-xl border border-white/5 bg-slate-900/40 p-3">
-                <p className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
+              <div className="space-y-1.5 border border-line bg-surface-soft/40 p-3">
+                <p className="flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-500">
                   <Wrench className="h-3 w-3" /> Tool Activity
                 </p>
                 {toolActivity.map((t) => (
-                  <div key={t.id} className="flex items-center gap-2 text-xs">
+                  <div key={t.id} className="flex items-center gap-2 font-mono text-[11px]">
                     {t.status === "running" ? (
-                      <Loader2 className="h-3 w-3 animate-spin text-teal-400" />
+                      <Loader2 className="h-3 w-3 animate-spin text-accent" />
                     ) : t.status === "error" ? (
-                      <X className="h-3 w-3 text-red-400" />
+                      <X className="h-3 w-3 text-danger" />
                     ) : (
-                      <ChevronRight className="h-3 w-3 text-teal-400/60" />
+                      <ChevronRight className="h-3 w-3 text-accent/60" />
                     )}
                     <span className="font-mono text-slate-300">{t.name}</span>
                     {t.args && <span className="truncate text-slate-600">({t.args})</span>}
                     {t.durationMs != null && <span className="text-slate-600">({Math.round(t.durationMs)}ms)</span>}
-                    {t.error && <span className="text-red-400">— {t.error}</span>}
+                    {t.error && <span className="text-danger">— {t.error}</span>}
                   </div>
                 ))}
               </div>
             )}
             {/* Streaming reasoning (collapsible, only during run) */}
             {streamReasoning && (
-              <details className="rounded-xl border border-white/5 bg-slate-900/40 p-3" open>
-                <summary className="cursor-pointer text-xs font-medium text-slate-500">thinking…</summary>
-                <pre className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-400">{streamReasoning}</pre>
+              <details className="border border-line bg-surface-soft/40 p-3" open>
+                <summary className="cursor-pointer font-mono text-[11px] font-medium text-slate-500">thinking…</summary>
+                <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-500">{streamReasoning}</pre>
               </details>
             )}
             {/* Streaming content */}
@@ -530,19 +533,19 @@ function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: {
               <MessageBubble role="assistant" content={streamContent} personaName={personaName} streaming />
             )}
             {sending && !streamContent && !streamReasoning && toolActivity.length === 0 && (
-              <div className="flex items-center gap-2 text-sm text-slate-500">
+              <div className="flex items-center gap-2 font-mono text-xs text-slate-500">
                 <Loader2 className="h-4 w-4 animate-spin" /> {personaName} is thinking…
               </div>
             )}
             {error && (
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</div>
+              <div className="border border-danger/40 bg-danger/10 px-3 py-2 font-mono text-xs text-danger">{error}</div>
             )}
           </div>
         )}
       </div>
 
       {/* Input */}
-      <div className="shrink-0 border-t border-white/10 p-3">
+      <div className="shrink-0 border-t border-line p-3">
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <textarea
             value={input}
@@ -555,14 +558,14 @@ function PersonaChat({ personaId, personaName, personaModel, agentSessionId }: {
             }}
             placeholder={`Message ${personaName}…`}
             rows={1}
-            className="max-h-32 flex-1 resize-none rounded-xl border border-white/10 bg-slate-900/60 px-4 py-2.5 text-sm text-white outline-none focus:border-teal-500/50"
+            className="max-h-32 flex-1 resize-none border border-line bg-surface px-3 py-2 text-sm text-white outline-none transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base"
             style={{ minHeight: "42px" }}
             disabled={sending}
           />
           <button
             onClick={send}
             disabled={!input.trim() || sending}
-            className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-xl bg-teal-500 text-slate-950 transition hover:bg-teal-400 disabled:opacity-40"
+            className="flex h-[42px] w-[42px] shrink-0 items-center justify-center border border-accent bg-accent text-[#04121a] transition hover:bg-accent/90 disabled:opacity-40"
           >
             {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
           </button>
@@ -621,11 +624,11 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
   }, [url, isText]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={onClose}>
-      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-slate-900" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-white/10 p-3">
+    <div className="animate-overlay-in fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="animate-drawer-in flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden border border-line-strong bg-surface" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between border-b border-line p-3">
           <span className="truncate font-mono text-xs text-slate-400">{file.path}</span>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -643,7 +646,7 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-slate-500">
               <FileText className="h-8 w-8" />
               <p className="text-sm">{file.mimeType}</p>
-              <a href={url} download={file.name} className="mt-2 rounded-lg bg-teal-500/15 px-3 py-1.5 text-xs text-teal-300 ring-1 ring-teal-500/30 hover:bg-teal-500/25">Download</a>
+              <a href={url} download={file.name} className="mt-2 border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40">Download</a>
             </div>
           )}
         </div>
@@ -665,21 +668,21 @@ function MessageBubble({ role, content, reasoning, createdAt, personaName, strea
 
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
-      <div className={cn("flex items-center gap-2 text-xs text-slate-500", isUser ? "flex-row-reverse" : "")}>
+      <div className={cn("flex items-center gap-2 font-mono text-[11px] text-slate-500", isUser ? "flex-row-reverse" : "")}>
         <span className="font-medium">{isUser ? "You" : personaName}</span>
         {createdAt && <span className="text-slate-600">{fmtTime(createdAt)}</span>}
-        {streaming && <Loader2 className="h-3 w-3 animate-spin text-teal-400" />}
+        {streaming && <Loader2 className="h-3 w-3 animate-spin text-accent" />}
       </div>
       <div className={cn(
-        "max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed",
-        isUser ? "bg-teal-500/15 text-slate-100" : "bg-slate-800/60 text-slate-200",
+        "max-w-[85%] px-3.5 py-2 text-sm leading-relaxed",
+        isUser ? "border border-accent/30 bg-accent-dim/25 text-slate-100" : "border border-line bg-surface text-slate-200",
       )}>
         <p className="whitespace-pre-wrap break-words">{content}</p>
       </div>
       {reasoningText && (
         <details className="max-w-[85%]">
-          <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300">show reasoning</summary>
-          <pre className="mt-1 whitespace-pre-wrap rounded-lg border border-white/5 bg-slate-950/50 p-3 text-[11px] leading-relaxed text-slate-400">{reasoningText}</pre>
+          <summary className="cursor-pointer font-mono text-[10px] text-slate-500 hover:text-slate-300">show reasoning</summary>
+          <pre className="mt-1 whitespace-pre-wrap border border-line bg-background p-3 font-mono text-[11px] leading-relaxed text-slate-500">{reasoningText}</pre>
         </details>
       )}
     </div>
@@ -744,46 +747,46 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
-      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-slate-900" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-white/10 p-4">
-          <h2 className="font-semibold text-white">Create a new Persona</h2>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+    <div className="animate-overlay-in fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="animate-drawer-in w-full max-w-lg overflow-hidden border border-line-strong bg-surface" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between border-b border-line p-4">
+          <h2 className="font-display text-sm font-semibold text-white">Create a new Persona</h2>
+          <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
         <div className="space-y-4 p-4">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400">Name</label>
+            <label className="mb-1 block font-mono text-[11px] font-medium text-slate-500">Name</label>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Emilia"
               autoFocus
-              className="w-full rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+              className="w-full border border-line bg-background px-3 py-2 text-sm text-white outline-none transition focus:border-accent/60"
               onKeyDown={(e) => e.key === "Enter" && submit()}
             />
           </div>
           <ModelPicker models={models} selectedModel={selectedModel} defaultModel={defaultModel} onSelect={setSelectedModel} open={modelOpen} onToggle={() => setModelOpen(!modelOpen)} />
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400">Base personality (optional)</label>
+            <label className="mb-1 block font-mono text-[11px] font-medium text-slate-500">Base personality (optional)</label>
             <textarea
               value={personality}
               onChange={(e) => setPersonality(e.target.value)}
               rows={6}
               placeholder="Describe the persona's character, tone, expertise, quirks…"
-              className="w-full resize-y rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+              className="w-full resize-y border border-line bg-background px-3 py-2 text-sm text-white outline-none transition focus:border-accent/60"
             />
             <p className="mt-1 text-[11px] text-slate-600">You can edit this later. If left empty, a sensible default is used.</p>
           </div>
-          {error && <p className="text-xs text-red-400">{error}</p>}
+          {error && <p className="font-mono text-xs text-danger">{error}</p>}
         </div>
-        <div className="flex items-center justify-end gap-2 border-t border-white/10 p-4">
-          <button onClick={onClose} className="rounded-lg px-4 py-2 text-sm text-slate-400 hover:text-slate-200">Cancel</button>
+        <div className="flex items-center justify-end gap-2 border-t border-line p-4">
+          <button onClick={onClose} className="px-4 py-2 font-mono text-xs text-slate-400 hover:text-slate-200">Cancel</button>
           <button
             onClick={submit}
             disabled={busy || !name.trim()}
-            className="rounded-lg bg-teal-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-teal-400 disabled:opacity-40"
+            className="border border-accent bg-accent px-4 py-2 font-mono text-xs font-semibold text-[#04121a] transition hover:bg-accent/90 disabled:opacity-40"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Create & Introduce"}
           </button>
@@ -857,33 +860,33 @@ function EditPersonaModal({ persona, onClose, onSaved }: { persona: Persona; onC
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
-      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-slate-900" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-white/10 p-4">
-          <h2 className="font-semibold text-white">Edit Persona</h2>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+    <div className="animate-overlay-in fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="animate-drawer-in w-full max-w-lg overflow-hidden border border-line-strong bg-surface" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between border-b border-line p-4">
+          <h2 className="font-display text-sm font-semibold text-white">Edit Persona</h2>
+          <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
         <div className="space-y-4 p-4">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-400">Name</label>
+            <label className="mb-1 block font-mono text-[11px] font-medium text-slate-500">Name</label>
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+              className="w-full border border-line bg-background px-3 py-2 text-sm text-white outline-none transition focus:border-accent/60"
             />
           </div>
           <ModelPicker models={models} selectedModel={selectedModel} defaultModel={selectedModel} onSelect={setSelectedModel} open={modelOpen} onToggle={() => setModelOpen(!modelOpen)} />
-          {error && <p className="text-xs text-red-400">{error}</p>}
+          {error && <p className="font-mono text-xs text-danger">{error}</p>}
         </div>
-        <div className="flex items-center justify-between border-t border-white/10 p-4">
-          <button onClick={del} disabled={busy} className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400 transition hover:bg-red-500/20 disabled:opacity-40">
-            <Trash2 className="h-4 w-4" /> Delete
+        <div className="flex items-center justify-between border-t border-line p-4">
+          <button onClick={del} disabled={busy} className="inline-flex items-center gap-1.5 border border-danger/40 bg-danger/10 px-3 py-2 font-mono text-xs text-danger transition hover:bg-danger/20 disabled:opacity-40">
+            <Trash2 className="h-3.5 w-3.5" /> Delete
           </button>
           <div className="flex items-center gap-2">
-            <button onClick={onClose} className="rounded-lg px-4 py-2 text-sm text-slate-400 hover:text-slate-200">Cancel</button>
-            <button onClick={save} disabled={busy} className="rounded-lg bg-teal-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-teal-400 disabled:opacity-40">
+            <button onClick={onClose} className="px-4 py-2 font-mono text-xs text-slate-400 hover:text-slate-200">Cancel</button>
+            <button onClick={save} disabled={busy} className="border border-accent bg-accent px-4 py-2 font-mono text-xs font-semibold text-[#04121a] transition hover:bg-accent/90 disabled:opacity-40">
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
             </button>
           </div>
@@ -905,25 +908,25 @@ function ModelPicker({ models, selectedModel, defaultModel, onSelect, open, onTo
 }) {
   return (
     <div>
-      <label className="mb-1 block text-xs font-medium text-slate-400">Model</label>
+      <label className="mb-1 block font-mono text-[11px] font-medium text-slate-500">Model</label>
       <div className="relative">
         <button
           onClick={onToggle}
-          className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none focus:border-teal-500/50"
+          className="flex w-full items-center justify-between border border-line bg-background px-3 py-2 font-mono text-xs text-white outline-none transition focus:border-accent/60"
         >
           <span className="truncate">{selectedModel || defaultModel || "Select model…"}</span>
-          <ChevronDown className={cn("h-4 w-4 shrink-0 text-slate-400 transition", open && "rotate-180")} />
+          <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-slate-500 transition", open && "rotate-180")} />
         </button>
         {open && (
-          <div className="absolute z-10 mt-1 max-h-60 w-full overflow-y-auto rounded-lg border border-white/10 bg-slate-900 shadow-xl">
+          <div className="absolute z-10 mt-1 max-h-60 w-full overflow-y-auto border border-line-strong bg-surface shadow-xl shadow-black/40">
             {models.length === 0 ? (
-              <div className="px-3 py-2 text-xs text-slate-500">Loading models…</div>
+              <div className="px-3 py-2 font-mono text-xs text-slate-500">Loading models…</div>
             ) : (
               models.map((m) => (
                 <button
                   key={m.id}
                   onClick={() => { onSelect(m.id); onToggle(); }}
-                  className={cn("flex w-full items-center justify-between px-3 py-2 text-left text-sm transition hover:bg-slate-800", selectedModel === m.id ? "text-teal-300" : "text-slate-300")}
+                  className={cn("flex w-full items-center justify-between px-3 py-2 text-left font-mono text-[11px] transition hover:bg-surface-soft", selectedModel === m.id ? "text-accent" : "text-slate-300")}
                 >
                   <span className="truncate">{m.id}</span>
                   {selectedModel === m.id && <ChevronRight className="h-3 w-3 shrink-0" />}
@@ -945,19 +948,19 @@ function FilesPanel({ agentSessionId, onClose, onPreview }: {
   onPreview: (file: { path: string; name: string; mimeType: string }) => void;
 }) {
   return (
-    <div className="absolute inset-y-0 right-0 z-40 flex w-[460px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
-      <div className="flex items-center justify-between border-b border-white/10 p-3">
+    <div className="animate-panel-in absolute inset-y-0 right-0 z-40 flex w-[460px] max-w-[70vw] flex-col border-l border-line-strong bg-surface">
+      <div className="flex items-center justify-between border-b border-line p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
-          <Folder className="h-4 w-4 text-teal-400" /> Workspace Files
+          <Folder className="h-4 w-4 text-accent" /> Workspace Files
         </h3>
-        <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+        <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
           <X className="h-4 w-4" />
         </button>
       </div>
       <div className="min-h-0 flex-1">
         <AgentFileExplorer sessionId={agentSessionId} onPreview={onPreview} />
       </div>
-      <p className="border-t border-white/5 px-3 py-2 text-[10px] text-slate-600">
+      <p className="border-t border-line px-3 py-2 font-mono text-[10px] text-slate-600">
         The sandbox workspace — files the persona creates during runs.
       </p>
     </div>
@@ -994,17 +997,17 @@ function PersonalityPanel({ personaId, personaModel, initialContent, onClose }: 
   };
 
   return (
-    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
-      <div className="flex items-center justify-between border-b border-white/10 p-3">
+    <div className="animate-panel-in absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-line-strong bg-surface">
+      <div className="flex items-center justify-between border-b border-line p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
-          <Brain className="h-4 w-4 text-teal-400" /> Personality
+          <Brain className="h-4 w-4 text-accent" /> Personality
         </h3>
         <div className="flex items-center gap-2">
           <span className="font-mono text-[10px] text-slate-600">model: {personaModel}</span>
-          <button onClick={save} disabled={saving || !dirty} className="inline-flex items-center gap-1.5 rounded-lg bg-teal-500/15 px-3 py-1.5 text-xs font-medium text-teal-300 ring-1 ring-teal-500/30 transition hover:bg-teal-500/25 disabled:opacity-40">
+          <button onClick={save} disabled={saving || !dirty} className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-dim/20 px-3 py-1.5 font-mono text-[11px] text-accent transition hover:bg-accent-dim/35 disabled:opacity-40">
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} {saved ? "Saved!" : "Save"}
           </button>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -1012,7 +1015,7 @@ function PersonalityPanel({ personaId, personaModel, initialContent, onClose }: 
       <textarea
         value={content}
         onChange={(e) => { setContent(e.target.value); setDirty(true); }}
-        className="min-h-0 flex-1 resize-none bg-transparent p-4 font-mono text-sm leading-relaxed text-slate-200 outline-none"
+        className="min-h-0 flex-1 resize-none bg-background p-4 font-mono text-sm leading-relaxed text-slate-300 outline-none"
         placeholder="Write the persona's personality as markdown…"
       />
     </div>
@@ -1058,20 +1061,20 @@ function ActivityPanel({ personaId, onClose }: { personaId: string; onClose: () 
   const logLines = logs.split("\n").filter(Boolean).slice(-100);
 
   return (
-    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
-      <div className="flex items-center justify-between border-b border-white/10 p-3">
+    <div className="animate-panel-in absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-line-strong bg-surface">
+      <div className="flex items-center justify-between border-b border-line p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
-          <ActivityIcon className="h-4 w-4 text-teal-400" /> Activity & Thoughts
+          <ActivityIcon className="h-4 w-4 text-accent" /> Activity & Thoughts
         </h3>
-        <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+        <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="flex gap-1 border-b border-white/10 p-2">
-        <button onClick={() => setTab("logs")} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "logs" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+      <div className="flex gap-1 border-b border-line p-2">
+        <button onClick={() => setTab("logs")} className={cn("px-3 py-1.5 font-mono text-[11px] transition", tab === "logs" ? "border border-line-strong bg-surface-raised text-white" : "text-slate-500 hover:text-slate-300")}>
           Logs & Thoughts
         </button>
-        <button onClick={() => setTab("tasks")} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", tab === "tasks" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+        <button onClick={() => setTab("tasks")} className={cn("px-3 py-1.5 font-mono text-[11px] transition", tab === "tasks" ? "border border-line-strong bg-surface-raised text-white" : "text-slate-500 hover:text-slate-300")}>
           Scheduled Tasks
         </button>
       </div>
@@ -1099,13 +1102,13 @@ function ActivityPanel({ personaId, onClose }: { personaId: string; onClose: () 
               Array.isArray(tasks) && tasks.map((t, i) => {
                 const task = t as { id?: string; name?: string; status?: string; schedule?: string; lastRunAt?: string };
                 return (
-                  <div key={task.id ?? i} className="rounded-lg border border-white/5 bg-slate-900/40 p-2">
+                  <div key={task.id ?? i} className="border border-line bg-surface-soft/40 p-2">
                     <div className="flex items-center justify-between">
                       <span className="text-sm text-slate-200">{task.name ?? "unnamed"}</span>
-                      <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium",
-                        task.status === "pending" ? "bg-amber-500/10 text-amber-300" :
-                        task.status === "running" ? "bg-teal-500/10 text-teal-300" :
-                        "bg-slate-700/40 text-slate-400")}>
+                      <span className={cn("border px-1.5 py-0.5 font-mono text-[10px]",
+                        task.status === "pending" ? "border-warn/40 bg-warn/10 text-warn" :
+                        task.status === "running" ? "border-accent/40 bg-accent-dim/25 text-accent" :
+                        "border-line bg-surface-soft text-slate-400")}>
                         {task.status ?? "unknown"}
                       </span>
                     </div>
@@ -1192,37 +1195,37 @@ function MemoryPanel({ personaId, onClose }: { personaId: string; onClose: () =>
   const rootLabel = view === "memories" ? "memories/" : view === "temp" ? "storage/temporary/" : "storage/permanent/";
 
   return (
-    <div className="absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-white/10 bg-slate-950/95">
-      <div className="flex items-center justify-between border-b border-white/10 p-3">
+    <div className="animate-panel-in absolute inset-y-0 right-0 z-40 flex w-[640px] max-w-[70vw] flex-col border-l border-line-strong bg-surface">
+      <div className="flex items-center justify-between border-b border-line p-3">
         <h3 className="flex items-center gap-2 text-sm font-medium text-white">
-          <Folder className="h-4 w-4 text-teal-400" /> Memory & Storage
+          <Folder className="h-4 w-4 text-accent" /> Memory & Storage
         </h3>
-        <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
+        <button onClick={onClose} className="border border-line bg-surface-soft p-1.5 text-slate-400 hover:text-white">
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="flex gap-1 border-b border-white/10 p-2">
-        <button onClick={() => { setView("memories"); setCurrentPath("."); }} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", view === "memories" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+      <div className="flex gap-1 border-b border-line p-2">
+        <button onClick={() => { setView("memories"); setCurrentPath("."); }} className={cn("px-3 py-1.5 font-mono text-[11px] transition", view === "memories" ? "border border-line-strong bg-surface-raised text-white" : "text-slate-500 hover:text-slate-300")}>
           Memories
         </button>
-        <button onClick={() => { setView("temp"); setCurrentPath("."); }} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", view === "temp" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+        <button onClick={() => { setView("temp"); setCurrentPath("."); }} className={cn("px-3 py-1.5 font-mono text-[11px] transition", view === "temp" ? "border border-line-strong bg-surface-raised text-white" : "text-slate-500 hover:text-slate-300")}>
           Storage (Temp)
           <span className="ml-1 text-[10px] text-slate-600">14d</span>
         </button>
-        <button onClick={() => { setView("permanent"); setCurrentPath("."); }} className={cn("rounded-md px-3 py-1.5 text-xs font-medium transition", view === "permanent" ? "bg-slate-700/60 text-white" : "text-slate-500 hover:text-slate-300")}>
+        <button onClick={() => { setView("permanent"); setCurrentPath("."); }} className={cn("px-3 py-1.5 font-mono text-[11px] transition", view === "permanent" ? "border border-line-strong bg-surface-raised text-white" : "text-slate-500 hover:text-slate-300")}>
           Storage (Perm)
         </button>
       </div>
 
       {/* Breadcrumb */}
-      <div className="flex items-center gap-1 border-b border-white/5 px-3 py-2 text-xs">
-        <button onClick={() => setCurrentPath(".")} className="text-slate-500 hover:text-teal-300">{rootLabel}</button>
+      <div className="flex items-center gap-1 border-b border-line px-3 py-2 font-mono text-[11px]">
+        <button onClick={() => setCurrentPath(".")} className="text-slate-500 hover:text-accent">{rootLabel}</button>
         {breadcrumbs.map((part, i) => (
           <span key={i} className="flex items-center gap-1">
             <ChevronRight className="h-3 w-3 text-slate-600" />
             <button
               onClick={() => setCurrentPath(breadcrumbs.slice(0, i + 1).join("/"))}
-              className="text-slate-500 hover:text-teal-300"
+              className="text-slate-500 hover:text-accent"
             >{part}</button>
           </span>
         ))}
@@ -1238,24 +1241,24 @@ function MemoryPanel({ personaId, onClose }: { personaId: string; onClose: () =>
           <div className="p-3">
             <div className="mb-2 flex items-center justify-between">
               <span className="font-mono text-xs text-slate-400">{fileContent.path}</span>
-              <button onClick={() => setFileContent(null)} className="text-xs text-slate-500 hover:text-teal-300">← back</button>
+              <button onClick={() => setFileContent(null)} className="font-mono text-xs text-slate-500 hover:text-accent">← back</button>
             </div>
-            <pre className="overflow-x-auto rounded-lg bg-slate-950/60 p-3 text-xs leading-relaxed text-slate-300">{fileContent.content}</pre>
+            <pre className="overflow-x-auto border border-line bg-background p-3 font-mono text-xs leading-relaxed text-slate-400">{fileContent.content}</pre>
           </div>
         ) : loadingFile ? (
           <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin text-slate-600" /></div>
         ) : entries.length === 0 ? (
-          <div className="py-8 text-center text-xs text-slate-600">(empty)</div>
+          <div className="py-8 text-center font-mono text-xs text-slate-600">(empty)</div>
         ) : (
           <div className="py-1">
             {entries.map((entry) => (
               <button
                 key={entry.path}
                 onClick={() => entry.type === "directory" ? setCurrentPath(entry.path) : readFile(entry.path)}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-slate-900/60"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-surface-soft"
               >
                 {entry.type === "directory" ? (
-                  <Folder className="h-4 w-4 shrink-0 text-teal-400/70" />
+                  <Folder className="h-4 w-4 shrink-0 text-accent/70" />
                 ) : (
                   <FileText className="h-4 w-4 shrink-0 text-slate-500" />
                 )}

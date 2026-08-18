@@ -1,0 +1,52 @@
+# Barebones dev compose: builds the app locally and exposes ONLY the UI.
+#
+# No sandbox / ntfy / conduit / mail / gluetun — all those features are
+# self-gating and stay idle when their env vars are absent, so the UI still
+# loads. AUTH_REQUIRED=false skips the login screen and logs you in as the
+# guest user directly, so you land in the chat UI at /.
+#
+# Usage (from chatinterface-app/):
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   # open http://localhost:3000
+#
+# To tear down (keeps the db volume):
+#   docker compose -f docker-compose.dev.yml down
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: chatinterface-dev
+    ports:
+      - "3000:3000"
+    environment:
+      # --- Bypass auth so the UI is directly visible -------------------------
+      AUTH_REQUIRED: "false"
+      GUEST_USERNAME: "dev-user"
+
+      # --- Minimal required env --------------------------------------------
+      # Env.ts only hard-requires DATABASE_URL + the two encryption keys. All
+      # provider/agent/matrix/mail vars are optional and self-gating, so the
+      # app boots with just these. Two real 32-byte base64 keys (NOT on the
+      # KNOWN_BAD_KEYS blocklist) so zod accepts them in dev too.
+      DATABASE_URL: "file:/app/data/chatinterface.db"
+      APP_ENCRYPTION_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+      SESSION_ENCRYPTION_KEY: "ISJDRUZHSElKS0xNTk9QUVJTVFVWVlhZWltcXV5gYWk="
+
+      # Cookie must be insecure on plain http://localhost
+      COOKIE_SECURE: "false"
+
+      # Sanity defaults (optional, but silence the "model picker empty" UX)
+      DEFAULT_MODEL: "moonshotai/kimi-k2.6:thinking"
+      TITLE_MODEL: "Qwen/Qwen3.6-35B-A3B"
+
+      # Agent sandbox is unreachable in this barebones stack; disable so the
+      # UI doesn't hang probing for it.
+      AGENT_ENABLED: "false"
+    volumes:
+      - devdb:/app/data
+    restart: "no"
+
+volumes:
+  devdb:

@@ -12,8 +12,20 @@ export default async function RegisterPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-[radial-gradient(circle_at_20%_15%,rgba(20,184,166,0.28),transparent_40%),radial-gradient(circle_at_80%_5%,rgba(251,146,60,0.25),transparent_35%),linear-gradient(145deg,#020617,#0f172a)] px-4">
-      <AuthCard mode="register" registrationEnabled={env.REGISTRATION_ENABLED} />
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background px-4">
+      {/* Quiet engineering grid backdrop */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-0 opacity-[0.35]"
+        style={{
+          backgroundImage:
+            "linear-gradient(to right, rgba(148,163,184,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.06) 1px, transparent 1px)",
+          backgroundSize: "48px 48px",
+        }}
+      />
+      <div className="relative">
+        <AuthCard mode="register" registrationEnabled={env.REGISTRATION_ENABLED} />
+      </div>
     </main>
   );
 }

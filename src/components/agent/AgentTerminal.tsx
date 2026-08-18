@@ -27,11 +27,11 @@ function OutputPre({ output }: { output: string }) {
   const display = truncated ? lines.slice(0, MAX_OUTPUT_LINES).join("\n") : output;
   return (
     <>
-      <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-slate-950/60 p-1.5 text-[10px] text-slate-300">
+      <pre className="max-h-48 overflow-auto whitespace-pre-wrap border border-line bg-background p-1.5 font-mono text-[10px] text-slate-400">
         {display}
       </pre>
       {truncated && (
-        <p className="text-[9px] text-slate-500">
+        <p className="font-mono text-[9px] text-slate-600">
           Output truncated — showing first {MAX_OUTPUT_LINES.toLocaleString()} of {lines.length.toLocaleString()} lines
         </p>
       )}
@@ -175,15 +175,15 @@ export function AgentTerminal({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
+      <div className="flex items-center justify-between border-b border-line px-3 py-2">
+        <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
           <TerminalIcon className="h-3.5 w-3.5" />
           {entries.length} entries
         </div>
         <div className="flex items-center gap-1">
           <button
             onClick={copyAll}
-            className="rounded p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            className="rounded-sm p-1 text-slate-500 transition hover:bg-surface-soft hover:text-white"
             title="Copy all"
             aria-label="Copy all"
           >
@@ -191,7 +191,7 @@ export function AgentTerminal({
           </button>
           <button
             onClick={onClear}
-            className="rounded p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            className="rounded-sm p-1 text-slate-500 transition hover:bg-surface-soft hover:text-white"
             title="Clear"
             aria-label="Clear terminal"
           >
@@ -206,10 +206,10 @@ export function AgentTerminal({
         className="flex-1 overflow-y-auto px-3 py-2 font-mono text-xs"
       >
         {entries.length === 0 && (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-500">
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-600">
             <TerminalIcon className="h-6 w-6" />
-            <p>No activity yet</p>
-            <p className="text-[10px]">The agent&apos;s actions will appear here</p>
+            <p>no activity yet</p>
+            <p className="text-[10px]">the agent&apos;s actions will appear here</p>
           </div>
         )}
 
@@ -221,13 +221,13 @@ export function AgentTerminal({
           if (group.status && !group.start && !group.done && !group.error) {
             return (
               <div key={key} className="mb-1.5">
-                <div className="flex items-start gap-2 border-l-2 border-violet-500 pl-2">
-                  <span className="mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400" />
+                <div className="flex items-start gap-2 border-l-2 border-agent pl-2">
+                  <span className="mt-0.5 h-1.5 w-1.5 shrink-0 bg-agent" />
                   <div>
-                    <span className="text-[10px] text-slate-500">
+                    <span className="text-[10px] text-slate-600">
                       {formatTime(group.status.timestamp)}
                     </span>
-                    <span className="ml-2 text-slate-300">{group.status.message}</span>
+                    <span className="ml-2 text-slate-400">{group.status.message}</span>
                   </div>
                 </div>
               </div>
@@ -239,9 +239,9 @@ export function AgentTerminal({
             const stepText = group.stepText ?? "---";
             return (
               <div key={key} className="my-2 flex items-center gap-2">
-                <div className="h-px flex-1 bg-white/10" />
-                <span className="text-[10px] uppercase tracking-wider text-slate-500">{stepText}</span>
-                <div className="h-px flex-1 bg-white/10" />
+                <div className="h-px flex-1 bg-line" />
+                <span className="text-[10px] uppercase tracking-wider text-slate-600">{stepText}</span>
+                <div className="h-px flex-1 bg-line" />
               </div>
             );
           }
@@ -250,35 +250,35 @@ export function AgentTerminal({
           if (group.start) {
             const ok = group.done?.ok ?? false;
             return (
-              <div key={key} className="mb-2 rounded-lg border border-white/5 bg-slate-950/40">
+              <div key={key} className="mb-2 border border-line bg-background/60">
                 {/* Header row */}
                 <button
                   onClick={() => toggleExpanded(key)}
-                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition hover:bg-white/5"
+                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition hover:bg-surface-soft"
                 >
                   {isOpen ? (
                     <ChevronDown className="mt-px h-3 w-3 shrink-0 text-slate-500" />
                   ) : (
                     <ChevronRight className="mt-px h-3 w-3 shrink-0 text-slate-500" />
                   )}
-                  <span className="text-[10px] text-slate-500">
+                  <span className="text-[10px] text-slate-600">
                     {formatTime(group.start.timestamp)}
                   </span>
-                  <span className="font-semibold text-violet-300">{group.start.toolName}</span>
+                  <span className="font-semibold text-agent">{group.start.toolName}</span>
                   {group.done ? (
                     ok ? (
-                      <span className="ml-auto flex items-center gap-1 text-[10px] text-emerald-300">
+                      <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-ok">
                         <Check className="h-3 w-3" />
                         {group.done.durationMs}ms
                       </span>
                     ) : (
-                      <span className="ml-auto flex items-center gap-1 text-[10px] text-red-300">
+                      <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-danger">
                         <X className="h-3 w-3" />
                         FAIL
                       </span>
                     )
                   ) : (
-                    <span className="ml-auto flex items-center gap-1 text-[10px] text-amber-300">
+                    <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-warn">
                       <Loader2 className="h-3 w-3 animate-spin" />
                       running
                     </span>
@@ -287,13 +287,13 @@ export function AgentTerminal({
 
                 {/* Collapsible body */}
                 {isOpen && (
-                  <div className="border-t border-white/5 px-2.5 py-2">
+                  <div className="border-t border-line px-2.5 py-2">
                     {/* Arguments */}
                     <div className="mb-2">
-                      <div className="mb-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500">
+                      <div className="mb-0.5 font-mono text-[10px] font-medium uppercase tracking-wide text-slate-500">
                         Arguments
                       </div>
-                      <pre className="max-h-48 overflow-auto rounded bg-slate-950/60 p-1.5 text-[10px] text-slate-300">
+                      <pre className="max-h-48 overflow-auto border border-line bg-background p-1.5 font-mono text-[10px] text-slate-400">
                         {JSON.stringify(group.start.arguments, null, 2)}
                       </pre>
                     </div>
@@ -301,7 +301,7 @@ export function AgentTerminal({
                     {/* Outputs */}
                     {group.outputs.length > 0 && (
                       <div className="mb-2">
-                        <div className="mb-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500">
+                        <div className="mb-0.5 font-mono text-[10px] font-medium uppercase tracking-wide text-slate-500">
                           Output ({group.outputs.length})
                         </div>
                         <div className="space-y-1">
@@ -314,23 +314,23 @@ export function AgentTerminal({
 
                     {/* Done / Error */}
                     {group.done && (
-                      <div className="flex items-center gap-1.5 text-[10px]">
+                      <div className="flex items-center gap-1.5 font-mono text-[10px]">
                         {group.done.ok ? (
                           <>
-                            <Check className="h-3 w-3 text-emerald-400" />
-                            <span className="text-emerald-300">Completed in {group.done.durationMs}ms</span>
+                            <Check className="h-3 w-3 text-ok" />
+                            <span className="text-ok">Completed in {group.done.durationMs}ms</span>
                           </>
                         ) : (
                           <>
-                            <X className="h-3 w-3 text-red-400" />
-                            <span className="text-red-300">Failed{group.error ? `: ${group.error.message}` : ""}</span>
+                            <X className="h-3 w-3 text-danger" />
+                            <span className="text-danger">Failed{group.error ? `: ${group.error.message}` : ""}</span>
                           </>
                         )}
                       </div>
                     )}
                     {group.error && (
-                      <div className="mt-1 flex items-center gap-1.5 text-[10px] text-red-300">
-                        <X className="h-3 w-3 text-red-400" />
+                      <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-danger">
+                        <X className="h-3 w-3 text-danger" />
                         <span>{group.error.message}</span>
                       </div>
                     )}
@@ -343,13 +343,13 @@ export function AgentTerminal({
           // Orphan error
           if (group.error) {
             return (
-              <div key={key} className="mb-1.5 flex items-start gap-2 border-l-2 border-red-500 pl-2">
-                <X className="mt-0.5 h-3 w-3 shrink-0 text-red-400" />
+              <div key={key} className="mb-1.5 flex items-start gap-2 border-l-2 border-danger pl-2">
+                <X className="mt-0.5 h-3 w-3 shrink-0 text-danger" />
                 <div>
-                  <span className="text-[10px] text-slate-500">
+                  <span className="text-[10px] text-slate-600">
                     {formatTime(group.error.timestamp)}
                   </span>
-                  <span className="ml-2 text-red-300">{group.error.message}</span>
+                  <span className="ml-2 text-danger">{group.error.message}</span>
                 </div>
               </div>
             );
@@ -370,9 +370,9 @@ export function AgentTerminal({
         })}
 
         {isExecuting && (
-          <div className="flex items-center gap-2 py-2 pl-2 text-slate-400">
+          <div className="flex items-center gap-2 py-2 pl-2 text-slate-500">
             <Loader2 className="h-3 w-3 animate-spin" />
-            <span className="text-[10px]">Running...</span>
+            <span className="text-[10px]">running…</span>
           </div>
         )}
 

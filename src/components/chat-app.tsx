@@ -142,15 +142,15 @@ function UserBubble({
       : message.content;
 
   return (
-    <div className="ml-auto max-w-[85%] rounded-2xl border border-teal-300/40 bg-teal-400/15 px-4 py-3">
-      <div className="mb-1 flex items-center gap-2 text-xs uppercase tracking-wide text-slate-300">
-        <Sparkles className="h-3.5 w-3.5" />
-        you
-        <span className="text-slate-500">{prettyDate(message.createdAt)}</span>
+    <div className="animate-rise-in ml-auto max-w-[85%] border border-accent/30 bg-accent-dim/25 px-3.5 py-2.5">
+      <div className="mb-1 flex items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-slate-400">
+        <Sparkles className="h-3 w-3 text-accent" />
+        <span className="text-slate-300">you</span>
+        <span className="text-slate-600">{prettyDate(message.createdAt)}</span>
         <button
           type="button"
           onClick={onEdit}
-          className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-white/10 hover:text-white"
+          className="ml-auto px-1 py-0.5 text-[10px] text-slate-500 transition hover:bg-surface-soft hover:text-white"
         >
           Edit
         </button>
@@ -164,14 +164,14 @@ function UserBubble({
               <button
                 key={a.id}
                 onClick={() => onAttachmentPreview(a)}
-                className="group flex items-center gap-2 overflow-hidden rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-left transition hover:border-teal-300/50 hover:bg-white/10"
+                className="group flex items-center gap-2 overflow-hidden border border-line bg-surface-soft px-2.5 py-1.5 text-left transition hover:border-accent/50 hover:bg-surface-raised"
               >
-                <Icon className="h-4 w-4 text-teal-200" />
+                <Icon className="h-3.5 w-3.5 text-accent" />
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-medium text-slate-100" title={a.fileName}>
+                  <div className="truncate text-[11px] font-medium text-slate-100" title={a.fileName}>
                     {a.fileName}
                   </div>
-                  <div className="text-[10px] text-slate-400">{formatBytes(a.size)}</div>
+                  <div className="font-mono text-[10px] text-slate-500">{formatBytes(a.size)}</div>
                 </div>
               </button>
             );
@@ -188,16 +188,16 @@ function UserBubble({
               ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal text-sm last:mb-0">{children}</ol>,
               li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
               a: ({ href, children }) => (
-                <a href={href} target="_blank" rel="noopener noreferrer" className="text-teal-200 underline underline-offset-2 hover:text-teal-100">
+                <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
                   {children}
                 </a>
               ),
               blockquote: ({ children }) => (
-                <blockquote className="mb-1.5 border-l-2 border-teal-300/40 pl-2 italic text-slate-200">{children}</blockquote>
+                <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-300">{children}</blockquote>
               ),
-              hr: () => <hr className="my-2 border-white/10" />,
+              hr: () => <hr className="my-2 border-line" />,
               pre: ({ children }) => (
-                <pre className="my-1.5 overflow-x-auto rounded-lg border border-white/10 bg-slate-900/80 p-2 text-[12px] leading-relaxed text-slate-100">
+                <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[12px] leading-relaxed text-slate-100">
                   {children}
                 </pre>
               ),
@@ -205,7 +205,7 @@ function UserBubble({
                 const isBlock = className?.includes("language-");
                 if (isBlock) return <>{children}</>;
                 return (
-                  <code className="rounded bg-white/10 px-1 py-0.5 font-mono text-[12px] text-slate-100">
+                  <code className="bg-surface-raised px-1 py-0.5 font-mono text-[12px] text-accent">
                     {children}
                   </code>
                 );
@@ -216,6 +216,57 @@ function UserBubble({
           </ReactMarkdown>
         </div>
       )}
+    </div>
+  );
+}
+
+// ── Sidebar chat preview (compact markdown) ──────────────────────────────────
+
+// Chat list previews render markdown too, but flattened for two clamped lines:
+// no block chrome (margins/borders/backgrounds), links drop their href (the
+// whole row is already an <a>), and images degrade to alt text. remarkBreaks is
+// deliberately omitted so single newlines collapse to spaces instead of eating
+// the two-line clamp.
+function ChatPreview({ text }: { text: string }) {
+  return (
+    <div className="min-w-0 flex-1 line-clamp-2 text-xs leading-relaxed text-slate-400">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          p: ({ children }) => <p className="m-0">{children}</p>,
+          h1: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          h2: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          h3: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          h4: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          h5: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          h6: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
+          ul: ({ children }) => <span>{children}</span>,
+          ol: ({ children }) => <span>{children}</span>,
+          li: ({ children }) => <span className="block">{children}</span>,
+          blockquote: ({ children }) => <span className="italic text-slate-500">{children}</span>,
+          pre: ({ children }) => <span className="font-mono">{children}</span>,
+          code: ({ className, children }) => {
+            const isBlock = className?.includes("language-");
+            if (isBlock) return <>{children}</>;
+            return (
+              <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-slate-100">
+                {children}
+              </code>
+            );
+          },
+          a: ({ children }) => <span>{children}</span>,
+          img: ({ alt }) => (alt ? <span className="italic text-slate-500">{alt}</span> : null),
+          table: ({ children }) => <span>{children}</span>,
+          thead: ({ children }) => <span>{children}</span>,
+          tbody: ({ children }) => <span>{children}</span>,
+          tr: ({ children }) => <span>{children}</span>,
+          th: ({ children }) => <span className="font-semibold">{children}</span>,
+          td: ({ children }) => <span>{children}</span>,
+          hr: () => null,
+        }}
+      >
+        {text}
+      </ReactMarkdown>
     </div>
   );
 }
@@ -245,34 +296,34 @@ function AssistantBubble({
   const isEmpty = !message.content && !message.reasoning && !message.toolCalls?.length;
 
   return (
-    <div className="max-w-[92%] rounded-2xl border border-white/15 bg-white/5 px-4 py-3">
-      <div className="mb-2 flex items-center gap-2 text-xs uppercase tracking-wide text-slate-300">
-        <Bot className="h-3.5 w-3.5" />
-        assistant
-        <span className="text-slate-500">{prettyDate(message.createdAt)}</span>
+    <div className="animate-rise-in max-w-[92%] border border-line bg-surface px-3.5 py-2.5">
+      <div className="mb-2 flex items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-slate-400">
+        <Bot className="h-3 w-3 text-accent" />
+        <span className="text-slate-300">assistant</span>
+        <span className="text-slate-600">{prettyDate(message.createdAt)}</span>
         {message.ttftMs && (
-          <span className="flex items-center gap-1 text-[10px] font-medium text-emerald-300">
-            <Zap className="h-3 w-3" />
-            {formatTTFT(message.ttftMs)} TTFT
+          <span className="flex items-center gap-1 text-[9px] font-medium text-ok">
+            <Zap className="h-2.5 w-2.5" />
+            {formatTTFT(message.ttftMs)} ttft
           </span>
         )}
         {message.avgTokensPerSecond && (
-          <span className="flex items-center gap-1 text-[10px] font-medium text-amber-300">
-            <Activity className="h-3 w-3" />
+          <span className="flex items-center gap-1 text-[9px] font-medium text-warn">
+            <Activity className="h-2.5 w-2.5" />
             {formatTokensPerSecond(message.avgTokensPerSecond)}
           </span>
         )}
         {message.providerModel && (
-          <span className="ml-auto font-mono text-[10px] text-slate-500">{message.providerModel}</span>
+          <span className="ml-auto font-mono text-[9px] text-slate-600">{message.providerModel}</span>
         )}
       </div>
 
       {isEmpty && isStreaming ? (
-        <div className="flex items-center gap-1.5 py-2 text-slate-400">
-          <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-teal-300" style={{ animationDelay: "0ms" }} />
-          <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-teal-300" style={{ animationDelay: "150ms" }} />
-          <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-teal-300" style={{ animationDelay: "300ms" }} />
-          <span className="ml-2 text-xs">Thinking…</span>
+        <div className="flex items-center gap-1.5 py-1.5 font-mono text-xs text-slate-500">
+          <div className="h-1 w-1 animate-bounce bg-accent" style={{ animationDelay: "0ms" }} />
+          <div className="h-1 w-1 animate-bounce bg-accent" style={{ animationDelay: "150ms" }} />
+          <div className="h-1 w-1 animate-bounce bg-accent" style={{ animationDelay: "300ms" }} />
+          <span className="ml-2">thinking…</span>
         </div>
       ) : (
         <MessageTimeline message={message} toolOutputs={toolOutputs} toolArguments={toolArguments} isStreaming={isStreaming} />
@@ -287,15 +338,15 @@ function AssistantBubble({
         const dur = message.energyDurationSeconds;
         if (!p && !c && !energy) return null;
         return (
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9px] text-slate-600">
             <span>
-              prompt {p} / completion {c}
+              p {p} / c {c}
               {cached ? ` / cached ${cached}` : ""}
             </span>
-            {total > 0 && <span className="font-mono">{total} total</span>}
+            {total > 0 && <span>{total} total</span>}
             {isNewest && activeModelContextLength && (
-              <span className="font-mono">
-                {total} / {Math.round(activeModelContextLength / 1000)}k context
+              <span>
+                {total} / {Math.round(activeModelContextLength / 1000)}k ctx
               </span>
             )}
             {energy != null && (
@@ -309,12 +360,12 @@ function AssistantBubble({
       })()}
 
       {!isStreaming && (onReroll || (message._truncated && onContinue)) && (
-        <div className="mt-2 flex items-center justify-end gap-2">
+        <div className="mt-2 flex items-center justify-end gap-1.5">
           {message._truncated && onContinue && (
             <button
               type="button"
               onClick={onContinue}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-300/30 bg-teal-400/10 px-2.5 py-1 text-[11px] text-teal-100 transition hover:bg-teal-400/20 hover:text-white"
+              className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-dim/25 px-2 py-1 font-mono text-[10px] text-accent transition hover:bg-accent-dim/40 hover:text-accent"
               title="Continue generating (output was truncated)"
             >
               <RefreshCw className="h-3 w-3" />
@@ -325,7 +376,7 @@ function AssistantBubble({
             <button
               type="button"
               onClick={onReroll}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-slate-300 transition hover:bg-white/10 hover:text-white"
+              className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 font-mono text-[10px] text-slate-400 transition hover:border-line-strong hover:text-white"
               title="Regenerate response"
             >
               <RefreshCw className="h-3 w-3" />
@@ -685,6 +736,39 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     }
     document.addEventListener("mousedown", onClick);
     return () => document.removeEventListener("mousedown", onClick);
+  }, [modelDropdownOpen]);
+
+  // Arrow-key navigation inside the model/agent listbox: arrows move focus
+  // between options, Enter/Space activates, Escape closes and returns focus
+  // to the trigger button.
+  useEffect(() => {
+    if (!modelDropdownOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      const options = Array.from(
+        modelDropdownRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [],
+      );
+      if (options.length === 0) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const current = options.indexOf(document.activeElement as HTMLButtonElement);
+        const dir = e.key === "ArrowDown" ? 1 : -1;
+        const next = current === -1 ? (dir === 1 ? 0 : options.length - 1) : (current + dir + options.length) % options.length;
+        options[next]?.focus();
+        options[next]?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" || e.key === " ") {
+        const active = document.activeElement;
+        if (active instanceof HTMLButtonElement && active.getAttribute("role") === "option") {
+          e.preventDefault();
+          active.click();
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setModelDropdownOpen(false);
+        modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [modelDropdownOpen]);
 
   useEffect(() => {
@@ -1185,31 +1269,31 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   if (loading) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <div className="flex items-center gap-3 rounded-full border border-white/20 bg-slate-900/70 px-5 py-3 text-slate-100 shadow-2xl">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Loading workspace…
+      <div className="flex h-screen items-center justify-center bg-background">
+        <div className="flex items-center gap-2.5 border border-line bg-surface px-4 py-2.5 font-mono text-xs text-slate-300">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+          booting workspace
         </div>
       </div>
     );
   }
 
   return (
-    <div className="relative flex h-screen bg-[radial-gradient(circle_at_20%_20%,rgba(13,148,136,0.18),transparent_35%),radial-gradient(circle_at_85%_5%,rgba(251,146,60,0.2),transparent_30%),linear-gradient(135deg,#0f172a,#111827_45%,#020617)] p-3 md:p-5">
+    <div className="relative flex h-screen bg-background text-foreground">
       {dropOverlayActive && (
-        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm">
-          <div className="flex items-center gap-2 rounded-full border border-teal-300/80 bg-teal-300/10 px-5 py-3 text-sm font-medium text-teal-100">
-            <Upload className="h-4 w-4" /> Drop files anywhere to attach
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-background/70 backdrop-blur-sm">
+          <div className="flex items-center gap-2 border border-line-strong bg-surface px-4 py-2.5 font-mono text-xs text-accent">
+            <Upload className="h-3.5 w-3.5" /> drop files to attach
           </div>
         </div>
       )}
 
       <div
         className={cn(
-          "grid h-full w-full grid-cols-1 overflow-hidden rounded-3xl border border-white/10 bg-slate-950/60 shadow-[0_30px_80px_rgba(2,6,23,.5)] backdrop-blur",
-          showAgentSidebar && agent.sidebarOpen ? "xl:grid-cols-[320px_minmax(0,1fr)_360px]" :
-            showAgentSidebar ? "xl:grid-cols-[320px_minmax(0,1fr)_48px]" :
-              "xl:grid-cols-[320px_minmax(0,1fr)]",
+          "grid h-full w-full grid-cols-1 overflow-hidden",
+          showAgentSidebar && agent.sidebarOpen ? "xl:grid-cols-[300px_minmax(0,1fr)_360px]" :
+            showAgentSidebar ? "xl:grid-cols-[300px_minmax(0,1fr)_48px]" :
+              "xl:grid-cols-[300px_minmax(0,1fr)]",
         )}
       >
         {/* ── Left: chat list ─────────────────────────────────────────────── */}
@@ -1217,13 +1301,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           <div className="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-sm xl:hidden" onClick={() => setMobileSidebarOpen(false)} />
         )}
         <aside className={cn(
-          "border-b border-white/10 p-4 xl:border-b-0 xl:border-r",
-          mobileSidebarOpen ? "fixed inset-y-0 left-0 z-50 w-80 bg-slate-950" : "hidden xl:block",
+          "border-b border-line bg-surface xl:border-b-0 xl:border-r",
+          mobileSidebarOpen ? "fixed inset-y-0 left-0 z-50 w-80 bg-surface" : "hidden xl:block",
         )}>
-          <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="mb-4 flex items-center justify-between gap-3 px-4 pt-4">
             <div>
-              <div className="text-xs uppercase tracking-[0.2em] text-teal-300">Chatinterface</div>
-              <div className="text-lg font-semibold text-white">Agent Desk</div>
+              <div className="font-mono text-[10px] uppercase tracking-[0.22em] text-slate-500">Chatinterface</div>
+              <div className="font-display text-base font-semibold text-white">Agent Desk</div>
             </div>
             <div className="flex items-center gap-2">
               <a
@@ -1233,39 +1317,37 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   e.preventDefault();
                   startNewChat(activeChat?.model ?? (defaultModelId || models[0]?.id));
                 }}
-                className="inline-flex items-center gap-2 rounded-full bg-teal-400 px-3 py-2 text-xs font-semibold text-slate-900 transition hover:bg-teal-300"
+                className="inline-flex items-center gap-1.5 border border-line-strong bg-surface-raised px-2.5 py-1.5 text-xs font-medium text-slate-100 transition hover:border-accent/50 hover:text-accent"
               >
-                <MessageSquarePlus className="h-4 w-4" />
+                <MessageSquarePlus className="h-3.5 w-3.5" />
                 New
               </a>
               <button
                 onClick={() => setMobileSidebarOpen(false)}
                 aria-label="Close sidebar"
-                className="xl:hidden rounded-lg border border-white/10 p-1.5 text-slate-300 hover:bg-white/10"
+                className="xl:hidden rounded border border-line p-1.5 text-slate-400 hover:bg-surface-soft"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
           </div>
 
-          <div className="mb-4 rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-slate-300">
-            <div className="flex items-center gap-2 text-slate-400">
-              <KeyRound className="h-4 w-4" />
-              Signed in as {me?.user?.username ?? "anonymous"}
-            </div>
+          <div className="mb-4 flex items-center gap-2 border-y border-line bg-surface-soft/60 px-4 py-2 font-mono text-[11px] text-slate-400">
+            <KeyRound className="h-3.5 w-3.5 text-slate-500" />
+            <span className="truncate">{me?.user?.username ?? "anonymous"}</span>
           </div>
 
           {otherActiveRunCount > 0 && (
-            <div className="mb-4 flex items-center gap-2 rounded-2xl border border-violet-300/30 bg-violet-400/10 p-3 text-xs text-violet-100">
-              <span className="relative flex h-2 w-2 shrink-0">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-violet-400 opacity-75" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-violet-400" />
+            <div className="mb-4 flex items-center gap-2 border border-agent/30 bg-agent-dim/25 px-3 py-2 font-mono text-[11px] text-agent">
+              <span className="relative flex h-1.5 w-1.5 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-agent opacity-60" />
+                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-agent" />
               </span>
-              {otherActiveRunCount} agent {otherActiveRunCount === 1 ? "run" : "runs"} active in other chat{otherActiveRunCount === 1 ? "" : "s"}
+              {otherActiveRunCount} run{otherActiveRunCount === 1 ? "" : "s"} active elsewhere
             </div>
           )}
 
-          <div className="max-h-[calc(100vh-220px)] space-y-2 overflow-y-auto pr-1">
+          <div className="max-h-[calc(100vh-212px)] space-y-0.5 overflow-y-auto px-2 pb-4">
             {chats.map((c) => (
               <a
                 key={c.id}
@@ -1279,8 +1361,10 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   void openChat(c.id);
                 }}
                 className={cn(
-                  "group block w-full cursor-pointer rounded-2xl border px-3 py-2 text-left transition",
-                  activeChat?.id === c.id ? "border-teal-300/60 bg-teal-400/20" : "border-white/10 bg-white/5 hover:bg-white/10",
+                  "group block w-full cursor-pointer border-l-2 px-3 py-2 text-left transition",
+                  activeChat?.id === c.id
+                    ? "border-accent bg-surface-raised"
+                    : "border-transparent hover:bg-surface-soft",
                 )}
               >
                   <div className="flex items-start justify-between gap-2">
@@ -1301,22 +1385,38 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         }
                       }}
                       onBlur={() => void commitRename(c.id, renameDraft)}
-                      className="min-w-0 flex-1 rounded border border-teal-300/50 bg-slate-900 px-1.5 py-0.5 text-sm text-white outline-none"
+                      className="min-w-0 flex-1 rounded-sm border border-accent/50 bg-background px-1.5 py-0.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
                       aria-label="Rename chat"
                       maxLength={120}
                     />
                   ) : (
-                    <div
-                      className="line-clamp-1 text-sm font-medium text-white"
-                      title="Double-click to rename"
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        e.preventDefault();
-                        setRenameDraft(c.title);
-                        setEditingChatId(c.id);
-                      }}
-                    >
-                      {c.title}
+                    <div className="flex min-w-0 flex-1 items-center gap-1">
+                      <div
+                        className="line-clamp-1 min-w-0 text-sm font-medium text-white"
+                        title="Double-click to rename"
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          setRenameDraft(c.title);
+                          setEditingChatId(c.id);
+                        }}
+                      >
+                        {c.title}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setRenameDraft(c.title);
+                          setEditingChatId(c.id);
+                        }}
+                        className="shrink-0 rounded-sm p-1 text-slate-500 transition hover:bg-surface-raised hover:text-white"
+                        aria-label={`Rename ${c.title}`}
+                        title="Rename"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
                     </div>
                   )}
                   {confirmDeleteId === c.id ? (
@@ -1328,7 +1428,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         void deleteChat(c.id);
                         setConfirmDeleteId(null);
                       }}
-                      className="shrink-0 rounded bg-rose-500/80 px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                      className="shrink-0 rounded-sm bg-danger/80 px-1.5 py-0.5 text-[10px] font-semibold text-white"
                     >
                       Confirm?
                     </button>
@@ -1341,29 +1441,29 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         setConfirmDeleteId(c.id);
                         setTimeout(() => setConfirmDeleteId((prev) => prev === c.id ? null : prev), 3000);
                       }}
-                      className="opacity-0 transition group-hover:opacity-100"
-                      aria-label="Delete chat"
+                      className="shrink-0 rounded-sm p-1 text-slate-500 transition hover:bg-surface-raised hover:text-danger focus-visible:bg-surface-raised"
+                      aria-label={`Delete ${c.title}`}
                     >
-                      <Trash2 className="h-4 w-4 text-rose-300" />
+                      <Trash2 className="h-3.5 w-3.5 text-danger" />
                     </button>
                   )}
                 </div>
                 <div className="mt-1 flex items-center gap-2">
-                  <div className="line-clamp-2 text-xs text-slate-300">{c.lastMessagePreview}</div>
+                  <ChatPreview text={c.lastMessagePreview} />
                   {(stream.sending || agent.isExecuting) && activeChat?.id === c.id && (
-                    <span className="relative flex h-2 w-2 shrink-0">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-teal-400 opacity-75" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-teal-400" />
+                    <span className="relative flex h-1.5 w-1.5 shrink-0">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-60" />
+                      <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-accent" />
                     </span>
                   )}
                 </div>
-                <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
+                <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-slate-500">
                   <span>{prettyDate(c.updatedAt)}</span>
                   {activeRunChats[c.id] && activeChat?.id !== c.id && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-violet-400/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-200" title={`Agent ${activeRunChats[c.id]!.status} in background`}>
-                      <span className="relative flex h-1.5 w-1.5">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-violet-400 opacity-75" />
-                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-violet-400" />
+                    <span className="inline-flex items-center gap-1 border border-agent/30 bg-agent-dim/20 px-1 py-px font-mono text-[9px] font-medium text-agent" title={`Agent ${activeRunChats[c.id]!.status} in background`}>
+                      <span className="relative flex h-1 w-1">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-agent opacity-60" />
+                        <span className="relative inline-flex h-1 w-1 rounded-full bg-agent" />
                       </span>
                       running
                     </span>
@@ -1376,99 +1476,135 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
         {/* ── Center: conversation ───────────────────────────────────────── */}
         <main className="relative flex min-h-0 flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 p-4">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-3 py-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <button
                 onClick={() => setMobileSidebarOpen(true)}
-                className="inline-flex items-center justify-center rounded-xl border border-white/15 bg-slate-900 p-2 text-slate-200 hover:bg-slate-800 xl:hidden"
+                className="inline-flex items-center justify-center rounded-sm border border-line bg-surface p-1.5 text-slate-400 hover:text-slate-200 xl:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
               <div className="relative" ref={modelDropdownRef}>
                 <button
                   onClick={() => setModelDropdownOpen((p) => !p)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (!modelDropdownOpen) {
+                        setModelDropdownOpen(true);
+                        // Move focus to the first option once the panel renders.
+                        requestAnimationFrame(() => {
+                          const first = modelDropdownRef.current?.querySelector<HTMLButtonElement>('[role="option"]');
+                          if (first) {
+                            first.focus();
+                            first.scrollIntoView({ block: "nearest" });
+                          }
+                        });
+                      }
+                    }
+                  }}
                   aria-label="Select model or agent"
-                  className="min-w-[240px] truncate rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-left text-sm text-slate-100 outline-none ring-teal-300/40 focus:ring"
+                  aria-haspopup="listbox"
+                  aria-expanded={modelDropdownOpen}
+                  className="inline-flex h-8 min-w-[220px] max-w-[320px] items-center gap-2 border border-line bg-surface px-2.5 text-left text-xs text-slate-200 transition hover:border-line-strong"
                 >
                   {activeCustomAgent ? (
-                    <span className="flex items-center gap-1.5">
-                      <Cpu className="h-3.5 w-3.5 text-violet-300" />
-                      <span className="truncate text-xs font-medium text-violet-100">{activeCustomAgent.name}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Cpu className="h-3.5 w-3.5 shrink-0 text-agent" />
+                      <span className="truncate font-medium text-agent">{activeCustomAgent.name}</span>
                     </span>
                   ) : (
-                    <span className="font-mono text-xs">{activeModelDisplay ?? "Select model"}</span>
+                    <span className="truncate font-mono text-[11px] text-slate-200">{activeModelDisplay ?? "Select model"}</span>
                   )}
+                  <ChevronRight className="ml-auto h-3 w-3 shrink-0 rotate-90 text-slate-500" />
                 </button>
                 {modelDropdownOpen && (
-                  <div className="absolute z-50 mt-1 w-[calc(100%+2px)] rounded-xl border border-white/10 bg-slate-900 shadow-2xl">
+                  <div
+                    role="listbox"
+                    aria-label="Model or agent"
+                    className="animate-menu-in absolute z-50 mt-1 w-[360px] border border-line-strong bg-surface shadow-2xl shadow-black/40"
+                  >
                     <input
                       ref={modelSearchRef}
                       type="text"
+                      role="searchbox"
+                      aria-label="Search models"
                       value={modelSearch}
                       onChange={(e) => setModelSearch(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape") setModelDropdownOpen(false);
+                        if (e.key === "Escape") {
+                          setModelDropdownOpen(false);
+                          modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+                        }
                       }}
-                      className="w-full border-b border-white/10 bg-transparent px-3 py-2 text-sm text-white outline-none placeholder:text-slate-500"
-                      placeholder="Search models..."
+                      className="w-full border-b border-line bg-transparent px-3 py-2 font-mono text-xs text-white outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                      placeholder="search models…"
                     />
-                    <div className="max-h-[320px] overflow-y-auto p-1">
+                    <div className="max-h-[340px] overflow-y-auto p-1">
                       {customAgents.length > 0 && (
                         <div className="mb-1">
-                          <div className="sticky top-0 z-10 flex items-center gap-2 bg-slate-900 px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+                          <div className="sticky top-0 z-10 flex items-center gap-1.5 bg-surface px-2.5 py-1.5 font-mono text-[9px] font-semibold uppercase tracking-[0.14em] text-agent">
                             <Users className="h-3 w-3" />
-                            Custom Agents
+                            Agents
                             <span className="text-slate-600">· {customAgents.length}</span>
                           </div>
                           {customAgents.map((a) => (
                             <button
                               key={a.id}
+                              role="option"
+                              aria-selected={activeChat?.customAgentId === a.id}
                               onClick={() => {
                                 void selectAgent(a.id);
                                 setModelDropdownOpen(false);
                                 setModelSearch("");
+                                modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                               }}
                               className={cn(
-                                "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition",
-                                activeChat?.customAgentId === a.id ? "bg-violet-400/20 text-violet-100" : "text-slate-300 hover:bg-white/10",
+                                "flex w-full items-center gap-2 border-l-2 px-2.5 py-1.5 text-left transition",
+                                activeChat?.customAgentId === a.id
+                                  ? "border-agent bg-agent-dim/25"
+                                  : "border-transparent hover:bg-surface-soft",
                               )}
                             >
-                              <Cpu className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                              <Cpu className="h-3.5 w-3.5 shrink-0 text-agent" />
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-sm text-white">{a.name}</div>
-                                <div className="truncate font-mono text-[10px] text-slate-400">{a.model}</div>
+                                <div className="truncate text-xs text-white">{a.name}</div>
+                                <div className="truncate font-mono text-[10px] text-slate-500">{a.model}</div>
                               </div>
                               {a.defaultAttachmentIds.length > 0 && (
-                                <span className="shrink-0 text-[10px] text-slate-500" title={`${a.defaultAttachmentIds.length} default file(s)`}>
-                                  {a.defaultAttachmentIds.length}📎
+                                <span className="shrink-0 font-mono text-[10px] text-slate-500" title={`${a.defaultAttachmentIds.length} default file(s)`}>
+                                  {a.defaultAttachmentIds.length} files
                                 </span>
                               )}
                               {activeChat?.customAgentId === a.id && (
-                                <span className="text-[10px] font-semibold text-violet-300">ACTIVE</span>
+                                <span className="font-mono text-[9px] font-semibold text-agent">ACTIVE</span>
                               )}
                             </button>
                           ))}
                           <button
+                            role="option"
+                            aria-selected={!activeChat?.customAgentId}
                             onClick={() => {
                               void selectAgent(null);
                               setModelDropdownOpen(false);
                               setModelSearch("");
+                              modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                             }}
-                            className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[11px] text-slate-500 transition hover:bg-white/10 hover:text-slate-300"
+                            className="flex w-full items-center gap-2 border-l-2 border-transparent px-2.5 py-1.5 text-left font-mono text-[10px] text-slate-500 transition hover:bg-surface-soft hover:text-slate-300"
                           >
                             <X className="h-3 w-3" />
                             Use plain model (no agent)
                           </button>
-                          <div className="my-1 border-t border-white/5" />
+                          <div className="my-1 border-t border-line" />
                         </div>
                       )}
                       {groupedModels.map((section) => (
                         <div key={section.source} className="mb-1">
-                          <div className="sticky top-0 z-10 flex items-center gap-2 bg-slate-900 px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          <div className="sticky top-0 z-10 flex items-center gap-1.5 bg-surface px-2.5 py-1.5 font-mono text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
                             <span
                               className={cn(
-                                "h-1.5 w-1.5 rounded-full",
-                                section.source === "neuralwatt" ? "bg-emerald-400" : "bg-teal-400",
+                                "h-1.5 w-1.5",
+                                section.source === "neuralwatt" ? "bg-slate-100" : "bg-accent",
                               )}
                             />
                             {section.label}
@@ -1480,45 +1616,50 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                             return (
                               <button
                                 key={m.id}
+                                role="option"
+                                aria-selected={activeChat?.model === m.id}
                                 onClick={() => {
                                   // Picking a plain model clears any active
                                   // custom-agent binding so the two never clash.
                                   void updateChat({ model: m.id, customAgentId: null });
                                   setModelDropdownOpen(false);
                                   setModelSearch("");
+                                  modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                                 }}
                                 className={cn(
-                                  "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition",
-                                  activeChat?.model === m.id ? "bg-teal-400/20 text-teal-100" : "text-slate-300 hover:bg-white/10",
+                                  "flex w-full items-center gap-2 border-l-2 px-2.5 py-1.5 text-left transition",
+                                  activeChat?.model === m.id
+                                    ? "border-accent bg-accent-dim/30"
+                                    : "border-transparent hover:bg-surface-soft",
                                 )}
                               >
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-1.5">
-                                    <span className="truncate font-mono text-xs text-white">{m.name || m.displayName}</span>
-                                    {m.supportsVision && <span className="text-[10px]" title="Vision">👁</span>}
-                                    {m.supportsTools && <span className="text-[10px]" title="Tool support">🔧</span>}
-                                    {m.supportsReasoning && <span className="text-[10px]" title="Reasoning">🧠</span>}
-                                    {m.supportsJsonMode && <span className="text-[10px]" title="JSON mode">{"{}"}</span>}
+                                    <span className="truncate font-mono text-[11px] text-white">{m.name || m.displayName}</span>
+                                    {m.supportsVision && <span className="font-mono text-[9px] text-slate-500" title="Vision">VIS</span>}
+                                    {m.supportsTools && <span className="font-mono text-[9px] text-slate-500" title="Tool support">TOOL</span>}
+                                    {m.supportsReasoning && <span className="font-mono text-[9px] text-slate-500" title="Reasoning">RSN</span>}
+                                    {m.supportsJsonMode && <span className="font-mono text-[9px] text-slate-500" title="JSON mode">JSON</span>}
                                     {m.contextLength && (
-                                      <span className="text-[10px] text-slate-500" title="Context window">
+                                      <span className="font-mono text-[9px] text-slate-500" title="Context window">
                                         {formatContext(m.contextLength)}
                                       </span>
                                     )}
                                     {m.maxOutputTokens && (
-                                      <span className="text-[10px] text-slate-600" title="Max output tokens">
+                                      <span className="font-mono text-[9px] text-slate-600" title="Max output tokens">
                                         →{formatContext(m.maxOutputTokens)}
                                       </span>
                                     )}
                                     {m.deprecated && (
-                                      <span className="rounded bg-amber-400/20 px-1 text-[9px] font-semibold text-amber-300">
+                                      <span className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn">
                                         DEPRECATED
                                       </span>
                                     )}
                                   </div>
-                                  <div className="flex items-center gap-2 truncate text-[11px] text-slate-400">
+                                  <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">
                                     <span className="truncate">{m.displayName}</span>
                                     {m.pricingTbd ? (
-                                      <span className="shrink-0 text-slate-500">pricing TBD</span>
+                                      <span className="shrink-0 text-slate-600">pricing TBD</span>
                                     ) : (inputHint !== undefined || outputHint !== undefined) ? (
                                       <span className="shrink-0 font-mono text-[10px] text-slate-500" title="Per million tokens (in / out)">
                                         {formatPrice(inputHint)} / {formatPrice(outputHint)}
@@ -1527,7 +1668,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                                   </div>
                                 </div>
                                 {activeChat?.model === m.id && (
-                                  <span className="text-[10px] font-semibold text-teal-300">ACTIVE</span>
+                                  <span className="font-mono text-[9px] font-semibold text-accent">ACTIVE</span>
                                 )}
                               </button>
                             );
@@ -1535,7 +1676,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         </div>
                       ))}
                       {groupedModels.length === 0 && (
-                        <div className="px-3 py-4 text-center text-xs text-slate-500">No models found</div>
+                        <div className="px-3 py-4 text-center font-mono text-[11px] text-slate-600">no models found</div>
                       )}
                     </div>
                   </div>
@@ -1552,33 +1693,34 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 }}
                 disabled={agent.isAgentMode}
                 title={agent.isAgentMode ? "Web search is always available to the agent" : "Toggle web search"}
+                aria-pressed={webSearchActive}
                 className={cn(
-                  "inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm transition",
+                  "inline-flex h-8 items-center gap-1.5 border px-2.5 text-xs transition",
                   webSearchActive
-                    ? "border-emerald-300/70 bg-emerald-400/20 text-emerald-100"
-                    : "border-white/15 bg-slate-900 text-slate-300",
-                  agent.isAgentMode && "cursor-not-allowed",
+                    ? "border-ok/40 bg-ok/10 text-ok"
+                    : "border-line bg-surface text-slate-400 hover:border-line-strong hover:text-slate-200",
+                  agent.isAgentMode && "cursor-not-allowed opacity-60",
                 )}
               >
-                {webSearchActive ? <Globe className="h-4 w-4" /> : <Search className="h-4 w-4" />}
-                Web Search
-                {agent.isAgentMode && <Lock className="h-3 w-3 text-emerald-200/80" />}
+                {webSearchActive ? <Globe className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
+                <span className="hidden sm:inline">Web Search</span>
+                {agent.isAgentMode && <Lock className="h-3 w-3 opacity-70" />}
               </button>
 
               {activeModelInfo?.supportsReasoningEffort && (
-                <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-slate-900 px-3 py-1.5 text-sm text-slate-200" title="Reasoning effort (optional — leave on Auto for the provider's default)">
-                  <Brain className="h-3.5 w-3.5 text-violet-300" />
-                  <span className="hidden text-xs text-slate-400 sm:inline">Effort</span>
+                <label className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300" title="Reasoning effort (optional — leave on Auto for the provider's default)">
+                  <Brain className="h-3.5 w-3.5 text-slate-500" />
+                  <span className="hidden font-mono text-[10px] uppercase tracking-wide text-slate-500 lg:inline">Effort</span>
                   <select
                     value={reasoningEffort}
                     onChange={(e) => setReasoningEffort(e.target.value as "none" | ReasoningEffort)}
-                    className="cursor-pointer bg-transparent text-sm text-slate-100 outline-none"
+                    className="cursor-pointer bg-transparent font-mono text-[11px] text-slate-200 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
                   >
-                    <option className="bg-slate-900" value="none">Auto</option>
-                    <option className="bg-slate-900" value="low">low</option>
-                    <option className="bg-slate-900" value="medium">medium</option>
-                    <option className="bg-slate-900" value="high">high</option>
-                    <option className="bg-slate-900" value="max">max</option>
+                    <option className="bg-surface" value="none">Auto</option>
+                    <option className="bg-surface" value="low">low</option>
+                    <option className="bg-surface" value="medium">medium</option>
+                    <option className="bg-surface" value="high">high</option>
+                    <option className="bg-surface" value="max">max</option>
                   </select>
                 </label>
               )}
@@ -1591,11 +1733,11 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               />
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               {showAgentSidebar && (
                 <button
                   onClick={() => setMobileAgentSidebarOpen(true)}
-                  className="inline-flex items-center justify-center rounded-xl border border-white/15 bg-slate-900 p-2 text-slate-200 hover:bg-slate-800 xl:hidden"
+                  className="inline-flex items-center justify-center border border-line bg-surface p-1.5 text-slate-400 hover:text-slate-200 xl:hidden"
                   aria-label="Open agent panel"
                   title="Open agent panel"
                 >
@@ -1604,36 +1746,36 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               )}
               <button
                 onClick={() => setAgentsModalOpen(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
                 title="Manage custom agents"
               >
-                <Users className="h-4 w-4" />
+                <Users className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Agents</span>
               </button>
-              <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-300">
-                Context: {activeModelInfo?.contextLength ? formatContext(activeModelInfo.contextLength) : "unknown"}
+              <div className="hidden h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[10px] text-slate-500 md:inline-flex">
+                ctx <span className="text-slate-300">{activeModelInfo?.contextLength ? formatContext(activeModelInfo.contextLength) : "—"}</span>
               </div>
               <button
                 onClick={() => exportChat("json")}
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center justify-center border border-line bg-surface px-2.5 text-slate-400 transition hover:border-line-strong hover:text-white"
                 title="Export chat as JSON"
               >
-                <Download className="h-4 w-4" />
+                <Download className="h-3.5 w-3.5" />
               </button>
               <a
                 href="/admin"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
                 title="Persona dashboard"
               >
-                <Sparkles className="h-4 w-4" />
-                Personas
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Personas</span>
               </a>
               <button
                 onClick={() => void logout()}
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-slate-900 px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-400 transition hover:border-danger/50 hover:text-danger"
               >
-                <LogOut className="h-4 w-4" />
-                Logout
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Logout</span>
               </button>
             </div>
           </div>
@@ -1641,7 +1783,26 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           <AgentProgressBar visible={agent.isAgentMode && agent.isExecuting} />
 
           <div className="flex min-h-0 flex-1 flex-col px-4 py-3">
-            <div ref={scrollContainerRef} className="relative flex-1 space-y-3 overflow-y-auto" onScroll={handleScroll}>
+            <div ref={scrollContainerRef} className="relative flex-1 space-y-3 overflow-y-auto pb-2" onScroll={handleScroll}>
+              {stream.messages.length === 0 && !stream.sending && (
+                <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.22em] text-slate-600">
+                    {agent.isAgentMode ? "Agent console" : "Chat"}
+                  </div>
+                  <p className="max-w-md font-display text-lg font-medium text-slate-200">
+                    {agent.isAgentMode
+                      ? "Ask the agent to create documents, analyze files, write code, or search the web."
+                      : "Start a conversation with your selected model."}
+                  </p>
+                  <p className="max-w-md font-mono text-[11px] leading-relaxed text-slate-500">
+                    {activeCustomAgent ? `${activeCustomAgent.name} · ${activeCustomAgent.model}` : (activeModelDisplay ?? "no model selected")}
+                    {" · "}Enter to send, Shift+Enter for a newline
+                  </p>
+                  <p className="max-w-md font-mono text-[10px] text-slate-600">
+                    Ctrl+N new chat · Ctrl+Shift+N focus composer · drop or paste files to attach
+                  </p>
+                </div>
+              )}
               {stream.messages.map((m, i) =>
                 m.role === "user" ? (
                   <UserBubble
@@ -1675,7 +1836,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               <button
                 type="button"
                 onClick={() => { stickToBottomRef.current = true; setShowScrollBtn(false); scrollToBottom("smooth"); }}
-                className="absolute bottom-20 right-8 z-10 rounded-full border border-white/20 bg-slate-900/90 p-2 text-slate-300 shadow-lg transition hover:bg-slate-800 hover:text-white"
+                className="absolute bottom-20 right-6 z-10 border border-line-strong bg-surface p-1.5 text-slate-300 shadow-lg shadow-black/30 transition hover:border-accent/50 hover:text-accent"
                 aria-label="Scroll to bottom"
               >
                 <ChevronRight className="h-4 w-4 rotate-90" />
@@ -1683,7 +1844,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             )}
 
             {/* Composer */}
-            <div className="relative mt-3 rounded-2xl border border-white/15 bg-slate-900/70 p-2">
+            <div className="relative border border-line-strong bg-surface">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1698,24 +1859,24 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               />
 
               {pendingAttachments.length > 0 && (
-                <div className="mb-2 flex flex-wrap gap-2 px-2 pt-1">
+                <div className="flex flex-wrap gap-1.5 border-b border-line px-2.5 pt-2 pb-2">
                   {pendingAttachments.map((a) => {
                     const Icon = a.kind === "image" ? FileImage : a.kind === "pdf" ? FileText : File;
                     return (
                       <div
                         key={a.id}
-                        className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs text-slate-100"
+                        className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 text-[11px] text-slate-200"
                       >
-                        <Icon className="h-3.5 w-3.5 text-teal-200" />
+                        <Icon className="h-3 w-3 text-accent" />
                         <span className="max-w-[200px] truncate" title={a.fileName}>{a.fileName}</span>
-                        <span className="text-slate-400">{formatBytes(a.size)}</span>
+                        <span className="font-mono text-[10px] text-slate-500">{formatBytes(a.size)}</span>
                         <button
                           type="button"
                           onClick={() => setPendingAttachments((p) => p.filter((x) => x.id !== a.id))}
-                          className="rounded-full p-0.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+                          className="p-0.5 text-slate-500 transition hover:bg-surface-raised hover:text-white"
                           aria-label={`Remove ${a.fileName}`}
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3 w-3" />
                         </button>
                       </div>
                     );
@@ -1768,22 +1929,29 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     ? "Ask the agent to create documents, analyze files, write code, search the web..."
                     : "Ask anything, or drop/paste images/docs/PDFs here. Enter sends, Shift+Enter newline."
                 }
-                className="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-100 outline-none"
+                className="w-full resize-none bg-transparent px-3 py-2 text-sm leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base"
               />
-              <div className="flex flex-wrap items-center justify-between gap-2 px-2 pb-1 pt-2">
-                <div className="flex items-center gap-2 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-2.5 py-1.5">
+                <div className="flex items-center gap-2 font-mono text-[10px] text-slate-500">
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={uploadingAttachments || pendingAttachments.length >= 40}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
+                    title={
+                      pendingAttachments.length >= 40
+                        ? "Attachment limit reached (40 files)"
+                        : uploadingAttachments
+                          ? "Uploading…"
+                          : "Attach files"
+                    }
+                    className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 text-[11px] text-slate-300 transition hover:border-line-strong hover:text-white disabled:opacity-50"
                   >
-                    {uploadingAttachments ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
+                    {uploadingAttachments ? <Loader2 className="h-3 w-3 animate-spin" /> : <Paperclip className="h-3 w-3" />}
                     Attach
                   </button>
-                  <span>
-                    {agent.isAgentMode ? "Agent mode active" : "Tools enabled"} • 30-day encrypted files •{" "}
-                    {webSearchActive ? "Web search on" : "Web search off"}
+                  <span className="hidden sm:inline">
+                    {agent.isAgentMode ? "agent mode" : "tools enabled"} · 30-day encrypted files ·{" "}
+                    {webSearchActive ? "web search on" : "web search off"}
                   </span>
                 </div>
                 <button
@@ -1798,24 +1966,24 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     }
                   }}
                   disabled={!stream.sending && !messageInput.trim() && !pendingAttachments.length}
-                  className="inline-flex items-center gap-2 rounded-xl bg-teal-400 px-3 py-2 text-sm font-semibold text-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="pressable inline-flex h-8 items-center gap-1.5 border border-accent bg-accent px-3 font-mono text-[11px] font-semibold uppercase tracking-wide text-[#04121a] hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-accent"
                 >
                   {stream.sending || agent.isExecuting ? (
                     agent.isAgentMode ? (
                       <>
-                        <Square className="h-3.5 w-3.5 fill-current" />
+                        <Square className="h-3 w-3 fill-current" />
                         Stop Agent
                       </>
                     ) : (
                       <>
-                        <Square className="h-3.5 w-3.5 fill-current" />
+                        <Square className="h-3 w-3 fill-current" />
                         Stop
                       </>
                     )
                   ) : agent.isAgentMode ? (
-                    <Bot className="h-4 w-4" />
+                    <Bot className="h-3.5 w-3.5" />
                   ) : (
-                    <CornerDownLeft className="h-4 w-4" />
+                    <CornerDownLeft className="h-3.5 w-3.5" />
                   )}
                   {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
                 </button>
@@ -1823,8 +1991,15 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             </div>
 
             {stream.error && (
-              <div className="mt-2 rounded-xl border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-sm text-rose-200">
-                {stream.error}
+              <div className="mt-2 flex flex-wrap items-center gap-2 border border-danger/40 bg-danger/10 px-3 py-2">
+                <span className="min-w-0 flex-1 font-mono text-xs text-danger">{stream.error}</span>
+                <button
+                  type="button"
+                  onClick={() => stream.retry()}
+                  className="shrink-0 border border-danger/40 bg-danger/10 px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-danger transition hover:bg-danger/20"
+                >
+                  Retry
+                </button>
               </div>
             )}
           </div>
@@ -1858,17 +2033,17 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       {/* Mobile agent sidebar drawer: the right rail is grid-only above xl, so
           on phones/tablets we surface it as a slide-in overlay instead. */}
       {showAgentSidebar && agent.agentSession && mobileAgentSidebarOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end xl:hidden">
+        <div className="animate-overlay-in fixed inset-0 z-50 flex justify-end xl:hidden">
           <div
-            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
+            className="absolute inset-0 bg-background/70 backdrop-blur-sm"
             onClick={() => setMobileAgentSidebarOpen(false)}
           />
-          <div className="relative h-full w-[88vw] max-w-[380px] border-l border-white/10 bg-slate-950 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-violet-300">Agent Panel</span>
+          <div className="animate-panel-in relative h-full w-[88vw] max-w-[380px] border-l border-line-strong bg-surface">
+            <div className="flex items-center justify-between border-b border-line px-3 py-2">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-agent">Agent Panel</span>
               <button
                 onClick={() => setMobileAgentSidebarOpen(false)}
-                className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+                className="rounded-sm border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
                 aria-label="Close agent panel"
               >
                 <X className="h-4 w-4" />
@@ -1937,7 +2112,7 @@ function FilePreviewDialog({
 
   return (
     <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur"
+      className="animate-overlay-in absolute inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -1946,54 +2121,54 @@ function FilePreviewDialog({
         role="dialog"
         aria-modal="true"
         aria-label={file.name}
-        className="max-h-[92vh] w-full max-w-4xl overflow-hidden rounded-2xl border border-white/15 bg-slate-900/95"
+        className="animate-drawer-in max-h-[92vh] w-full max-w-4xl overflow-hidden border border-line-strong bg-surface"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
           <div className="min-w-0">
             <div className="truncate text-sm font-medium text-slate-100">{file.name}</div>
-            <div className="text-xs text-slate-400">{file.mimeType}</div>
+            <div className="font-mono text-[11px] text-slate-500">{file.mimeType}</div>
           </div>
           <div className="flex items-center gap-2">
             <a
               href={downloadUrl}
               download
-              className="inline-flex items-center rounded-lg border border-teal-300/60 bg-teal-300/10 px-3 py-1.5 text-xs font-medium text-teal-100 transition hover:bg-teal-300/20"
+              className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-2.5 py-1 font-mono text-[11px] text-accent transition hover:bg-accent-dim/40"
             >
-              <Download className="mr-1.5 h-3.5 w-3.5" />
+              <Download className="mr-1.5 h-3 w-3" />
               Download
             </a>
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+              className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
-        <div className="max-h-[calc(92vh-64px)] overflow-auto bg-slate-950 p-3">
+        <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
           {file.mimeType.startsWith("image/") ? (
-            <img src={url} alt={file.name} className="mx-auto max-h-[78vh] w-auto max-w-full rounded-lg" />
+            <img src={url} alt={file.name} className="mx-auto max-h-[78vh] w-auto max-w-full" />
           ) : file.mimeType === "application/pdf" ? (
-            <iframe src={url} className="h-[78vh] w-full rounded-lg border border-white/10 bg-white" title={file.name} />
+            <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={file.name} />
           ) : file.mimeType.startsWith("text/") || file.mimeType === "application/json" ? (
             <iframe
               src={url}
               // sandbox without allow-scripts: renders HTML visually but never
               // executes untrusted scripts in the app's own origin.
               sandbox=""
-              className="h-[78vh] w-full rounded-lg border border-white/10 bg-white"
+              className="h-[78vh] w-full border border-line bg-white"
               title={file.name}
             />
           ) : (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
-              <File className="h-10 w-10 text-teal-200" />
-              <p className="max-w-lg text-sm text-slate-300">This file type cannot be previewed inline.</p>
+              <File className="h-10 w-10 text-accent" />
+              <p className="max-w-lg text-sm text-slate-400">This file type cannot be previewed inline.</p>
               <a
                 href={downloadUrl}
                 download
-                className="inline-flex items-center rounded-lg border border-teal-300/60 bg-teal-300/10 px-3 py-2 text-sm font-medium text-teal-100 transition hover:bg-teal-300/20"
+                className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40"
               >
                 <Download className="mr-1.5 h-4 w-4" />
                 Download
@@ -2028,7 +2203,7 @@ function AttachmentPreviewDialog({
   const url = `/api/uploads/${encodeURIComponent(attachment.id)}`;
   return (
     <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur"
+      className="animate-overlay-in absolute inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -2037,38 +2212,38 @@ function AttachmentPreviewDialog({
         role="dialog"
         aria-modal="true"
         aria-label={attachment.fileName}
-        className="max-h-[92vh] w-full max-w-5xl overflow-hidden rounded-2xl border border-white/15 bg-slate-900/95"
+        className="animate-drawer-in max-h-[92vh] w-full max-w-5xl overflow-hidden border border-line-strong bg-surface"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
           <div className="min-w-0">
             <div className="truncate text-sm font-medium text-slate-100">{attachment.fileName}</div>
-            <div className="text-xs text-slate-400">
+            <div className="font-mono text-[11px] text-slate-500">
               {attachment.mimeType} • {formatBytes(attachment.size)}
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="max-h-[calc(92vh-64px)] overflow-auto bg-slate-950 p-3">
+        <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
           {attachment.kind === "image" ? (
-            <img src={url} alt={attachment.fileName} className="mx-auto max-h-[78vh] w-auto max-w-full rounded-lg" />
+            <img src={url} alt={attachment.fileName} className="mx-auto max-h-[78vh] w-auto max-w-full" />
           ) : attachment.kind === "pdf" ? (
-            <iframe src={url} className="h-[78vh] w-full rounded-lg border border-white/10 bg-white" title={attachment.fileName} />
+            <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={attachment.fileName} />
           ) : (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
-              <File className="h-10 w-10 text-teal-200" />
-              <p className="max-w-lg text-sm text-slate-300">This file type cannot be previewed inline.</p>
+              <File className="h-10 w-10 text-accent" />
+              <p className="max-w-lg text-sm text-slate-400">This file type cannot be previewed inline.</p>
               <a
                 href={url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center rounded-lg border border-teal-300/60 bg-teal-300/10 px-3 py-2 text-sm font-medium text-teal-100 transition hover:bg-teal-300/20"
+                className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40"
               >
                 Open file
               </a>
@@ -2270,7 +2445,7 @@ function CustomAgentsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur"
+      className="animate-overlay-in fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm"
       onClick={() => { if (!saving) onClose(); }}
     >
       <div
@@ -2279,18 +2454,18 @@ function CustomAgentsModal({
         role="dialog"
         aria-modal="true"
         aria-label="Custom agents"
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-900/95"
+        className="animate-drawer-in flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden border border-line-strong bg-surface"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
           <div className="flex items-center gap-2">
-            <Users className="h-4 w-4 text-violet-300" />
+            <Users className="h-4 w-4 text-agent" />
             <span className="text-sm font-semibold text-white">Custom Agents</span>
-            <span className="text-xs text-slate-500">{agents.length} saved</span>
+            <span className="font-mono text-[11px] text-slate-500">{agents.length} saved</span>
           </div>
           <button
             onClick={onClose}
-            className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -2299,26 +2474,26 @@ function CustomAgentsModal({
 
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           {/* Agent list */}
-          <div className={`overflow-y-auto border-white/10 p-3 ${draft ? "hidden md:block md:w-56 md:shrink-0 md:border-r" : "w-full"}`}>
+          <div className={`overflow-y-auto border-line p-2 ${draft ? "hidden md:block md:w-56 md:shrink-0 md:border-r" : "w-full"}`}>
             <button
               onClick={() => { setError(null); setDraft(emptyDraft(defaultModelId || models[0]?.id || "")); }}
-              className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-lg bg-violet-500/20 px-3 py-2 text-sm font-medium text-violet-100 transition hover:bg-violet-500/30"
+              className="mb-2 flex w-full items-center justify-center gap-1.5 border border-agent/40 bg-agent-dim/25 px-3 py-2 text-xs font-medium text-agent transition hover:bg-agent-dim/40"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-3.5 w-3.5" />
               New agent
             </button>
             {agents.length === 0 && (
-              <p className="px-1 py-6 text-center text-xs text-slate-500">
+              <p className="px-1 py-6 text-center font-mono text-[11px] text-slate-500">
                 No agents yet. Create one to give it extra instructions, default files, and a model.
               </p>
             )}
-            <div className="space-y-1">
+            <div className="space-y-0.5">
               {agents.map((a) => (
                 <div
                   key={a.id}
                   className={cn(
-                    "group rounded-lg border px-2 py-1.5 transition",
-                    draft?.id === a.id ? "border-violet-400/40 bg-violet-400/10" : "border-white/10 bg-white/5 hover:bg-white/10",
+                    "group border-l-2 px-2 py-1.5 transition",
+                    draft?.id === a.id ? "border-agent bg-agent-dim/25" : "border-transparent hover:bg-surface-soft",
                   )}
                 >
                   <button
@@ -2326,17 +2501,17 @@ function CustomAgentsModal({
                     className="block w-full text-left"
                   >
                     <div className="truncate text-sm text-white">{a.name}</div>
-                    <div className="truncate font-mono text-[10px] text-slate-400">{a.model}</div>
+                    <div className="truncate font-mono text-[10px] text-slate-500">{a.model}</div>
                   </button>
                   {confirmDeleteId === a.id ? (
                     <div className="mt-1 flex items-center gap-1">
-                      <button onClick={() => void removeAgent(a.id)} className="rounded bg-rose-500/80 px-1.5 py-0.5 text-[10px] font-semibold text-white">Delete</button>
-                      <button onClick={() => setConfirmDeleteId(null)} className="text-[10px] text-slate-400">Cancel</button>
+                      <button onClick={() => void removeAgent(a.id)} className="bg-danger/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">Delete</button>
+                      <button onClick={() => setConfirmDeleteId(null)} className="font-mono text-[10px] text-slate-500">Cancel</button>
                     </div>
                   ) : (
                     <div className="mt-1 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
-                      <button onClick={() => startEdit(a)} className="text-[10px] text-slate-400 hover:text-white" title="Edit"><Pencil className="h-3 w-3" /></button>
-                      <button onClick={() => setConfirmDeleteId(a.id)} className="text-[10px] text-rose-300 hover:text-rose-200" title="Delete"><Trash2 className="h-3 w-3" /></button>
+                      <button onClick={() => startEdit(a)} className="text-slate-500 hover:text-white" title="Edit"><Pencil className="h-3 w-3" /></button>
+                      <button onClick={() => setConfirmDeleteId(a.id)} className="text-danger/80 hover:text-danger" title="Delete"><Trash2 className="h-3 w-3" /></button>
                     </div>
                   )}
                 </div>
@@ -2348,37 +2523,37 @@ function CustomAgentsModal({
           {draft ? (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
               <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
                   {draft.id ? "Edit agent" : "New agent"}
                 </span>
-                <button onClick={() => setDraft(null)} className="text-xs text-slate-500 hover:text-slate-300">← back to list</button>
+                <button onClick={() => setDraft(null)} className="font-mono text-[11px] text-slate-500 hover:text-slate-300">← back to list</button>
               </div>
 
-              <label className="mb-1 block text-xs text-slate-400">Name</label>
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Name</label>
               <input
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 placeholder="e.g. Code Reviewer"
                 maxLength={80}
-                className="mb-3 w-full rounded-lg border border-white/15 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-violet-400/50"
+                className="mb-3 w-full border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
                 disabled={saving}
               />
 
-              <label className="mb-1 block text-xs text-slate-400">Description (optional)</label>
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Description (optional)</label>
               <input
                 value={draft.description}
                 onChange={(e) => setDraft({ ...draft, description: e.target.value })}
                 placeholder="Short note shown only to you"
                 maxLength={500}
-                className="mb-3 w-full rounded-lg border border-white/15 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-violet-400/50"
+                className="mb-3 w-full border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
                 disabled={saving}
               />
 
-              <label className="mb-1 block text-xs text-slate-400">Model</label>
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Model</label>
               <select
                 value={draft.model}
                 onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                className="mb-3 w-full rounded-lg border border-white/15 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-violet-400/50"
+                className="mb-3 w-full border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
                 disabled={saving}
               >
                 {models.length === 0 && <option value={draft.model}>{draft.model || "no models configured"}</option>}
@@ -2387,17 +2562,17 @@ function CustomAgentsModal({
                 ))}
               </select>
 
-              <label className="mb-1 block text-xs text-slate-400">Extra instructions</label>
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Extra instructions</label>
               <textarea
                 value={draft.systemPrompt}
                 onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
                 placeholder="Extra system-prompt instructions applied to every chat using this agent. e.g. 'You are a senior security researcher. Answer with exploit-grade detail…'"
                 rows={6}
-                className="mb-3 w-full resize-y rounded-lg border border-white/15 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-violet-400/50"
+                className="mb-3 w-full resize-y border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
                 disabled={saving}
               />
 
-              <label className="mb-1 block text-xs text-slate-400">Default files (auto-included in context)</label>
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Default files (auto-included in context)</label>
               <p className="mb-2 text-[11px] text-slate-500">
                 Text and image files are inlined directly into the model context. Other file types are staged via the normal attachment pipeline.
               </p>
@@ -2413,9 +2588,9 @@ function CustomAgentsModal({
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploading || saving}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2.5 py-1.5 text-[11px] text-slate-300 transition hover:border-line-strong hover:text-white disabled:opacity-50"
               >
-                {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
+                {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Paperclip className="h-3 w-3" />}
                 Add default file
               </button>
               {draft.defaultFiles.length > 0 && (
@@ -2423,13 +2598,13 @@ function CustomAgentsModal({
                   {draft.defaultFiles.map((f, i) => {
                     const Icon = f.kind === "image" ? FileImage : FileText;
                     return (
-                      <div key={f.id ?? i} className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-slate-200">
-                        <Icon className="h-3 w-3 text-teal-200" />
+                      <div key={f.id ?? i} className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 text-[11px] text-slate-200">
+                        <Icon className="h-3 w-3 text-accent" />
                         <span className="max-w-[140px] truncate">{f.fileName}</span>
                         <button
                           type="button"
                           onClick={() => setDraft({ ...draft, defaultFiles: draft.defaultFiles.filter((_, idx) => idx !== i) })}
-                          className="text-slate-400 hover:text-white"
+                          className="text-slate-500 hover:text-white"
                           aria-label="Remove default file"
                         >
                           <X className="h-3 w-3" />
@@ -2441,29 +2616,29 @@ function CustomAgentsModal({
               )}
 
               {error && (
-                <div className="mt-3 rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">{error}</div>
+                <div className="mt-3 border border-danger/40 bg-danger/10 px-3 py-2 font-mono text-xs text-danger">{error}</div>
               )}
 
               <div className="mt-4 flex items-center justify-end gap-2">
                 <button
                   onClick={() => setDraft(null)}
                   disabled={saving}
-                  className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10"
+                  className="border border-line bg-surface-soft px-3 py-1.5 font-mono text-[11px] text-slate-400 hover:border-line-strong hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={() => void save()}
                   disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-400 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 border border-agent bg-agent px-3 py-1.5 font-mono text-[11px] font-semibold text-[#17102b] transition hover:bg-agent/90 disabled:opacity-50"
                 >
-                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                  {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
                   {draft.id ? "Save changes" : "Create agent"}
                 </button>
               </div>
             </div>
           ) : (
-            <div className="hidden flex-1 items-center justify-center p-8 text-center text-sm text-slate-500 md:flex">
+            <div className="hidden flex-1 items-center justify-center p-8 text-center font-mono text-xs text-slate-500 md:flex">
               Select an agent to edit, or create a new one.
             </div>
           )}

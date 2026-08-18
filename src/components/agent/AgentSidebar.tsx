@@ -61,7 +61,7 @@ export function AgentSidebar({
     <aside
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}
-      className="relative h-full transition-all duration-300 ease-in-out border-l border-white/10 bg-slate-950/80 backdrop-blur overflow-hidden"
+      className="relative h-full transition-all duration-200 ease-in-out border-l border-line bg-surface overflow-hidden"
       style={{
         width: open ? 360 : 48,
         minWidth: open ? 360 : 48,
@@ -73,7 +73,7 @@ export function AgentSidebar({
         <div className="flex h-full w-12 flex-col items-center gap-3 py-4">
           <button
             onClick={onToggle}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            className="rounded-sm p-2.5 text-slate-500 transition hover:bg-surface-soft hover:text-white"
             title="Open agent panel"
             aria-label="Open agent panel"
           >
@@ -89,7 +89,7 @@ export function AgentSidebar({
                   onSetTab(tab.id);
                   onToggle();
                 }}
-                className={`rounded-lg p-1.5 transition ${activeTab === tab.id ? "text-violet-300 bg-violet-400/10" : "text-slate-500 hover:text-slate-300"}`}
+                className={`rounded-sm p-2.5 transition ${activeTab === tab.id ? "text-agent bg-agent-dim/30" : "text-slate-600 hover:text-slate-300"}`}
                 title={tab.label}
                 aria-label={tab.label}
               >
@@ -102,10 +102,10 @@ export function AgentSidebar({
 
       {/* Expanded panel */}
       <div
-        className={`absolute inset-0 flex w-[360px] flex-col transition-opacity duration-300 ${open ? "opacity-100" : "opacity-0 pointer-events-none"}`}
+        className={`animate-panel-in absolute inset-0 flex w-[360px] flex-col transition-opacity duration-200 ${open ? "opacity-100" : "opacity-0 pointer-events-none"}`}
       >
         {/* Tabs + collapse button */}
-        <div className="flex items-center border-b border-white/10">
+        <div className="flex items-center border-b border-line">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -113,12 +113,12 @@ export function AgentSidebar({
               <button
                 key={tab.id}
                 onClick={() => onSetTab(tab.id)}
-                className={`relative flex flex-1 items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-medium transition ${isActive ? "text-violet-300" : "text-slate-500 hover:text-slate-300"}`}
+                className={`relative flex flex-1 items-center justify-center gap-1.5 px-3 py-2.5 font-mono text-[11px] font-medium transition ${isActive ? "text-agent" : "text-slate-500 hover:text-slate-300"}`}
               >
                 <Icon className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{tab.label}</span>
                 {isActive && (
-                  <span className="absolute bottom-0 left-2 right-2 h-0.5 rounded-t bg-violet-400" />
+                  <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-agent" />
                 )}
               </button>
             );
@@ -149,7 +149,7 @@ export function AgentSidebar({
       {/* Slide-in backdrop for mobile (only when open) */}
       {open && (
         <div
-          className="fixed inset-0 z-[-1] bg-slate-950/40 backdrop-blur-sm transition-opacity duration-300 lg:hidden"
+          className="fixed inset-0 z-[-1] bg-background/50 backdrop-blur-sm transition-opacity duration-200 lg:hidden"
           onClick={onToggle}
           style={{ opacity: open ? 1 : 0 }}
         />

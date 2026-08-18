@@ -44,38 +44,38 @@ export function AgentArtifactsPanel({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="border-b border-white/10 px-3 py-2 text-xs text-slate-400">
+      <div className="border-b border-line px-3 py-2 font-mono text-[11px] text-slate-500">
         {artifacts.length} artifact{artifacts.length !== 1 ? "s" : ""}
       </div>
 
       <div className="flex-1 overflow-y-auto p-3">
         {artifacts.length === 0 && (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-500">
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-600">
             <PackageOpen className="h-6 w-6" />
-            <p className="text-xs">No artifacts yet</p>
-            <p className="text-[10px]">Generated files will appear here</p>
+            <p className="font-mono text-xs">no artifacts yet</p>
+            <p className="font-mono text-[10px]">generated files will appear here</p>
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-2">
+        <div className="grid grid-cols-1 gap-1.5">
           {artifacts.map((artifact) => {
             const Icon = getIcon(artifact.kind);
             const downloadUrl = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(artifact.storagePath)}`;
             return (
               <div
                 key={artifact.id}
-                className="flex items-center gap-3 rounded-xl border border-white/10 bg-white/5 p-3 transition hover:bg-white/10"
+                className="flex items-center gap-3 border border-line bg-surface-soft/50 p-2.5 transition hover:bg-surface-soft"
               >
-                <Icon className={`h-8 w-8 shrink-0 ${getColor(artifact.kind)}`} />
+                <Icon className={`h-7 w-7 shrink-0 ${getColor(artifact.kind)}`} />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium text-slate-200" title={artifact.fileName}>
                     {artifact.fileName}
                   </div>
-                  <div className="text-[10px] text-slate-500">
+                  <div className="font-mono text-[10px] text-slate-500">
                     {formatSize(artifact.size)} • {artifact.kind}
                   </div>
                   {artifact.description && (
-                    <div className="mt-0.5 truncate text-[10px] text-slate-400">{artifact.description}</div>
+                    <div className="mt-0.5 truncate text-[10px] text-slate-500">{artifact.description}</div>
                   )}
                 </div>
                 <div className="flex items-center gap-1">
@@ -83,7 +83,7 @@ export function AgentArtifactsPanel({
                     href={downloadUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="rounded p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+                    className="rounded-sm p-1.5 text-slate-500 transition hover:bg-surface-raised hover:text-white"
                     title="Download"
                     aria-label={`Download ${artifact.fileName}`}
                   >
