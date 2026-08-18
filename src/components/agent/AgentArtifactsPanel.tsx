@@ -51,7 +51,7 @@ export function AgentArtifactsPanel({
       <div className="flex-1 overflow-y-auto p-3">
         {artifacts.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-slate-600">
-            <PackageOpen className="h-6 w-6" />
+            <PackageOpen className="mt-px h-6 w-6" />
             <p className="font-mono text-xs">no artifacts yet</p>
             <p className="font-mono text-[10px]">generated files will appear here</p>
           </div>
@@ -66,7 +66,7 @@ export function AgentArtifactsPanel({
                 key={artifact.id}
                 className="flex items-center gap-3 border border-line bg-surface-soft/50 p-2.5 transition hover:bg-surface-soft"
               >
-                <Icon className={`h-7 w-7 shrink-0 ${getColor(artifact.kind)}`} />
+                <Icon className={`mt-px h-7 w-7 shrink-0 ${getColor(artifact.kind)}`} />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium text-slate-200" title={artifact.fileName}>
                     {artifact.fileName}
@@ -87,7 +87,7 @@ export function AgentArtifactsPanel({
                     title="Download"
                     aria-label={`Download ${artifact.fileName}`}
                   >
-                    <Download className="h-4 w-4" />
+                    <Download className="mt-px h-4 w-4" />
                   </a>
                 </div>
               </div>

@@ -30,7 +30,7 @@ export function AgentPlanPanel({ plan, isExecuting }: { plan: { content: string;
     <div className="flex h-full flex-col overflow-hidden">
       <div className="flex items-center justify-between border-b border-line px-3 py-2">
         <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
-          <ListChecks className="h-3.5 w-3.5" />
+          <ListChecks className="mt-px h-3.5 w-3.5" />
           {totalCount > 0 ? `${doneCount}/${totalCount} steps` : "plan"}
         </div>
         {isExecuting && <Loader2 className="h-3 w-3 animate-spin text-agent" />}

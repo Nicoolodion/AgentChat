@@ -132,10 +132,10 @@ function StepDot({ step }: { step: TimelineStep }) {
   if (step.kind === "reasoning") {
     return (
       <span
-        className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-agent/40 bg-background"
+        className="absolute -left-[18px] top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center border border-agent/40 bg-background"
         aria-hidden
       >
-        <Brain className="h-2.5 w-2.5 text-agent" />
+        <Brain className="h-3.5 w-3.5 text-agent" />
       </span>
     );
   }
@@ -150,20 +150,20 @@ function StepDot({ step }: { step: TimelineStep }) {
     return (
       <span
         className={cn(
-          "absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-line bg-surface",
+          "absolute -left-[18px] top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center border border-line bg-surface",
         )}
         aria-hidden
       >
-        <span className={cn("h-1.5 w-1.5", dotCls)} />
+        <span className={cn("h-2 w-2", dotCls)} />
       </span>
     );
   }
   return (
     <span
-      className="absolute -left-[18px] top-2 inline-flex h-4 w-4 items-center justify-center border border-accent/40 bg-background"
+      className="absolute -left-[18px] top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center border border-accent/40 bg-background"
       aria-hidden
     >
-      <MessageSquareText className="h-2.5 w-2.5 text-accent" />
+      <MessageSquareText className="h-3.5 w-3.5 text-accent" />
     </span>
   );
 }
@@ -190,8 +190,8 @@ function ReasoningStep({ text }: { text: string }) {
         className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left font-mono text-[11px] font-medium text-agent hover:bg-agent-dim/10"
         aria-expanded={open}
       >
-        {open ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-        <Brain className="h-3 w-3 shrink-0" />
+        {open ? <ChevronDown className="mt-px h-3 w-3 shrink-0" /> : <ChevronRight className="mt-px h-3 w-3 shrink-0" />}
+        <Brain className="mt-px h-3 w-3 shrink-0" />
         <span className="truncate">{open ? "Reasoning" : preview}</span>
         <span className="ml-auto text-[10px] text-agent/60">{text.length} chars</span>
       </button>
@@ -267,8 +267,8 @@ function ToolStep({
         className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-soft"
         aria-expanded={open}
       >
-        {open ? <ChevronDown className="h-3 w-3 shrink-0 text-slate-500" /> : <ChevronRight className="h-3 w-3 shrink-0 text-slate-500" />}
-        <Wrench className="h-3.5 w-3.5 shrink-0 text-agent" />
+        {open ? <ChevronDown className="mt-px h-3 w-3 shrink-0 text-slate-500" /> : <ChevronRight className="mt-px h-3 w-3 shrink-0 text-slate-500" />}
+        <Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0 text-agent" />
         <span className="font-mono font-semibold text-agent">{call.toolName}</span>
         {label && (
           <span
@@ -281,19 +281,19 @@ function ToolStep({
         {!label && <span className="flex-1" />}
         {status === "running" && (
           <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-warn">
-            <Loader2 className="h-3 w-3 animate-spin" />
+            <Loader2 className="mt-px h-3 w-3 animate-spin" />
             running
           </span>
         )}
         {status === "success" && (
           <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-ok">
-            <Check className="h-3 w-3" />
+            <Check className="mt-px h-3 w-3" />
             {call.durationMs ? `${call.durationMs}ms` : "done"}
           </span>
         )}
         {status === "error" && (
           <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[10px] text-danger">
-            <AlertTriangle className="h-3 w-3" />
+            <AlertTriangle className="mt-px h-3 w-3" />
             failed
           </span>
         )}
@@ -303,7 +303,7 @@ function ToolStep({
         <div className="animate-rise-in border-t border-line px-2.5 py-2 text-[10px] text-slate-400">
           {outputs.length === 0 && status === "running" && (
             <div className="flex items-center gap-1.5 py-1 font-mono text-slate-500">
-              <Loader2 className="h-3 w-3 animate-spin" />
+              <Loader2 className="mt-px h-3 w-3 animate-spin" />
               <span>{isStreaming ? "Executing…" : "Waiting for output…"}</span>
             </div>
           )}
@@ -336,7 +336,7 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
     if (isStreaming) {
       return (
         <div className="flex items-center gap-1.5 py-1 text-slate-500">
-          <Loader2 className="h-3 w-3 animate-spin" />
+          <Loader2 className="mt-px h-3 w-3 animate-spin" />
           <span className="text-[11px]">Streaming response…</span>
         </div>
       );

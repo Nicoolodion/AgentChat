@@ -147,7 +147,7 @@ function UserBubble({
   return (
     <div className="animate-rise-in ml-auto max-w-[85%] border border-accent/30 bg-accent-dim/25 px-3.5 py-2.5">
       <div className="mb-1 flex items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-slate-400">
-        <Sparkles className="h-3 w-3 text-accent" />
+        <Sparkles className="mt-px h-3 w-3 text-accent" />
         <span className="text-slate-300">you</span>
         <span className="text-slate-600">{prettyDate(message.createdAt)}</span>
         <button
@@ -169,7 +169,7 @@ function UserBubble({
                 onClick={() => onAttachmentPreview(a)}
                 className="group flex items-center gap-2 overflow-hidden border border-line bg-surface-soft px-2.5 py-1.5 text-left transition hover:border-accent/50 hover:bg-surface-raised"
               >
-                <Icon className="h-3.5 w-3.5 text-accent" />
+                <Icon className="mt-px h-3.5 w-3.5 text-accent" />
                 <div className="min-w-0">
                   <div className="truncate text-[11px] font-medium text-slate-100" title={a.fileName}>
                     {a.fileName}
@@ -301,18 +301,18 @@ function AssistantBubble({
   return (
     <div className="animate-rise-in max-w-[92%] border border-line bg-surface px-3.5 py-2.5">
       <div className="mb-2 flex items-center gap-2 font-mono text-[10px] uppercase tracking-wide text-slate-400">
-        <Bot className="h-3 w-3 text-accent" />
+        <Bot className="mt-px h-3 w-3 text-accent" />
         <span className="text-slate-300">assistant</span>
         <span className="text-slate-600">{prettyDate(message.createdAt)}</span>
         {message.ttftMs && (
           <span className="flex items-center gap-1 text-[9px] font-medium text-ok">
-            <Zap className="h-2.5 w-2.5" />
+            <Zap className="mt-px h-2.5 w-2.5" />
             {formatTTFT(message.ttftMs)} ttft
           </span>
         )}
         {message.avgTokensPerSecond && (
           <span className="flex items-center gap-1 text-[9px] font-medium text-warn">
-            <Activity className="h-2.5 w-2.5" />
+            <Activity className="mt-px h-2.5 w-2.5" />
             {formatTokensPerSecond(message.avgTokensPerSecond)}
           </span>
         )}
@@ -382,7 +382,7 @@ function AssistantBubble({
               className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-dim/25 px-2 py-1 font-mono text-[10px] text-accent transition hover:bg-accent-dim/40 hover:text-accent"
               title="Continue generating (output was truncated)"
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="mt-px h-3 w-3" />
               Continue
             </button>
           )}
@@ -393,7 +393,7 @@ function AssistantBubble({
               className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 font-mono text-[10px] text-slate-400 transition hover:border-line-strong hover:text-white"
               title="Regenerate response"
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="mt-px h-3 w-3" />
               Reroll
             </button>
           )}
@@ -1285,7 +1285,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     return (
       <div className="flex h-screen items-center justify-center bg-background">
         <div className="flex items-center gap-2.5 border border-line bg-surface px-4 py-2.5 font-mono text-xs text-slate-300">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+          <Loader2 className="mt-px h-3.5 w-3.5 animate-spin text-accent" />
           booting workspace
         </div>
       </div>
@@ -1297,7 +1297,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       {dropOverlayActive && (
         <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-background/70 backdrop-blur-sm">
           <div className="flex items-center gap-2 border border-line-strong bg-surface px-4 py-2.5 font-mono text-xs text-accent">
-            <Upload className="h-3.5 w-3.5" /> drop files to attach
+            <Upload className="mt-px h-3.5 w-3.5" /> drop files to attach
           </div>
         </div>
       )}
@@ -1333,7 +1333,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 }}
                 className="inline-flex items-center gap-1.5 border border-line-strong bg-surface-raised px-2.5 py-1.5 text-xs font-medium text-slate-100 transition hover:border-accent/50 hover:text-accent"
               >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
+                <MessageSquarePlus className="mt-px h-3.5 w-3.5" />
                 New
               </a>
               <button
@@ -1341,13 +1341,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 aria-label="Close sidebar"
                 className="xl:hidden rounded border border-line p-1.5 text-slate-400 hover:bg-surface-soft"
               >
-                <X className="h-4 w-4" />
+                <X className="mt-px h-4 w-4" />
               </button>
             </div>
           </div>
 
           <div className="mb-4 flex items-center gap-2 border-y border-line bg-surface-soft/60 px-4 py-2 font-mono text-[11px] text-slate-400">
-            <KeyRound className="h-3.5 w-3.5 text-slate-500" />
+            <KeyRound className="mt-px h-3.5 w-3.5 text-slate-500" />
             <span className="truncate">{me?.user?.username ?? "anonymous"}</span>
           </div>
 
@@ -1429,7 +1429,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                         aria-label={`Rename ${c.title}`}
                         title="Rename"
                       >
-                        <Pencil className="h-3 w-3" />
+                        <Pencil className="mt-px h-3 w-3" />
                       </button>
                     </div>
                   )}
@@ -1458,7 +1458,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                       className="shrink-0 rounded-sm p-1 text-slate-500 transition hover:bg-surface-raised hover:text-danger focus-visible:bg-surface-raised"
                       aria-label={`Delete ${c.title}`}
                     >
-                      <Trash2 className="h-3.5 w-3.5 text-danger" />
+                      <Trash2 className="mt-px h-3.5 w-3.5 text-danger" />
                     </button>
                   )}
                 </div>
@@ -1496,7 +1496,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 onClick={() => setMobileSidebarOpen(true)}
                 className="inline-flex items-center justify-center rounded-sm border border-line bg-surface p-1.5 text-slate-400 hover:text-slate-200 xl:hidden"
               >
-                <Menu className="h-4 w-4" />
+                <Menu className="mt-px h-4 w-4" />
               </button>
               <div className="relative" ref={modelDropdownRef}>
                 <button
@@ -1524,13 +1524,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 >
                   {activeCustomAgent ? (
                     <span className="flex min-w-0 items-center gap-1.5">
-                      <Cpu className="h-3.5 w-3.5 shrink-0 text-agent" />
+                      <Cpu className="mt-px h-3.5 w-3.5 shrink-0 text-agent" />
                       <span className="truncate font-medium text-agent">{activeCustomAgent.name}</span>
                     </span>
                   ) : (
                     <span className="truncate font-mono text-[11px] text-slate-200">{activeModelDisplay ?? "Select model"}</span>
                   )}
-                  <ChevronRight className="ml-auto h-3 w-3 shrink-0 rotate-90 text-slate-500" />
+                  <ChevronRight className="ml-auto mt-px h-3 w-3 shrink-0 rotate-90 text-slate-500" />
                 </button>
                 {modelDropdownOpen && (
                   <div
@@ -1580,7 +1580,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                                   : "border-transparent hover:bg-surface-soft",
                               )}
                             >
-                              <Cpu className="h-3.5 w-3.5 shrink-0 text-agent" />
+                <Cpu className="mt-px h-3.5 w-3.5 shrink-0 text-agent" />
                               <div className="min-w-0 flex-1">
                                 <div className="truncate text-xs text-white">{a.name}</div>
                                 <div className="truncate font-mono text-[10px] text-slate-500">{a.model}</div>
@@ -1716,14 +1716,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   agent.isAgentMode && "cursor-not-allowed opacity-60",
                 )}
               >
-                {webSearchActive ? <Globe className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
+                {webSearchActive ? <Globe className="mt-px h-3.5 w-3.5" /> : <Search className="mt-px h-3.5 w-3.5" />}
                 <span className="hidden sm:inline">Web Search</span>
-                {agent.isAgentMode && <Lock className="h-3 w-3 opacity-70" />}
+                {agent.isAgentMode && <Lock className="mt-px h-3 w-3 opacity-70" />}
               </button>
 
               {activeModelInfo?.supportsReasoningEffort && (
                 <label className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300" title="Reasoning effort (optional — leave on Auto for the provider's default)">
-                  <Brain className="h-3.5 w-3.5 text-slate-500" />
+                  <Brain className="mt-px h-3.5 w-3.5 text-slate-500" />
                   <span className="hidden font-mono text-[10px] uppercase tracking-wide text-slate-500 lg:inline">Effort</span>
                   <select
                     value={reasoningEffort}
@@ -1755,7 +1755,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   aria-label="Open agent panel"
                   title="Open agent panel"
                 >
-                  <Cpu className="h-4 w-4" />
+                  <Cpu className="mt-px h-4 w-4" />
                 </button>
               )}
               <button
@@ -1763,7 +1763,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
                 title="Manage custom agents"
               >
-                <Users className="h-3.5 w-3.5" />
+                <Users className="mt-px h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Agents</span>
               </button>
               <div className="hidden h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[10px] text-slate-500 md:inline-flex">
@@ -1774,21 +1774,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 className="inline-flex h-8 items-center justify-center border border-line bg-surface px-2.5 text-slate-400 transition hover:border-line-strong hover:text-white"
                 title="Export chat as JSON"
               >
-                <Download className="h-3.5 w-3.5" />
+                <Download className="mt-px h-3.5 w-3.5" />
               </button>
               <a
                 href="/admin"
                 className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
                 title="Persona dashboard"
               >
-                <Sparkles className="h-3.5 w-3.5" />
+                <Sparkles className="mt-px h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Personas</span>
               </a>
               <button
                 onClick={() => void logout()}
                 className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-400 transition hover:border-danger/50 hover:text-danger"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="mt-px h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Logout</span>
               </button>
             </div>
@@ -1853,7 +1853,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 className="absolute bottom-20 right-6 z-10 border border-line-strong bg-surface p-1.5 text-slate-300 shadow-lg shadow-black/30 transition hover:border-accent/50 hover:text-accent"
                 aria-label="Scroll to bottom"
               >
-                <ChevronRight className="h-4 w-4 rotate-90" />
+                <ChevronRight className="mt-px h-4 w-4 rotate-90" />
               </button>
             )}
 
@@ -1960,7 +1960,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     }
                     className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 text-[11px] text-slate-300 transition hover:border-line-strong hover:text-white disabled:opacity-50"
                   >
-                    {uploadingAttachments ? <Loader2 className="h-3 w-3 animate-spin" /> : <Paperclip className="h-3 w-3" />}
+                    {uploadingAttachments ? <Loader2 className="mt-px h-3 w-3 animate-spin" /> : <Paperclip className="mt-px h-3 w-3" />}
                     Attach
                   </button>
                   <span className="hidden sm:inline">
@@ -1986,19 +1986,19 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     {stream.sending || agent.isExecuting ? (
                       agent.isAgentMode ? (
                         <>
-                          <Square className="h-3 w-3 fill-current" />
-                          Stop Agent
-                        </>
-                      ) : (
-                        <>
-                          <Square className="h-3 w-3 fill-current" />
+                      <Square className="mt-px h-3 w-3 fill-current" />
+                      Run Agent
+                    </>
+                  ) : (
+                    <>
+                      <Square className="mt-px h-3 w-3 fill-current" />
                           Stop
                         </>
                       )
                     ) : agent.isAgentMode ? (
-                      <Bot className="h-3.5 w-3.5" />
+                      <Bot className="mt-px h-3.5 w-3.5" />
                     ) : (
-                      <CornerDownLeft className="h-3.5 w-3.5" />
+                      <CornerDownLeft className="mt-px h-3.5 w-3.5" />
                     )}
                     {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
                   </button>
@@ -2012,7 +2012,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                       title="Finish the current tool, then stop"
                       aria-label="Stop after current tool"
                     >
-                      <Square className="h-3 w-3 fill-current" />
+                      <Square className="mt-px h-3 w-3 fill-current" />
                       <span className="hidden sm:inline">Stop after tool</span>
                     </button>
                   )}
@@ -2078,7 +2078,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 className="rounded-sm border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
                 aria-label="Close agent panel"
               >
-                <X className="h-4 w-4" />
+                <X className="mt-px h-4 w-4" />
               </button>
             </div>
             <div className="h-[calc(100%-41px)]">
@@ -2207,7 +2207,7 @@ function FilePreviewDialog({
               download
               className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-2.5 py-1 font-mono text-[11px] text-accent transition hover:bg-accent-dim/40"
             >
-              <Download className="mr-1.5 h-3 w-3" />
+              <Download className="mr-1.5 mt-px h-3 w-3" />
               Download
             </a>
             <button
@@ -2215,7 +2215,7 @@ function FilePreviewDialog({
               onClick={onClose}
               className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
             >
-              <X className="h-4 w-4" />
+              <X className="mt-px h-4 w-4" />
             </button>
           </div>
         </div>
@@ -2227,7 +2227,7 @@ function FilePreviewDialog({
           ) : isText || isMarkdown ? (
             loading ? (
               <div className="flex justify-center py-8">
-                <Loader2 className="h-5 w-5 animate-spin text-slate-600" />
+                <Loader2 className="mt-px h-5 w-5 animate-spin text-slate-600" />
               </div>
             ) : (
               <div className="text-sm leading-relaxed text-slate-200">
@@ -2289,14 +2289,14 @@ function FilePreviewDialog({
             </div>
           ) : (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
-              <File className="h-10 w-10 text-accent" />
+              <File className="mt-px h-10 w-10 text-accent" />
               <p className="max-w-lg text-sm text-slate-400">This file type cannot be previewed inline.</p>
               <a
                 href={downloadUrl}
                 download
                 className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40"
               >
-                <Download className="mr-1.5 h-4 w-4" />
+                <Download className="mr-1.5 mt-px h-4 w-4" />
                 Download
               </a>
             </div>
@@ -2353,7 +2353,7 @@ function AttachmentPreviewDialog({
             onClick={onClose}
             className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
           >
-            <X className="h-4 w-4" />
+            <X className="mt-px h-4 w-4" />
           </button>
         </div>
         <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
@@ -2363,15 +2363,15 @@ function AttachmentPreviewDialog({
             <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={attachment.fileName} />
           ) : (
             <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
-              <File className="h-10 w-10 text-accent" />
-              <p className="max-w-lg text-sm text-slate-400">This file type cannot be previewed inline.</p>
-              <a
-                href={url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40"
-              >
-                Open file
+            <File className="mt-px h-10 w-10 text-accent" />
+            <p className="max-w-lg text-sm text-slate-400">This file type cannot be previewed inline.</p>
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center border border-accent/50 bg-accent-dim/25 px-3 py-1.5 font-mono text-xs text-accent transition hover:bg-accent-dim/40"
+            >
+              Open file
               </a>
             </div>
           )}
@@ -2598,7 +2598,7 @@ function CustomAgentsModal({
             className="border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
             aria-label="Close"
           >
-            <X className="h-4 w-4" />
+            <X className="mt-px h-4 w-4" />
           </button>
         </div>
 
@@ -2609,7 +2609,7 @@ function CustomAgentsModal({
               onClick={() => { setError(null); setDraft(emptyDraft(defaultModelId || models[0]?.id || "")); }}
               className="mb-2 flex w-full items-center justify-center gap-1.5 border border-agent/40 bg-agent-dim/25 px-3 py-2 text-xs font-medium text-agent transition hover:bg-agent-dim/40"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="mt-px h-3.5 w-3.5" />
               New agent
             </button>
             {agents.length === 0 && (

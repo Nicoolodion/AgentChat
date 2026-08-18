@@ -217,11 +217,11 @@ export function AgentFileExplorer({
               )}
               title={showHidden ? "Hide internal files" : "Show internal files (Advanced)"}
             >
-              {showHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              {(showHidden ? <Eye className="mt-px h-3.5 w-3.5" /> : <EyeOff className="mt-px h-3.5 w-3.5" />)}
             </button>
           )}
           <label className="cursor-pointer rounded-sm p-1 text-slate-500 transition hover:bg-surface-soft hover:text-white">
-            <Upload className="h-3.5 w-3.5" />
+            <Upload className="mt-px h-3.5 w-3.5" />
             <input type="file" multiple className="hidden" onChange={handleUpload} />
           </label>
         </div>
@@ -298,7 +298,7 @@ export function AgentFileExplorer({
                     title="Preview"
                     aria-label={`Preview ${file.name}`}
                   >
-                    <Eye className="h-3.5 w-3.5" />
+                    <Eye className="mt-px h-3.5 w-3.5" />
                   </button>
                 )}
                 <a
@@ -310,7 +310,7 @@ export function AgentFileExplorer({
                   title="Download"
                   aria-label={`Download ${file.name}`}
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Download className="mt-px h-3.5 w-3.5" />
                 </a>
               </div>
 

@@ -83,7 +83,7 @@ export function AgentSidebar({
             title="Open agent panel"
             aria-label="Open agent panel"
           >
-            <ChevronLeft className="h-4 w-4" />
+            <ChevronLeft className="mt-px h-4 w-4" />
           </button>
 
           {tabs.map((tab) => {
@@ -99,7 +99,7 @@ export function AgentSidebar({
                 title={tab.label}
                 aria-label={tab.label}
               >
-                <Icon className="h-4 w-4" />
+                <Icon className="mt-px h-4 w-4" />
               </button>
             );
           })}
@@ -121,7 +121,7 @@ export function AgentSidebar({
                 onClick={() => onSetTab(tab.id)}
                 className={`relative flex flex-1 items-center justify-center gap-1.5 px-3 py-2.5 font-mono text-[11px] font-medium transition ${isActive ? "text-agent" : "text-slate-500 hover:text-slate-300"}`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="mt-px h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{tab.label}</span>
                 {isActive && (
                   <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-agent" />
@@ -135,7 +135,7 @@ export function AgentSidebar({
             title="Minimize panel"
             aria-label="Minimize panel"
           >
-            <ChevronRight className="h-4 w-4" />
+            <ChevronRight className="mt-px h-4 w-4" />
           </button>
         </div>
 

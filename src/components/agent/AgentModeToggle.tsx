@@ -28,11 +28,11 @@ export function AgentModeToggle({
       }`}
     >
       {isInitializing ? (
-        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        <Loader2 className="mt-px h-3.5 w-3.5 animate-spin" />
       ) : locked ? (
-        <Lock className="h-3 w-3" />
+        <Lock className="mt-px h-3 w-3" />
       ) : (
-        <Bot className="h-3.5 w-3.5" />
+        <Bot className="mt-px h-3.5 w-3.5" />
       )}
       <span className="hidden sm:inline">{locked ? "Agent Locked" : "Agent"}</span>
     </button>

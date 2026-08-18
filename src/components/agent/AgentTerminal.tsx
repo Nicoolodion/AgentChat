@@ -268,18 +268,18 @@ export function AgentTerminal({
                   {group.done ? (
                     ok ? (
                       <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-ok">
-                        <Check className="h-3 w-3" />
+                        <Check className="mt-px h-3 w-3" />
                         {group.done.durationMs}ms
                       </span>
                     ) : (
                       <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-danger">
-                        <X className="h-3 w-3" />
+                        <X className="mt-px h-3 w-3" />
                         FAIL
                       </span>
                     )
                   ) : (
                     <span className="ml-auto flex items-center gap-1 font-mono text-[10px] text-warn">
-                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <Loader2 className="mt-px h-3 w-3 animate-spin" />
                       running
                     </span>
                   )}
