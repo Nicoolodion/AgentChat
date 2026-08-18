@@ -33,6 +33,9 @@ import { createRoom } from "./client";
 
 export type Persona = {
   id: string;
+  /** The chatinterface account that owns this persona. Personas are scoped per
+   *  account: only the owner may list/edit/chat/delete them. */
+  userId: string;
   name: string;
   normalized: string;
   roomId: string | null;
@@ -104,21 +107,72 @@ export async function writePersonaPersonality(normalized: string, content: strin
 
 // ── CRUD ──────────────────────────────────────────────────────────────────
 
-export async function listPersonas(): Promise<Persona[]> {
-  const store = await loadStore();
-  return [...store.personas].sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+/**
+ * Backfill `userId` on persona rows created before account scoping existed.
+ * Those rows were all created by the Matrix owner's chatinterface account, so
+ * they are attributed to it. Best-effort: if the owner cannot be resolved the
+ * rows are left orphaned (not surfaced to any account) to avoid leaking them.
+ */
+async function backfillOwner(store: PersonaStore): Promise<PersonaStore> {
+  if (store.personas.every((p) => typeof p.userId === "string" && p.userId.length > 0)) {
+    return store;
+  }
+  const { resolveOwner } = await import("./modes");
+  let ownerId: string | null = null;
+  try {
+    ownerId = (await resolveOwner()).userId;
+  } catch (err) {
+    console.warn("[Persona] Could not backfill legacy persona owners:", (err as Error).message);
+    return store;
+  }
+  const dirty = store.personas.some((p) => typeof p.userId !== "string" || p.userId.length === 0);
+  if (!dirty) return store;
+  const migrated: Persona[] = store.personas.map((p) =>
+    typeof p.userId === "string" && p.userId.length > 0 ? p : { ...p, userId: ownerId! },
+  );
+  const migratedStore = { ...store, personas: migrated };
+  await withLock(PERSONAS_FILE, async () => {
+    const fresh = await loadStore();
+    fresh.personas = fresh.personas.map((p) =>
+      typeof p.userId === "string" && p.userId.length > 0 ? p : { ...p, userId: ownerId! },
+    );
+    await saveStore(fresh);
+  });
+  return migratedStore;
 }
 
-export async function getPersona(id: string): Promise<Persona | null> {
-  const store = await loadStore();
-  return store.personas.find((p) => p.id === id) ?? null;
+/**
+ * List personas owned by `userId`. Pass `userId` as null/undefined only from
+ * system-internal maintenance code (e.g. the bot startup fixup) that needs the
+ * whole registry regardless of account.
+ */
+export async function listPersonas(userId?: string | null): Promise<Persona[]> {
+  let store = await loadStore();
+  if (userId) store = await backfillOwner(store);
+  const list = userId
+    ? store.personas.filter((p) => p.userId === userId)
+    : store.personas;
+  return [...list].sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
 }
 
+/** Account-scoped lookup for the web/admin API. Returns null for another
+ *  account's persona so cross-account access is denied. */
+export async function getPersona(userId: string, id: string): Promise<Persona | null> {
+  let store = await loadStore();
+  if (userId) store = await backfillOwner(store);
+  const persona = store.personas.find((p) => p.id === id);
+  if (!persona || persona.userId !== userId) return null;
+  return persona;
+}
+
+/** Internal (runtime) lookup by agent session — used by persona memory tools.
+ *  Not account-scoped: sessions are bound to the Matrix owner's runs. */
 export async function getPersonaBySession(sessionId: string): Promise<Persona | null> {
   const store = await loadStore();
   return store.personas.find((p) => p.agentSessionId === sessionId) ?? null;
 }
 
+/** Internal (runtime) lookup by Matrix room. Not account-scoped (see above). */
 export async function getPersonaByRoom(roomId: string): Promise<Persona | null> {
   const store = await loadStore();
   return store.personas.find((p) => p.roomId === roomId) ?? null;
@@ -128,6 +182,8 @@ export type CreatePersonaInput = {
   name: string;
   personality: string;
   model?: string;
+  /** The chatinterface account that owns this persona (from resolveAuthContext). */
+  userId: string;
 };
 
 const DEFAULT_PERSONALITY = `# Persona
@@ -163,6 +219,7 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   const id = `persona-${randomBytes(6).toString("hex")}`;
   const now = new Date().toISOString();
   const model = normalizeDefaultModel(input.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  const ownerUserId = input.userId || owner.userId;
 
   // Ensure unique normalized name.
   const store = await loadStore();
@@ -213,6 +270,7 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
 
   const persona: Persona = {
     id,
+    userId: ownerUserId,
     name: input.name.trim().slice(0, 80),
     normalized: finalNormalized,
     roomId,
@@ -232,11 +290,11 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   return persona;
 }
 
-export async function updatePersonaModel(id: string, model: string): Promise<boolean> {
+export async function updatePersonaModel(userId: string, id: string, model: string): Promise<boolean> {
   return withLock(PERSONAS_FILE, async () => {
     const store = await loadStore();
     const persona = store.personas.find((p) => p.id === id);
-    if (!persona) return false;
+    if (!persona || persona.userId !== userId) return false;
     persona.model = model;
     await saveStore(store);
     // Also update the chat's model so existing runs pick it up.
@@ -249,12 +307,12 @@ export async function updatePersonaModel(id: string, model: string): Promise<boo
   });
 }
 
-export async function updatePersona(id: string, updates: { name?: string; model?: string }): Promise<Persona | null> {
+export async function updatePersona(userId: string, id: string, updates: { name?: string; model?: string }): Promise<Persona | null> {
   const { prisma } = await import("@/lib/prisma");
   await withLock(PERSONAS_FILE, async () => {
     const store = await loadStore();
     const persona = store.personas.find((p) => p.id === id);
-    if (!persona) return;
+    if (!persona || persona.userId !== userId) return;
     if (updates.name) persona.name = updates.name.trim().slice(0, 80);
     if (updates.model) persona.model = updates.model;
     await saveStore(store);
@@ -265,14 +323,14 @@ export async function updatePersona(id: string, updates: { name?: string; model?
       }).catch(() => undefined);
     }
   });
-  return getPersona(id);
+  return getPersona(userId, id);
 }
 
-export async function deletePersona(id: string): Promise<boolean> {
+export async function deletePersona(userId: string, id: string): Promise<boolean> {
   return withLock(PERSONAS_FILE, async () => {
     const store = await loadStore();
     const persona = store.personas.find((p) => p.id === id);
-    if (!persona) return false;
+    if (!persona || persona.userId !== userId) return false;
     store.personas = store.personas.filter((p) => p.id !== id);
     await saveStore(store);
     // Memory directory is left in place (operator can clean up manually).

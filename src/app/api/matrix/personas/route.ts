@@ -17,7 +17,7 @@ export async function GET(request: Request) {
   const auth = await resolveAuthContext(request);
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const personas = await listPersonas();
+  const personas = await listPersonas(auth.userId);
   return NextResponse.json({ personas });
 }
 
@@ -43,6 +43,7 @@ export async function POST(request: Request) {
       name: parsed.data.name,
       personality: parsed.data.personality ?? "",
       model: parsed.data.model,
+      userId: auth.userId,
     });
     // Trigger the first run ("Introduce yourself") asynchronously so the
     // HTTP response returns immediately. The run posts to the Matrix room

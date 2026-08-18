@@ -28,7 +28,7 @@ export async function PATCH(
   const parsed = patchSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Invalid body" }, { status: 400 });
 
-  const persona = await updatePersona(id, parsed.data);
+  const persona = await updatePersona(auth.userId, id, parsed.data);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
   return NextResponse.json({ persona });
 }
@@ -43,7 +43,7 @@ export async function DELETE(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const ok = await deletePersona(id);
+  const ok = await deletePersona(auth.userId, id);
   if (!ok) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
   return NextResponse.json({ ok: true });
 }

@@ -41,7 +41,7 @@ export async function POST(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const parsed = schema.safeParse(await request.json().catch(() => null));

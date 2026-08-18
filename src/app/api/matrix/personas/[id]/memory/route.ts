@@ -30,7 +30,7 @@ export async function GET(
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const sp = new URL(request.url).searchParams;
@@ -73,7 +73,7 @@ export async function POST(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const parsed = writeSchema.safeParse(await request.json().catch(() => null));
@@ -97,7 +97,7 @@ export async function DELETE(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const sp = new URL(request.url).searchParams;

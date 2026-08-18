@@ -17,7 +17,7 @@ export async function GET(request: Request) {
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const configured = isConfigured();
-  const personas = configured ? await listPersonas() : [];
+  const personas = configured ? await listPersonas(auth.userId) : [];
   const tasks = configured ? await listTasks() : [];
 
   return NextResponse.json({

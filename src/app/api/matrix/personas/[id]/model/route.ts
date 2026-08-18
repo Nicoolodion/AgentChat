@@ -18,12 +18,12 @@ export async function PUT(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Invalid body" }, { status: 400 });
 
-  await updatePersonaModel(id, parsed.data.model);
+  await updatePersonaModel(auth.userId, id, parsed.data.model);
   return NextResponse.json({ ok: true });
 }

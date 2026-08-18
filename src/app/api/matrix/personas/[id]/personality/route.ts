@@ -18,7 +18,7 @@ export async function GET(
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   return NextResponse.json({ content: await readPersonaPersonality(persona.normalized) });
@@ -36,7 +36,7 @@ export async function PUT(
   if (csrfError) return csrfError;
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const parsed = schema.safeParse(await request.json().catch(() => null));

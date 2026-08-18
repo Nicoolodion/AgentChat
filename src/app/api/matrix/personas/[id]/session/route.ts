@@ -15,7 +15,7 @@ export async function GET(
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  const persona = await getPersona(id);
+  const persona = await getPersona(auth.userId, id);
   if (!persona) return NextResponse.json({ error: "Persona not found" }, { status: 404 });
 
   const owner = await resolveOwner();
