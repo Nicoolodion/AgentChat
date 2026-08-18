@@ -425,84 +425,6 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
-type TodoItem = { checked: boolean; text: string };
-
-/** Parse the `temp/todo.md` checklist format (`N. [ ] item` / `N. [x] item`).
- *  Non-checklist lines are ignored as index targets. Tolerant of `[X]` and
- *  leading whitespace so edits from other tools still parse. */
-export function parseTodoItems(content: string): TodoItem[] {
-  const items: TodoItem[] = [];
-  for (const line of content.split(/\r?\n/)) {
-    const m = line.match(/^\s*\d+\.\s+\[([ xX])\]\s+(.*)$/);
-    if (m) items.push({ checked: m[1] !== " ", text: m[2].trimEnd() });
-  }
-  return items;
-}
-
-/** Render items back to the canonical renumbered checklist. */
-export function renderTodoItems(items: TodoItem[]): string {
-  return items.map((it, i) => `${i + 1}. [${it.checked ? "x" : " "}] ${it.text}`).join("\n");
-}
-
-export type TodoUpdateOps = {
-  mark_done?: number[];
-  mark_pending?: number[];
-  add?: string[];
-  remove?: number[];
-};
-
-export type TodoUpdateResult = {
-  items: TodoItem[];
-  removed: number;
-  added: number;
-  ignored: number;
-};
-
-/** Apply todo_update operations to the existing item list. Pure/immutable:
- *  returns the new list and counts without touching the filesystem. All index
- *  ops reference the list as it existed BEFORE this call. */
-export function applyTodoUpdate(items: TodoItem[], ops: TodoUpdateOps): TodoUpdateResult {
-  const indexSet = (arr: unknown): Set<number> => {
-    const set = new Set<number>();
-    if (Array.isArray(arr)) {
-      for (const n of arr) {
-        if (typeof n === "number" && Number.isFinite(n)) {
-          const idx = Math.trunc(n);
-          if (idx >= 1) set.add(idx);
-        }
-      }
-    }
-    return set;
-  };
-  const doneSet = indexSet(ops.mark_done);
-  const pendingSet = indexSet(ops.mark_pending);
-  const removeSet = indexSet(ops.remove);
-  const addItems = (Array.isArray(ops.add) ? ops.add : [])
-    .map((s) => String(s))
-    .filter((s) => s.length > 0);
-
-  let ignored = 0;
-  for (const idx of new Set([...doneSet, ...pendingSet, ...removeSet])) {
-    if (idx > items.length) ignored++;
-  }
-
-  const flagged = items.map((it, i) => {
-    const idx = i + 1;
-    let checked = it.checked;
-    if (doneSet.has(idx)) checked = true;
-    else if (pendingSet.has(idx)) checked = false;
-    return { checked, text: it.text, remove: removeSet.has(idx) };
-  });
-  const removed = flagged.filter((it) => it.remove).length;
-
-  const finalItems: TodoItem[] = flagged
-    .filter((it) => !it.remove)
-    .map((it) => ({ checked: it.checked, text: it.text }));
-  for (const text of addItems) finalItems.push({ checked: false, text });
-
-  return { items: finalItems, removed, added: addItems.length, ignored };
-}
-
 /** Rough token estimate (~4 chars/token) used for context-budget checks. */
 function estimateTokens(messages: ChatCompletionMessageParam[]): number {
   let chars = 0;
@@ -3157,52 +3079,6 @@ print(json.dumps(out))
         include_full_audio: includeFullAudio,
       };
       return { ok: allOk, result, stdout: stdoutParts.join("\n\n") };
-    }
-    // ── Todo Tools ──────────────────────────────────────────────────────────
-    case "todo_create": {
-      const items = Array.isArray(args.items) ? args.items : [];
-      const todoContent = items.map((item: unknown, i: number) => `${i + 1}. [ ] ${String(item)}`).join("\n");
-      await sandboxFileWrite(sessionId, "temp/todo.md", todoContent, "utf8");
-      return { ok: true, result: { items }, stdout: `Created todo list with ${items.length} items` };
-    }
-    case "todo_read": {
-      try {
-        const res = await sandboxFileRead(sessionId, "temp/todo.md", "utf8");
-        return { ok: true, result: { content: res.content }, stdout: res.content };
-      } catch {
-        return { ok: true, result: { content: "" }, stdout: "No todo list found." };
-      }
-    }
-    case "todo_update": {
-      let content = "";
-      try {
-        const res = await sandboxFileRead(sessionId, "temp/todo.md", "utf8");
-        content = res.content;
-      } catch {
-        // No list yet — start from empty. The model may still be adding items.
-      }
-      const updated = applyTodoUpdate(parseTodoItems(content), {
-        mark_done: args.mark_done as number[] | undefined,
-        mark_pending: args.mark_pending as number[] | undefined,
-        add: args.add as string[] | undefined,
-        remove: args.remove as number[] | undefined,
-      });
-      const newContent = renderTodoItems(updated.items);
-      await sandboxFileWrite(sessionId, "temp/todo.md", newContent, "utf8");
-
-      const doneCount = updated.items.filter((it) => it.checked).length;
-      const parts = [
-        `Updated todo list: ${updated.items.length} item(s), ${doneCount} done`,
-        `${updated.removed} removed`,
-        `${updated.added} added`,
-      ];
-      if (updated.ignored > 0) parts.push(`${updated.ignored} index(es) out of range ignored`);
-      const summary = `${parts.join(", ")}.`;
-      return {
-        ok: true,
-        result: { items: updated.items, removed: updated.removed, added: updated.added, ignored: updated.ignored },
-        stdout: `${summary}\n${newContent}`,
-      };
     }
     // ── Persistent scratchpad notes (temp/notes.md) ──────────────────────────
     // The agent's long-term memory across turns and runs within a chat. The

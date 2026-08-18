@@ -435,63 +435,6 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
-      name: "todo_create",
-      description: "Create a NEW todo list in the workspace for tracking progress, replacing any existing list. Only use this for the first plan or to fully restart. To modify an existing list (check off items, add/remove), use todo_update instead.",
-      parameters: {
-        type: "object",
-        properties: {
-          items: { type: "array", items: { type: "string" }, description: "List of todo items" },
-        },
-        required: ["items"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "todo_read",
-      description: "Read the current todo list from the workspace.",
-      parameters: {
-        type: "object",
-        properties: {},
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "todo_update",
-      description: "Update the todo list incrementally without rewriting it from scratch. Check off items as you complete them, reopen items, append new items, or remove items — all by 1-based index as shown by todo_read. Indices refer to the CURRENT list order before this call is applied; operations are applied in the order: mark_done, mark_pending, add, remove. Use this instead of todo_create whenever a list already exists. Returns the full updated list.",
-      parameters: {
-        type: "object",
-        properties: {
-          mark_done: {
-            type: "array",
-            items: { type: "number" },
-            description: "1-based indices of items to mark complete ([x]).",
-          },
-          mark_pending: {
-            type: "array",
-            items: { type: "number" },
-            description: "1-based indices of items to reopen / mark incomplete ([ ]).",
-          },
-          add: {
-            type: "array",
-            items: { type: "string" },
-            description: "New item strings to append to the end of the list.",
-          },
-          remove: {
-            type: "array",
-            items: { type: "number" },
-            description: "1-based indices of items to delete from the list.",
-          },
-        },
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
       name: "notes_read",
       description: "Read the persistent scratchpad notes (temp/notes.md) for this session. Use it to recall context from earlier in the conversation or across runs — project goals, key decisions, file paths, preferences. Returns the full note content (or an empty note if none exists yet).",
       parameters: {
@@ -806,12 +749,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - audio_analyze(input_path, model?, language?, beam_size?, vad_filter?) — transcribe speech from an audio OR video file via the local faster-whisper engine (int8/CPU). Returns the full transcript + timestamped segments + detected language + duration. Use when you only need the spoken content (no visuals). model: small (default/good balance) → medium (best ordinary quality, slower) → tiny/base (faster, less accurate) → large-v3 (highest, heavy). If the engine is down the tool description shows a DEACTIVATED banner — no speech-to-text fallback exists, tell the user.
 - video_analyze(paths, analysis_prompt?, processed_fps?, include_full_audio?, images_per_call?, detail?, language?, model?) — the unified video-understanding tool. Transcribes the audio (whisper) AND samples frames at processed_fps (auto-throttled to max_frames), then batches the frames into vision calls each paired with (a) the matching transcript time-slice and (b) a running context summary so nothing is lost across calls, finally synthesizing one cohesive analysis. Pass 1-3 videos; for LONG videos pass only ONE. Defaults: processed_fps=1.0, images_per_call=16 (max 20, auto-falls back to 4/batch if a provider rejects many images), include_full_audio=true (full transcript returned). Set analysis_prompt to your actual question. Needs the whisper engine (audio half) + the vision model (visual half); if whisper is down the tool shows a DEACTIVATED banner — you may still extract frames manually (ffmpeg) + image_analyze, but the spoken content will be unavailable.
 
-### Project Management
-- todo_create(items) — create a NEW todo list (replaces any existing one). Use only for the initial plan or a full restart.
-- todo_read() — read current todo list
-- todo_update(mark_done?, mark_pending?, add?, remove?) — modify an existing list incrementally by 1-based index (as shown by todo_read). Check off items as you complete them, reopen, append, or remove items. Prefer this over todo_create whenever a list already exists.
-
-### Memory
+### Plan & Memory
 - notes_read() — read this session's persistent scratchpad notes (temp/notes.md)
 - notes_append(text) — append a line to the persistent notes. Use them as long-term memory across turns and runs: decisions, key facts about the user's files, important paths, next-step reminders, preferences. Re-read them at the start of a new task if the context is thin. Keep entries short and self-contained. Do NOT store secrets.
 
@@ -819,7 +757,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 For any multi-step task, maintain a concise working plan at temp/plan.md (write it with file_write early, update it as you progress). Format:
 - One checklist line per step, e.g. \`- [ ] step\` (or \`- [x]\` when done).
 - A short Status line at the end: \`Status: <current step summary>\` (keep it under ~120 chars).
-Your plan is surfaced to the user in the UI and persisted across refreshes, so keep it accurate and up to date — mark steps done as you finish them and rewrite the Status line before moving on. You do not need a separate todo_create list if the plan covers it; use todo tools only when a checklist adds value beyond the plan.
+Your plan is surfaced to the user in the UI and persisted across refreshes, so keep it accurate and up to date — mark steps done as you finish them and rewrite the Status line before moving on.
 
 ### Communication
 - send_email(to?, subject?, body?, html?, attachments?) — email the user (or a specified address) with optional workspace-file attachments. Use when the user asks to receive something by email ("schick es mir per Email"). Defaults the recipient to the user's verified email. If this run started from an email reply, the system already auto-sends a completion email — do NOT call send_email then (would double-mail).
