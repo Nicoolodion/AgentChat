@@ -2,12 +2,16 @@ import { NextResponse } from "next/server";
 
 import { resolveAuthContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { agentSignals } from "@/lib/agent/runner-store";
+import { agentSignals, requestGracefulStop } from "@/lib/agent/runner-store";
 import { requireCsrfHeader } from "@/lib/csrf";
 
 /**
  * POST /api/agent/sessions/:sessionId/stop
  * Request the agent to stop gracefully (sets status to idle and aborts in-flight LLM calls).
+ *
+ * Body: { graceful?: boolean } — when true, the run stops after the
+ * currently-executing tool finishes (at the next tool boundary) instead of
+ * hard-aborting mid-tool.
  */
 export async function POST(
   request: Request,
@@ -30,6 +34,21 @@ export async function POST(
     }
     if (session.userId !== auth.userId) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
+
+    // Optional graceful mode: finish the in-flight tool, then stop at the next
+    // tool boundary. No hard abort — the orchestrator exits cleanly after the
+    // current round of tool calls.
+    let graceful = false;
+    try {
+      const body = (await request.json().catch(() => null)) as { graceful?: boolean } | null;
+      graceful = body?.graceful === true;
+    } catch {
+      // No/empty body — hard stop as before.
+    }
+    if (graceful) {
+      requestGracefulStop(sessionId);
+      return NextResponse.json({ stopped: true, graceful: true });
     }
 
     // Abort the in-flight LLM stream if any. The orchestrator's own abort

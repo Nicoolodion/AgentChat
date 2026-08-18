@@ -6,6 +6,32 @@ export const agentSignals = new Map<string, AbortController>();
 export const activeAgents = agentSignals;
 
 /**
+ * Graceful-stop flags, keyed by session id. When set, the orchestrator stops
+ * after the currently-executing tool completes (at the next tool boundary)
+ * instead of hard-aborting mid-tool. Cleared by the orchestrator when the run
+ * finishes.
+ */
+export const agentGracefulStops = new Map<string, boolean>();
+
+/** Request a graceful stop (finish the in-flight tool, then stop). */
+export function requestGracefulStop(sessionId: string): void {
+  agentGracefulStops.set(sessionId, true);
+}
+
+/** Check + clear a graceful-stop request for a session. */
+export function consumeGracefulStop(sessionId: string): boolean {
+  if (agentGracefulStops.get(sessionId)) {
+    agentGracefulStops.delete(sessionId);
+    return true;
+  }
+  return false;
+}
+
+export function clearGracefulStop(sessionId: string): void {
+  agentGracefulStops.delete(sessionId);
+}
+
+/**
  * Atomically claim an agent session for execution by transitioning its status
  * from a "claimable" state (idle/error/completed) to "thinking". Returns true
  * iff this caller won the claim (exactly one concurrent caller can).
@@ -56,6 +82,19 @@ export async function resetStuckSessions(): Promise<number> {
     select: { id: true },
   });
   const ids = stuckSessions.map((s) => s.id);
+  // Also reclaim sessions that blew past their wall-clock deadline (the
+  // orchestrator may have died before enforcing it in-loop).
+  const overdue = await prisma.agentSession.findMany({
+    where: {
+      status: { in: ["thinking", "executing"] },
+      runDeadlineAt: { not: null, lt: new Date() },
+      updatedAt: { gte: fifteenMinutesAgo },
+    },
+    select: { id: true },
+  });
+  for (const s of overdue) {
+    if (!ids.includes(s.id)) ids.push(s.id);
+  }
   if (ids.length === 0) {
     return 0;
   }
@@ -71,6 +110,7 @@ export async function resetStuckSessions(): Promise<number> {
   });
   for (const id of ids) {
     agentSignals.delete(id);
+    agentGracefulStops.delete(id);
   }
   await prisma.agentToolCall.updateMany({
     where: {

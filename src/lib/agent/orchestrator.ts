@@ -21,6 +21,7 @@ import {
   resolveReasoningEffort,
 } from "@/lib/nanogpt";
 import { prisma } from "@/lib/prisma";
+import { consumeGracefulStop } from "./runner-store";
 import {
   AgentArtifactKind,
   AgentSseEvent,
@@ -94,6 +95,14 @@ const MAX_ITERATIONS =
   Number(process.env.AGENT_MAX_ITERATIONS) > 0 ? Number(process.env.AGENT_MAX_ITERATIONS) : 250;
 
 const MAX_TOOL_RESULT_CHARS = 16_000;
+
+// Cap on how many recent full tool-call rounds are kept verbatim after a
+// compaction pass. Older rounds are reduced to a one-line digest.
+const COMPACT_KEEP_ROUNDS = 6;
+
+// Persist the working plan snapshot at most every N seconds (plan.md can be
+// rewritten by the model several times per minute; avoid hammering the DB).
+const PLAN_SNAPSHOT_INTERVAL_MS = 5_000;
 
 let toolCallIdSeq = 0;
 
@@ -505,6 +514,168 @@ function estimateTokens(messages: ChatCompletionMessageParam[]): number {
   return Math.ceil(chars / 4);
 }
 
+/** Extract the `Status:` line from a plan.md (falls back to the last line). */
+export function extractPlanStatus(plan: string): string {
+  if (!plan) return "";
+  for (const line of plan.split(/\r?\n/)) {
+    const m = line.match(/^\s*Status:\s*(.*)$/i);
+    if (m && m[1].trim()) return m[1].trim().slice(0, 200);
+  }
+  const lines = plan.split(/\r?\n/).filter((l) => l.trim());
+  return lines.length > 0 ? lines[lines.length - 1]!.trim().slice(0, 200) : "";
+}
+
+/**
+ * Read temp/plan.md + temp/notes.md from the sandbox, tolerantly (they may
+ * not exist yet on the first run of a session). Returns the trimmed contents.
+ */
+async function readPlanAndNotes(sessionId: string): Promise<{ plan: string; notes: string }> {
+  let plan = "";
+  let notes = "";
+  try {
+    const res = await sandboxFileRead(sessionId, "temp/plan.md", "utf8");
+    plan = (res.content ?? "").slice(0, 12_000);
+  } catch {
+    /* no plan yet */
+  }
+  try {
+    const res = await sandboxFileRead(sessionId, "temp/notes.md", "utf8");
+    notes = (res.content ?? "").slice(0, 16_000);
+  } catch {
+    /* no notes yet */
+  }
+  return { plan, notes };
+}
+
+/**
+ * Persist the working-plan snapshot + last step onto the session row.
+ * Best-effort + throttled (the model can rewrite plan.md several times a
+ * minute; we only write to the DB when the content changed and enough time
+ * has passed since the last write).
+ */
+function makePlanPersister(sessionId: string) {
+  let lastPersisted = "";
+  let lastPersistAt = 0;
+  return async (plan: string, step: string) => {
+    if (plan === lastPersisted && step === extractPlanStatus(plan)) return;
+    const now = Date.now();
+    if (now - lastPersistAt < PLAN_SNAPSHOT_INTERVAL_MS) return;
+    lastPersistAt = now;
+    const snapshot = plan.slice(0, 12_000);
+    lastPersisted = snapshot;
+    try {
+      await prisma.agentSession.update({
+        where: { id: sessionId },
+        data: { planSnapshot: snapshot || null, lastStep: step.slice(0, 300) || null },
+      });
+    } catch {
+      // Best-effort: a transient DB error must not abort the run.
+    }
+  };
+}
+
+/**
+ * Compact the working conversation: when the message list (system prompt +
+ * turns + tool history) is approaching the model's ACTUAL context window,
+ * replace the oldest full tool-call rounds with a compact digest so the most
+ * recent rounds stay verbatim. Unlike summarizeOldMessages this never drops
+ * user/assistant turns; it only compresses tool-call → tool-result pairs,
+ * which are the bulk of the growth.
+ *
+ * The trigger threshold is derived from the model's real context length
+ * (already resolved by the caller): we compact once the working conversation
+ * reaches ~80% of the model's window, leaving headroom for the current turn's
+ * output + tool schemas. When the context length is unknown we don't compact
+ * at all — the legacy summarizeOldMessages character guard still protects
+ * very large sessions.
+ */
+function compactToolHistory(
+  messages: ChatCompletionMessageParam[],
+  modelContextLength?: number,
+): ChatCompletionMessageParam[] {
+  if (!modelContextLength || modelContextLength <= 0) return messages;
+  // ~20% headroom for the new turn's output + tool schemas, mirroring how
+  // summarizeOldMessages computes its own threshold.
+  const thresholdTokens = Math.floor(modelContextLength * 0.8);
+  const total = estimateTokens(messages);
+  if (total <= thresholdTokens) return messages;
+
+  // Group into units: an assistant(tool_calls) message plus its following
+  // tool replies form one round; everything else is its own unit.
+  const units: ChatCompletionMessageParam[][] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const m = messages[i];
+    if (m.role === "assistant" && "tool_calls" in m && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      let j = i + 1;
+      while (j < messages.length && messages[j].role === "tool") j++;
+      units.push(messages.slice(i, j));
+      i = j;
+    } else {
+      units.push([m]);
+      i++;
+    }
+  }
+
+  // Walk from the end collecting the most recent rounds verbatim.
+  const kept: ChatCompletionMessageParam[][] = [];
+  let keptCount = 0;
+  let idx = units.length;
+  while (idx > 0 && keptCount < COMPACT_KEEP_ROUNDS) {
+    const unit = units[idx - 1]!;
+    const isRound = unit[0]?.role === "assistant" && "tool_calls" in unit[0]! && (unit[0] as { tool_calls?: unknown[] }).tool_calls?.length;
+    if (isRound) keptCount++;
+    kept.unshift(unit);
+    idx--;
+  }
+
+  // Everything before `idx` is a compressible prefix; only compress if it
+  // actually contains tool rounds (keeps a single huge user message intact).
+  const prefix = units.slice(0, idx).flat();
+  const hasRounds = prefix.some((m) => m.role === "tool" || (m.role === "assistant" && "tool_calls" in m && (m as { tool_calls?: unknown[] }).tool_calls?.length));
+  if (!hasRounds) return messages;
+
+  // Preserve the LAST user turn in the prefix verbatim (usually the active
+  // instruction); only digest tool rounds and their surrounding noise.
+  let lastUserMsg: ChatCompletionMessageParam | null = null;
+  for (let u = prefix.length - 1; u >= 0; u--) {
+    if (prefix[u]!.role === "user") {
+      lastUserMsg = prefix[u]!;
+      break;
+    }
+  }
+
+  const digest: string[] = [];
+  for (const m of prefix) {
+    if (m === lastUserMsg) continue; // kept verbatim below
+    if (m.role === "user") {
+      const text = typeof m.content === "string" ? m.content : "";
+      digest.push(`user: ${text.slice(0, 200)}`);
+    } else if (m.role === "assistant") {
+      const tcs = (m as { tool_calls?: Array<{ function?: { name?: string } }> }).tool_calls ?? [];
+      digest.push(`assistant tools: ${tcs.map((t) => t.function?.name ?? "?").join(", ")}`);
+    } else if (m.role === "tool") {
+      const content = typeof m.content === "string" ? m.content.slice(0, 160) : "";
+      digest.push(`result: ${content}`);
+    }
+  }
+
+  const result: ChatCompletionMessageParam[] = [];
+  result.push({
+    role: "user",
+    content:
+      `[Earlier tool activity compacted — the details are no longer needed verbatim; ` +
+      `summary of what happened before the recent steps:]\n${digest.join("\n")}`,
+  });
+  if (lastUserMsg) {
+    // The user's original instruction(s) are replayed verbatim after the digest
+    // so nothing the operator asked for is lost to compaction.
+    result.push(lastUserMsg);
+  }
+  result.push(...kept.flat());
+  return result;
+}
+
 function summarizeOldMessages(
   messages: ChatCompletionMessageParam[],
   modelContextLength?: number,
@@ -647,6 +818,15 @@ export async function runAgentExecution(input: {
   await updateSessionStatus(sessionId, "thinking");
   sendEvent({ type: "status", data: { status: "thinking", step: "Analyzing request and planning steps" } });
 
+  // Restore persistent memory + working plan from the sandbox (survives
+  // refreshes/restarts). The plan snapshot is re-emitted so a re-attached
+  // client sees where the run left off; notes are injected into the prompt.
+  const { plan: existingPlan, notes } = await readPlanAndNotes(sessionId);
+  const persistPlan = makePlanPersister(sessionId);
+  if (existingPlan) {
+    sendEvent({ type: "plan_update", data: { plan: existingPlan, step: extractPlanStatus(existingPlan) } });
+  }
+
   // Auto-detect relevant skills from uploaded files
   const skillContent = new Map<string, string>();
   // Files present in upload/ when the run starts. Surfaced to the model
@@ -708,6 +888,7 @@ export async function runAgentExecution(input: {
     taskSource: input.taskSource,
     userProfile: await loadUserProfileSafe(input.sessionId),
     customAgentInstructions: input.customAgentInstructions,
+    notes,
   }) + (input.extraPromptSection ? `\n\n${input.extraPromptSection}` : "");
 
   const messages: ChatCompletionMessageParam[] = [
@@ -763,6 +944,24 @@ export async function runAgentExecution(input: {
   const runStartMs = Date.now();
   let ttftMs: number | undefined;
   let ttftEmitted = false;
+
+  // Wall-clock run budget (seconds, 0 = unlimited). A deadline is persisted on
+  // the session row so the poller can detect a runaway even if the
+  // orchestrator died mid-run; the loop also enforces it at each tool
+  // boundary.
+  const maxRunMs = env.AGENT_MAX_RUN_SECONDS > 0 ? env.AGENT_MAX_RUN_SECONDS * 1000 : 0;
+  const runDeadlineMs = maxRunMs > 0 ? runStartMs + maxRunMs : 0;
+  if (runDeadlineMs > 0) {
+    try {
+      await prisma.agentSession.update({
+        where: { id: sessionId },
+        data: { runDeadlineAt: new Date(runDeadlineMs) },
+      });
+    } catch {
+      // Best-effort — the in-loop deadline check still guards the run.
+    }
+    sendEvent({ type: "run_budget", data: { remainingMs: maxRunMs, totalMs: maxRunMs } });
+  }
 
   // Guards recovery when the provider rejects a streamed tool call's JSON
   // arguments mid-session. We let the model retry with file-path-based args
@@ -833,6 +1032,19 @@ export async function runAgentExecution(input: {
 
   for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
+    // Wall-clock budget: stop at the next LLM turn boundary once the deadline
+    // passed. Catches runs that produce few/no tokens (the token budget guard
+    // below would never trip).
+    if (runDeadlineMs > 0 && Date.now() >= runDeadlineMs) {
+      budgetExceeded = true;
+      flushSegments();
+      const notice = "\n\n[Stopped: agent run time budget exceeded.]";
+      finalContent += notice;
+      currentContentSeg += notice;
+      await updateSessionStatus(sessionId, "completed");
+      sendEvent({ type: "status", data: { status: "completed", step: "Run time budget exceeded" } });
+      break;
+    }
     const accumulatedToolCalls: Array<{
       id: string;
       type: string;
@@ -843,11 +1055,15 @@ export async function runAgentExecution(input: {
     const finalContentStartLen = finalContent.length;
 
     const trimmedMessages = summarizeOldMessages(messages, modelContextLength);
+    // Compact old tool rounds only when they threaten the model's ACTUAL
+    // context window (the route already resolved modelContextLength for this
+    // model), not at an arbitrary fixed threshold.
+    const compactedMessages = compactToolHistory(trimmedMessages, modelContextLength);
     const apiModel = resolveApiModelId(model);
     const client = getOpenAIClientForModel(model);
     const createOptions: Record<string, unknown> = {
       model: apiModel,
-      messages: trimmedMessages,
+      messages: compactedMessages,
       tools: toolSchemas,
       tool_choice: "auto",
       parallel_tool_calls: false,
@@ -1119,6 +1335,12 @@ export async function runAgentExecution(input: {
     let scannedThisTurn = false;
     for (const tc of validToolCalls) {
       if (signal?.aborted) break;
+      // Wall-clock budget: check before every tool so a long LLM turn that
+      // returned tool calls cannot start an expensive tool after the deadline.
+      if (runDeadlineMs > 0 && Date.now() >= runDeadlineMs) {
+        budgetExceeded = true;
+        break;
+      }
       if (!tc?.function?.name) continue;
       toolCallsCount++;
       if (toolCallsCount > maxToolCalls) break;
@@ -1248,10 +1470,49 @@ export async function runAgentExecution(input: {
       });
     }
 
+    // Graceful stop: if the operator requested "stop after current tool",
+    // finish the round and exit cleanly instead of starting a new LLM turn.
+    if (validToolCalls.length > 0 && consumeGracefulStop(sessionId)) {
+      flushSegments();
+      const notice = "\n\n[Stopped after current tool as requested.]";
+      finalContent += notice;
+      currentContentSeg += notice;
+      await updateSessionStatus(sessionId, "completed");
+      sendEvent({ type: "status", data: { status: "completed", step: "Stopped after current tool" } });
+      break;
+    }
+
+    // Working plan sync: after a round of tool calls, re-read temp/plan.md if
+    // the model updated it, surface it to the client, and persist the snapshot
+    // (throttled) so a refresh restores progress. Cheap: one sandbox read per
+    // tool round.
+    if (validToolCalls.length > 0) {
+      try {
+        const { plan } = await readPlanAndNotes(sessionId);
+        if (plan && plan !== existingPlan) {
+          const step = extractPlanStatus(plan);
+          sendEvent({ type: "plan_update", data: { plan, step } });
+          await persistPlan(plan, step);
+        }
+      } catch {
+        // Non-critical — the plan is a convenience, not a requirement.
+      }
+    }
+
     if (toolCallsCount > maxToolCalls) {
       const notice = "\n\n[Reached maximum number of tool calls for this session.]";
       finalContent += notice;
       currentContentSeg += notice;
+      break;
+    }
+
+    if (budgetExceeded) {
+      flushSegments();
+      const notice = "\n\n[Stopped: agent run time budget exceeded.]";
+      finalContent += notice;
+      currentContentSeg += notice;
+      await updateSessionStatus(sessionId, "completed");
+      sendEvent({ type: "status", data: { status: "completed", step: "Run time budget exceeded" } });
       break;
     }
   }
@@ -1269,6 +1530,21 @@ export async function runAgentExecution(input: {
     finalContent += notice;
     currentContentSeg += notice;
   } else {
+    // Final plan sync + deadline cleanup.
+    try {
+      const { plan } = await readPlanAndNotes(sessionId);
+      if (plan) {
+        const step = extractPlanStatus(plan);
+        sendEvent({ type: "plan_update", data: { plan, step } });
+        await persistPlan(plan, step);
+      }
+      await prisma.agentSession.update({
+        where: { id: sessionId },
+        data: { runDeadlineAt: null },
+      });
+    } catch {
+      // Best-effort cleanup.
+    }
     await updateSessionStatus(sessionId, "completed");
     sendEvent({ type: "status", data: { status: "completed" } });
   }
@@ -2856,6 +3132,36 @@ print(json.dumps(out))
         result: { items: updated.items, removed: updated.removed, added: updated.added, ignored: updated.ignored },
         stdout: `${summary}\n${newContent}`,
       };
+    }
+    // ── Persistent scratchpad notes (temp/notes.md) ──────────────────────────
+    // The agent's long-term memory across turns and runs within a chat. The
+    // contents are re-injected into the system prompt at the start of each run
+    // (see buildSystemPrompt), so notes_read is only needed to recall mid-run.
+    case "notes_read": {
+      try {
+        const res = await sandboxFileRead(sessionId, "temp/notes.md", "utf8");
+        const content = (res.content ?? "").slice(0, 16_000);
+        return { ok: true, result: { content }, stdout: content || "(no notes yet)" };
+      } catch {
+        return { ok: true, result: { content: "" }, stdout: "(no notes yet)" };
+      }
+    }
+    case "notes_append": {
+      const text = String(args.text ?? "").trim().replace(/\s+/g, " ").slice(0, 500);
+      if (!text) return { ok: false, error: "notes_append requires non-empty 'text'" };
+      // Read current content first (append-only, so a concurrent write from a
+      // previous tool round cannot be clobbered by a stale read).
+      let current = "";
+      try {
+        const res = await sandboxFileRead(sessionId, "temp/notes.md", "utf8");
+        current = res.content ?? "";
+      } catch {
+        /* no notes yet — start fresh */
+      }
+      const line = current.length === 0 || current.endsWith("\n") ? `- ${text}` : `\n- ${text}`;
+      const next = (current + line).slice(0, 32_000);
+      await sandboxFileWrite(sessionId, "temp/notes.md", next, "utf8");
+      return { ok: true, result: { totalLines: next.split("\n").filter(Boolean).length }, stdout: `Note appended (${next.split("\n").filter(Boolean).length} lines total).` };
     }
     case "send_email": {
       // Server-side dispatch (NOT the sandbox — it has no SMTP creds and a

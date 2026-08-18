@@ -1780,7 +1780,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             </div>
           </div>
 
-          <AgentProgressBar visible={agent.isAgentMode && agent.isExecuting} />
+          <AgentProgressBar visible={agent.isAgentMode && agent.isExecuting} step={agent.plan?.step ?? agent.currentStep?.description} />
 
           <div className="flex min-h-0 flex-1 flex-col px-4 py-3">
             <div ref={scrollContainerRef} className="relative flex-1 space-y-3 overflow-y-auto pb-2" onScroll={handleScroll}>
@@ -1987,6 +1987,20 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   )}
                   {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
                 </button>
+                {agent.isAgentMode && agent.isExecuting && (
+                  <button
+                    onClick={() => {
+                      stream.cancel();
+                      void agent.stopAgent(true);
+                    }}
+                    className="pressable inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[11px] text-slate-400 transition hover:border-line-strong hover:text-slate-200"
+                    title="Finish the current tool, then stop"
+                    aria-label="Stop after current tool"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    <span className="hidden sm:inline">after tool</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -2024,6 +2038,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               onSetTab={agent.setActiveTab}
               sessionId={agent.agentSession.id}
               artifacts={agent.artifacts}
+              plan={agent.plan}
+              isExecuting={agent.isExecuting}
               onPreviewFile={(f) => setAgentFilePreview(f)}
             />
           </div>
@@ -2057,6 +2073,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 onSetTab={agent.setActiveTab}
                 sessionId={agent.agentSession.id}
                 artifacts={agent.artifacts}
+                plan={agent.plan}
+                isExecuting={agent.isExecuting}
                 onPreviewFile={(f) => { setAgentFilePreview(f); }}
               />
             </div>

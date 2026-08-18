@@ -68,6 +68,10 @@ const envSchema = z.object({
   // cannot burn unbounded provider cost. Surfaced to the client via the final
   // status + a marker in the assistant message.
   AGENT_MAX_TOKENS_PER_RUN: z.coerce.number().int().nonnegative().default(0),
+  // Wall-clock budget for a single agent run (seconds). 0 = unlimited. A hard
+  // stop at the next tool boundary when exceeded, so a loop that produces no
+  // tokens (or only tiny ones) still cannot run forever.
+  AGENT_MAX_RUN_SECONDS: z.coerce.number().int().nonnegative().default(0),
   AGENT_IMAGE_ANALYZE_MAX_BATCH: z.coerce.number().int().positive().default(15),
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: z.coerce.number().int().positive().default(2),
   AGENT_WORKSPACE_DIR: z.string().default("data/agent-workspaces"),
@@ -195,6 +199,7 @@ export const env = envSchema.parse({
   AGENT_SANDBOX_URL: process.env.AGENT_SANDBOX_URL,
   AGENT_MAX_TOOL_CALLS: process.env.AGENT_MAX_TOOL_CALLS,
   AGENT_MAX_TOKENS_PER_RUN: process.env.AGENT_MAX_TOKENS_PER_RUN,
+  AGENT_MAX_RUN_SECONDS: process.env.AGENT_MAX_RUN_SECONDS,
   AGENT_IMAGE_ANALYZE_MAX_BATCH: process.env.AGENT_IMAGE_ANALYZE_MAX_BATCH,
   AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY: process.env.AGENT_IMAGE_ANALYZE_MAX_CONCURRENCY,
   AGENT_WORKSPACE_DIR: process.env.AGENT_WORKSPACE_DIR,

@@ -95,6 +95,14 @@ model AgentSession {
   updatedAt      DateTime        @updatedAt
   completedAt    DateTime?
   errorMessage   String?
+  // Live working-plan snapshot (temp/plan.md) + last step label, persisted so
+  // a page refresh / server restart can reconstruct what the agent was doing.
+  planSnapshot   String?
+  lastStep       String?
+  // Wall-clock deadline (ms epoch) at which the run must stop. Set by the
+  // orchestrator from AGENT_MAX_RUN_SECONDS; also used by the session poller
+  // to detect runaway sessions even if the orchestrator died.
+  runDeadlineAt  DateTime?
 
   chat           Chat            @relation(fields: [chatId], references: [id], onDelete: Cascade)
   user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)

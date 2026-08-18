@@ -26,6 +26,10 @@ export type AgentSession = {
   updatedAt: string;
   completedAt?: string;
   errorMessage?: string;
+  /** Live working-plan snapshot (temp/plan.md), persisted across refreshes. */
+  planSnapshot?: string | null;
+  /** Human-readable label of the last step the agent reported. */
+  lastStep?: string | null;
 };
 
 export type AgentToolCall = {
@@ -71,6 +75,8 @@ export type AgentSseEvent =
   | { type: "error"; data: { message: string } }
   | { type: "budget_exceeded"; data: { used: number; budget: number } }
   | { type: "retry_marker"; data: { reason: string; contentTruncatedTo: number } }
+  | { type: "plan_update"; data: { plan: string; step: string } }
+  | { type: "run_budget"; data: { remainingMs: number; totalMs: number } }
   | { type: "done"; data: { session: AgentSession; artifacts: AgentArtifact[]; meta?: { totalToolCalls: number; totalDurationMs: number } } };
 
 export type SandboxFileInfo = {

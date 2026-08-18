@@ -33,11 +33,12 @@ export type AgentUIState = {
   modeLocked: boolean;
   isInitializing: boolean;
   sidebarOpen: boolean;
-  activeTab: "files" | "artifacts";
+  activeTab: "files" | "artifacts" | "plan";
   terminalEntries: TerminalEntry[];
   artifacts: AgentArtifact[];
   isExecuting: boolean;
   currentStep: { number: number; total: number; description: string } | null;
+  plan: { content: string; step: string } | null;
   error: string | null;
 };
 
@@ -53,6 +54,7 @@ export function useAgent(chatId: string | undefined) {
     artifacts: [],
     isExecuting: false,
     currentStep: null,
+    plan: null,
     error: null,
   });
 
@@ -189,16 +191,21 @@ export function useAgent(chatId: string | undefined) {
     [stopPolling, setArtifacts]
   );
 
-  const stopAgent = useCallback(async () => {
+  const stopAgent = useCallback(async (graceful?: boolean) => {
     if (!state.agentSession) return;
     try {
       const res = await fetch(`/api/agent/sessions/${state.agentSession.id}/stop`, {
         method: "POST",
-        headers: { "X-Requested-With": "ChatInterface" },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+        body: graceful ? JSON.stringify({ graceful: true }) : undefined,
       });
       if (!res.ok) console.warn("[Agent Stop] failed", res.status);
     } catch {}
-    setState((s) => ({ ...s, isExecuting: false, currentStep: null }));
+    // For a graceful stop the run continues until the current tool finishes;
+    // keep isExecuting true so the UI reflects that.
+    if (!graceful) {
+      setState((s) => ({ ...s, isExecuting: false, currentStep: null }));
+    }
   }, [state.agentSession]);
 
   const loadSession = useCallback(async (sessionId: string) => {
@@ -264,7 +271,11 @@ export function useAgent(chatId: string | undefined) {
         artifacts: data.artifacts,
         terminalEntries: entries,
         isExecuting: isRunning ? true : s.isExecuting,
-        currentStep: isRunning ? { number: 1, total: 1, description: "Restored session" } : s.currentStep,
+        plan:
+          typeof data.session.planSnapshot === "string" && data.session.planSnapshot.length > 0
+            ? { content: data.session.planSnapshot, step: data.session.lastStep ?? "" }
+            : s.plan,
+        currentStep: isRunning ? { number: 1, total: 1, description: data.session.lastStep ?? "Restored session" } : s.currentStep,
       }));
 
       // If the loaded session is still running, start live polling
@@ -337,6 +348,7 @@ export function useAgent(chatId: string | undefined) {
             agentSession: null,
             terminalEntries: [],
             artifacts: [],
+            plan: null,
           }));
         }
       } else if (hasMessages) {
@@ -363,6 +375,7 @@ export function useAgent(chatId: string | undefined) {
             agentSession: null,
             terminalEntries: [],
             artifacts: [],
+            plan: null,
           }));
         }
       } else {
@@ -375,6 +388,7 @@ export function useAgent(chatId: string | undefined) {
           agentSession: null,
           terminalEntries: [],
           artifacts: [],
+          plan: null,
         }));
       }
     },
@@ -491,6 +505,7 @@ export function useAgent(chatId: string | undefined) {
         agentSession: null,
         terminalEntries: [],
         artifacts: [],
+        plan: null,
         error: null,
       }));
       return;
@@ -553,6 +568,7 @@ export function useAgent(chatId: string | undefined) {
               agentSession: null,
               terminalEntries: [],
               artifacts: [],
+              plan: null,
             }));
           }
         } else if (hasMessages) {
@@ -574,6 +590,7 @@ export function useAgent(chatId: string | undefined) {
               agentSession: null,
               terminalEntries: [],
               artifacts: [],
+              plan: null,
             }));
           }
         } else {
@@ -585,6 +602,7 @@ export function useAgent(chatId: string | undefined) {
             agentSession: null,
             terminalEntries: [],
             artifacts: [],
+            plan: null,
           }));
         }
         restoringRef.current = false;
@@ -713,6 +731,35 @@ function handleSseEvent(
         setState((s) => ({
           ...s,
           artifacts: [...s.artifacts, typed.artifact!],
+        }));
+      }
+      break;
+    }
+    case "plan_update": {
+      const typed = data as { plan?: string; step?: string };
+      if (typeof typed.plan === "string") {
+        setState((s) => ({
+          ...s,
+          plan: { content: typed.plan!, step: typed.step ?? "" },
+          // Keep the progress bar's description in sync with the plan step.
+          currentStep: s.currentStep
+            ? { ...s.currentStep, description: typed.step ?? s.currentStep.description }
+            : s.currentStep,
+        }));
+      }
+      break;
+    }
+    case "run_budget": {
+      const typed = data as { remainingMs?: number; totalMs?: number };
+      if (typeof typed.remainingMs === "number" && typeof typed.totalMs === "number" && typed.totalMs > 0) {
+        const number = Math.max(1, typed.totalMs - typed.remainingMs);
+        setState((s) => ({
+          ...s,
+          currentStep: {
+            number,
+            total: typed.totalMs!,
+            description: s.currentStep?.description ?? "Running…",
+          },
         }));
       }
       break;

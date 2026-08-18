@@ -492,6 +492,31 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
+      name: "notes_read",
+      description: "Read the persistent scratchpad notes (temp/notes.md) for this session. Use it to recall context from earlier in the conversation or across runs — project goals, key decisions, file paths, preferences. Returns the full note content (or an empty note if none exists yet).",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "notes_append",
+      description: "Append a line to the persistent scratchpad notes (temp/notes.md) for this session. Use it to record durable context: decisions made, key facts learned about the user's files, important paths, next-step reminders, preferences. Notes persist across turns and runs in this chat and are re-read at the start of later agent runs, so they act as the agent's long-term memory. Keep each entry short and self-contained (e.g. '- Decided on dark theme; template at upload/template.docx'). Do not store secrets or sensitive data the user did not ask you to keep.",
+      parameters: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Text to append as a new line. Keep under ~300 chars." },
+        },
+        required: ["text"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "send_email",
       description: "Send an email to the user (or a specified address) with optional file attachments. Use this when the user asks to receive something by email (e.g. 'schick es mir per email'). Defaults the recipient to the user's verified email. Attachments are workspace paths (e.g. 'output/report.pdf') copied into the outbound MIME. Does NOT run in the sandbox — executes server-side with the configured SMTP credentials. If the user has no verified email yet, the tool returns an error; tell them to set one up in the app Settings. NOTE: if this task was started FROM an email reply, a completion email will already be sent automatically at the end of the run — do NOT call send_email in that case (it would double-mail).",
       parameters: {
@@ -786,6 +811,16 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - todo_read() — read current todo list
 - todo_update(mark_done?, mark_pending?, add?, remove?) — modify an existing list incrementally by 1-based index (as shown by todo_read). Check off items as you complete them, reopen, append, or remove items. Prefer this over todo_create whenever a list already exists.
 
+### Memory
+- notes_read() — read this session's persistent scratchpad notes (temp/notes.md)
+- notes_append(text) — append a line to the persistent notes. Use them as long-term memory across turns and runs: decisions, key facts about the user's files, important paths, next-step reminders, preferences. Re-read them at the start of a new task if the context is thin. Keep entries short and self-contained. Do NOT store secrets.
+
+## Working Plan (temp/plan.md)
+For any multi-step task, maintain a concise working plan at temp/plan.md (write it with file_write early, update it as you progress). Format:
+- One checklist line per step, e.g. \`- [ ] step\` (or \`- [x]\` when done).
+- A short Status line at the end: \`Status: <current step summary>\` (keep it under ~120 chars).
+Your plan is surfaced to the user in the UI and persisted across refreshes, so keep it accurate and up to date — mark steps done as you finish them and rewrite the Status line before moving on. You do not need a separate todo_create list if the plan covers it; use todo tools only when a checklist adds value beyond the plan.
+
 ### Communication
 - send_email(to?, subject?, body?, html?, attachments?) — email the user (or a specified address) with optional workspace-file attachments. Use when the user asks to receive something by email ("schick es mir per Email"). Defaults the recipient to the user's verified email. If this run started from an email reply, the system already auto-sends a completion email — do NOT call send_email then (would double-mail).
 
@@ -814,11 +849,19 @@ export function buildSystemPrompt(
     taskSource?: "mobile" | "email" | "desktop";
     userProfile?: { country?: string | null; language?: string | null; timezone?: string | null };
     customAgentInstructions?: string;
+    /** Existing scratchpad notes from earlier runs (temp/notes.md). */
+    notes?: string;
   },
 ): string {
   let prompt = AGENT_SYSTEM_PROMPT_BASE;
 
   prompt += `\n\nCurrent date/time: ${new Date().toISOString()}`;
+
+  // Persistent scratchpad notes from earlier runs are re-injected so the agent
+  // has its long-term memory without needing a notes_read round-trip.
+  if (context?.notes && context.notes.trim().length > 0) {
+    prompt += `\n\n---\n\n# Session Notes (persistent memory)\n\nNotes recorded by you in earlier turns/runs of this chat. Use them to stay consistent (preferences, decisions, key paths). You can extend them with notes_append.\n\n${context.notes.trim().slice(0, 8000)}`;
+  }
 
   if (skillContent && skillContent.size > 0) {
     const sections: string[] = [];
