@@ -33,7 +33,7 @@ export type AgentUIState = {
   modeLocked: boolean;
   isInitializing: boolean;
   sidebarOpen: boolean;
-  activeTab: "files" | "artifacts" | "plan";
+  activeTab: "files" | "artifacts" | "plan" | "terminal";
   terminalEntries: TerminalEntry[];
   artifacts: AgentArtifact[];
   isExecuting: boolean;
@@ -58,7 +58,6 @@ export function useAgent(chatId: string | undefined) {
     error: null,
   });
 
-  const abortRef = useRef<AbortController | null>(null);
   const restoringRef = useRef(false);
 
   const toggleAgentMode = useCallback(async () => {
@@ -395,87 +394,6 @@ export function useAgent(chatId: string | undefined) {
     [chatId, loadSession]
   );
 
-  const executeAgent = useCallback(
-    async (message: string, attachments?: string[]) => {
-      if (!state.agentSession) return;
-      const sessionId = state.agentSession.id;
-
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
-      abortRef.current = new AbortController();
-
-      stopPolling(); // stop background polling while we stream live
-
-      setState((s) => ({
-        ...s,
-        isExecuting: true,
-        error: null,
-        currentStep: { number: 1, total: 1, description: "Starting..." },
-      }));
-
-      try {
-        const response = await fetch(`/api/agent/sessions/${sessionId}/execute`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
-          body: JSON.stringify({ message, attachments }),
-          signal: abortRef.current.signal,
-        });
-
-        if (!response.ok) {
-          const err = (await response.json().catch(() => ({}))) as { error?: string };
-          throw new Error(err.error ?? "Agent execution failed");
-        }
-
-        const reader = response.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const parts = buffer.split("\n\n");
-          buffer = parts.pop() ?? "";
-
-          for (const part of parts) {
-            const lines = part.split("\n");
-            let eventType = "data";
-            let dataStr = "";
-
-            for (const line of lines) {
-              if (line.startsWith("event: ")) {
-                eventType = line.slice(7).trim();
-              } else if (line.startsWith("data: ")) {
-                dataStr += line.slice(6) + "\n";
-              }
-            }
-
-            if (!dataStr.trim()) continue;
-
-            try {
-              const data = JSON.parse(dataStr.trim());
-              handleSseEvent(eventType, data, setState);
-            } catch {
-              // ignore parse errors
-            }
-          }
-        }
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        setState((s) => ({
-          ...s,
-          isExecuting: false,
-          error: err instanceof Error ? err.message : "Agent execution failed",
-        }));
-      } finally {
-        setState((s) => ({ ...s, isExecuting: false, currentStep: null }));
-      }
-    },
-    [state.agentSession, stopPolling]
-  );
-
   // Auto-poll running sessions (e.g. after page refresh)
   useEffect(() => {
     if (state.agentSession && (state.agentSession.status === "thinking" || state.agentSession.status === "executing")) {
@@ -624,7 +542,6 @@ export function useAgent(chatId: string | undefined) {
     addArtifact,
     loadSession,
     syncChatMode,
-    executeAgent,
     stopAgent,
     processSseEvent: (eventType: string, data: Record<string, unknown>) => handleSseEvent(eventType, data, setState),
   };
@@ -649,9 +566,13 @@ function handleSseEvent(
     case "status": {
       const status = String((data as { status?: string }).status ?? "");
       const step = String((data as { step?: string }).step ?? "");
+      const active = ["thinking", "executing"].includes(status);
       setState((s) => ({
         ...s,
-        isExecuting: ["thinking", "executing"].includes(status),
+        isExecuting: active,
+        // Terminal statuses (completed/error/idle) end the run — drop the
+        // stale progress-bar step so it can't linger after completion.
+        currentStep: active ? s.currentStep : null,
         terminalEntries: appendCapped(
           s.terminalEntries,
           { type: "status", message: step || status, timestamp: now }
@@ -750,13 +671,17 @@ function handleSseEvent(
       break;
     }
     case "run_budget": {
+      // The server reports a wall-clock run budget (ms). Surface it as an
+      // elapsed/total progress indicator on the progress bar while preserving
+      // the current step description (the elapsed-ms value previously replaced
+      // the step description with a bare number).
       const typed = data as { remainingMs?: number; totalMs?: number };
       if (typeof typed.remainingMs === "number" && typeof typed.totalMs === "number" && typed.totalMs > 0) {
-        const number = Math.max(1, typed.totalMs - typed.remainingMs);
+        const elapsed = Math.max(0, typed.totalMs - typed.remainingMs);
         setState((s) => ({
           ...s,
           currentStep: {
-            number,
+            number: elapsed,
             total: typed.totalMs!,
             description: s.currentStep?.description ?? "Running…",
           },
@@ -764,10 +689,26 @@ function handleSseEvent(
       }
       break;
     }
+    case "budget_exceeded": {
+      const typed = data as { used?: number; budget?: number };
+      const msg = `Agent stopped: token budget exceeded${
+        typeof typed.used === "number" && typeof typed.budget === "number"
+          ? ` (${typed.used} > ${typed.budget})`
+          : ""
+      }`;
+      setState((s) => ({
+        ...s,
+        isExecuting: false,
+        currentStep: null,
+        terminalEntries: appendCapped(s.terminalEntries, { type: "error", message: msg, timestamp: now }),
+      }));
+      break;
+    }
     case "error": {
       setState((s) => ({
         ...s,
         isExecuting: false,
+        currentStep: null,
         error: String((data as { message?: string }).message ?? "Unknown error"),
       }));
       break;
@@ -785,6 +726,9 @@ function handleSseEvent(
         // (and the final session row), so replace — not append — to avoid
         // duplicates when individual `artifact` events were already forwarded.
         artifacts: typed.artifacts ?? s.artifacts,
+        // A terminal `done` ends the run — clear any stale error notice
+        // (e.g. "Stopped by user" from a hard stop) so it doesn't linger.
+        error: null,
         agentSession:
           typed.session && s.agentSession
             ? { ...s.agentSession, status: (typed.session.status as AgentSession["status"]) ?? s.agentSession.status }

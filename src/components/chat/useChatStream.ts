@@ -440,6 +440,10 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           if (event === "done") {
             pushReasoningSegment();
             pushContentSegment();
+            // A terminal `done` ends the flow — clear any error banner so a
+            // user-initiated stop ("Stopped by user") or a recovered blip
+            // doesn't leave a stale Retry prompt after completion.
+            setError(null);
             const asst = data.assistantMessage as ChatMessage | undefined;
             const usr = data.userMessage as ChatMessage | undefined;
             // Replace the optimistic user message id with the persisted one so
@@ -593,6 +597,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             const asst = data.assistantMessage as ChatMessage | undefined;
             const meta = data.meta as { finishReason?: string } | undefined;
             const truncated = meta?.finishReason === "length";
+            setError(null);
             if (asst) {
               applyContent((m) => ({
                 ...asst,
@@ -763,6 +768,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             if (event === "done") {
               gotDone = true;
               setSending(false);
+              setError(null);
               applyContent((m) => (m._isStreaming ? { ...m, _isStreaming: false } : m));
               // If we re-attached to a live session that has now finished, pull
               // the freshly-persisted chat detail so the timeline shows the

@@ -1,12 +1,14 @@
 "use client";
 
 import { ListChecks, Loader2 } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 /**
  * Renders the agent's working plan (temp/plan.md) surfaced via plan_update SSE
- * events and persisted on the session row. Plain-text checklist with the
- * Status line highlighted, so a refresh restores exactly what the agent was
- * doing.
+ * events and persisted on the session row. Markdown is rendered (checklists,
+ * headings, bold) instead of shown as raw text, with the Status line
+ * highlighted, so a refresh restores exactly what the agent was doing.
  */
 export function AgentPlanPanel({ plan, isExecuting }: { plan: { content: string; step: string } | null; isExecuting: boolean }) {
   if (!plan) {
@@ -42,9 +44,38 @@ export function AgentPlanPanel({ plan, isExecuting }: { plan: { content: string;
             {statusLine}
           </div>
         )}
-        <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-300">
-          {plan.content}
-        </pre>
+        <div className="text-[11px] leading-relaxed text-slate-300">
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              p: ({ children }) => <p className="mb-1.5 last:mb-0">{children}</p>,
+              h1: ({ children }) => <p className="mb-1 mt-2 font-semibold text-slate-100 first:mt-0">{children}</p>,
+              h2: ({ children }) => <p className="mb-1 mt-2 font-semibold text-slate-100 first:mt-0">{children}</p>,
+              h3: ({ children }) => <p className="mb-1 mt-2 font-semibold text-slate-100 first:mt-0">{children}</p>,
+              ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
+              ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
+              li: ({ children }) => <li className="mb-0.5">{children}</li>,
+              input: ({ checked }) => (
+                <input type="checkbox" checked={!!checked} readOnly className="mr-1.5 accent-[#a78bfa]" />
+              ),
+              a: ({ href, children }) => (
+                <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2">
+                  {children}
+                </a>
+              ),
+              code: ({ className, children }) => {
+                const isBlock = className?.includes("language-");
+                if (isBlock) {
+                  return <pre className="my-1.5 overflow-x-auto border border-line bg-background p-1.5 font-mono text-[10px]">{children}</pre>;
+                }
+                return <code className="bg-surface-raised px-1 py-0.5 font-mono text-[10px] text-accent">{children}</code>;
+              },
+              hr: () => <hr className="my-2 border-line" />,
+            }}
+          >
+            {plan.content}
+          </ReactMarkdown>
+        </div>
       </div>
     </div>
   );

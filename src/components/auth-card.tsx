@@ -60,22 +60,28 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
   }
 
   return (
-    <div className="w-full max-w-md border border-line-strong bg-surface">
-      <div className="border-b border-line px-7 py-5">
-        <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-accent">Chatinterface</div>
-        <h1 className="mt-2 font-display text-xl font-semibold text-white">
-          {isLogin ? "Welcome back" : "Create a secure account"}
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          {isLogin
-            ? "Sign in to access your encrypted chats."
-            : "Username + strong password required. Passwords are never stored in plain text."}
-        </p>
+    <div className="border border-line-strong bg-surface">
+      <div className="flex items-center justify-between border-b border-line px-6 py-3.5">
+        <div className="font-mono text-[10px] uppercase tracking-[0.25em] text-slate-500">
+          {isLogin ? "Access" : "Provision"}
+        </div>
+        <div className="font-mono text-[10px] uppercase tracking-wide text-slate-600">
+          {isLogin ? "session" : "account"}
+        </div>
       </div>
 
-      <div className="px-7 py-6">
+      <div className="px-6 py-6">
+        <h2 className="font-display text-lg font-semibold text-white">
+          {isLogin ? "Sign in" : "Create account"}
+        </h2>
+        <p className="mt-1 text-sm text-slate-400">
+          {isLogin
+            ? "Authenticate to open the workspace."
+            : "Username and a strong password. Passwords are never stored in plain text."}
+        </p>
+
         {registered ? (
-          <div className="border border-ok/40 bg-ok/10 px-4 py-3 text-sm text-ok">
+          <div className="mt-5 border border-ok/40 bg-ok/10 px-4 py-3 text-sm text-ok">
             Account created successfully.{" "}
             <Link href="/login" className="underline underline-offset-2">
               Continue to login
@@ -83,7 +89,7 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
             .
           </div>
         ) : (
-          <form onSubmit={onSubmit} className="space-y-3">
+          <form onSubmit={onSubmit} className="mt-5 space-y-3">
             <label className="block">
               <span className="mb-1 block font-mono text-[11px] uppercase tracking-wide text-slate-500">Username</span>
               <div className="flex items-center gap-2 border border-line bg-background px-2.5 transition focus-within:border-accent/60">

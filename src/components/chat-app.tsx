@@ -1792,7 +1792,19 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             </div>
           </div>
 
-          <AgentProgressBar visible={agent.isAgentMode && agent.isExecuting} step={agent.plan?.step ?? agent.currentStep?.description} />
+          <AgentProgressBar
+            visible={agent.isAgentMode && agent.isExecuting}
+            step={agent.plan?.step ?? agent.currentStep?.description}
+            progress={
+              // `currentStep` only carries a meaningful fraction when the
+              // orchestrator emitted run_budget (total = wall-clock ms budget,
+              // number = elapsed). The loadSession placeholder {1,1} must not
+              // render as a full bar.
+              agent.currentStep && agent.currentStep.total > 1000
+                ? agent.currentStep.number / agent.currentStep.total
+                : null
+            }
+          />
 
           <div className="flex min-h-0 flex-1 flex-col px-4 py-3">
             <div ref={scrollContainerRef} className="relative flex-1 space-y-3 overflow-y-auto pb-2" onScroll={handleScroll}>
@@ -2054,6 +2066,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               artifacts={agent.artifacts}
               plan={agent.plan}
               isExecuting={agent.isExecuting}
+              terminalEntries={agent.terminalEntries}
+              onClearTerminal={agent.clearTerminal}
               onPreviewFile={(f) => setAgentFilePreview(f)}
             />
           </div>
@@ -2089,6 +2103,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 artifacts={agent.artifacts}
                 plan={agent.plan}
                 isExecuting={agent.isExecuting}
+                terminalEntries={agent.terminalEntries}
+                onClearTerminal={agent.clearTerminal}
                 onPreviewFile={(f) => { setAgentFilePreview(f); }}
               />
             </div>
@@ -2421,6 +2437,13 @@ function forwardAgentEvent(
     // updates live during a run instead of only on page refresh.
     case "plan_update":
       return { event: "plan_update", data };
+    // Run-time budget + budget-exceeded events are forwarded so the progress
+    // bar shows the wall-clock budget and the terminal surfaces an exceeded
+    // notice (previously dropped — the sidebar never saw them).
+    case "run_budget":
+      return { event: "run_budget", data };
+    case "budget_exceeded":
+      return { event: "budget_exceeded", data };
     default:
       return null;
   }
@@ -2467,7 +2490,9 @@ function CustomAgentsModal({
   // effect on every keystroke and refocus the dialog container, stealing focus
   // from the text input after one character.
   const draftRef = useRef<DraftAgent | null>(null);
-  draftRef.current = draft;
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
 
   // Focus the dialog container once on mount.
   useEffect(() => {

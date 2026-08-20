@@ -660,16 +660,36 @@ async function handleAgentMessage(input: {
 
         controller.close();
       } catch (error) {
+        // Surface the artifacts that were produced before the failure/stop so
+        // the client's Artifacts panel is not wiped to empty on abort.
+        const partialArtifacts = await prisma.agentArtifact
+          .findMany({ where: { sessionId } })
+          .catch(() => []);
+        const artifactsPayload = partialArtifacts.map((a) => ({
+          id: a.id,
+          sessionId: a.sessionId,
+          fileName: a.fileName,
+          mimeType: a.mimeType,
+          size: a.size,
+          kind: a.kind,
+          storagePath: a.storagePath,
+          description: a.description ?? undefined,
+          createdAt: a.createdAt.toISOString(),
+        }));
+
         if ((error as Error).name === "AbortError") {
           await prisma.agentSession.update({
             where: { id: sessionId },
             data: { status: "idle", errorMessage: "Stopped by user", completedAt: new Date() },
           });
+          const finalSession = await prisma.agentSession
+            .findUnique({ where: { id: sessionId } })
+            .catch(() => null);
           sendSseEvent(controller, "error", { message: "Stopped by user" });
           sendSseEvent(controller, "done", {
-            session: { ...agentSession!, status: "idle" },
-            artifacts: [],
-            meta: { totalToolCalls: 0, totalDurationMs: 0 },
+            session: finalSession ?? { ...agentSession!, status: "idle" },
+            artifacts: artifactsPayload,
+            meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
           });
         } else {
           console.error("[Agent Execution Error]", error);
@@ -678,11 +698,14 @@ async function handleAgentMessage(input: {
             where: { id: sessionId },
             data: { status: "error", errorMessage: errMsg, completedAt: new Date() },
           });
+          const finalSession = await prisma.agentSession
+            .findUnique({ where: { id: sessionId } })
+            .catch(() => null);
           sendSseEvent(controller, "error", { message: "Agent execution failed" });
           sendSseEvent(controller, "done", {
-            session: { ...agentSession!, status: "error" },
-            artifacts: [],
-            meta: { totalToolCalls: 0, totalDurationMs: 0 },
+            session: finalSession ?? { ...agentSession!, status: "error" },
+            artifacts: artifactsPayload,
+            meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
           });
         }
         controller.close();

@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useCallback } from "react";
-import { FolderTree, Package, ListChecks, ChevronRight, ChevronLeft } from "lucide-react";
+import { FolderTree, Package, ListChecks, TerminalSquare, ChevronRight, ChevronLeft } from "lucide-react";
 import { AgentFileExplorer } from "./AgentFileExplorer";
 import { AgentArtifactsPanel } from "./AgentArtifactsPanel";
 import { AgentPlanPanel } from "./AgentPlanPanel";
-import type { AgentUIState } from "./use-agent";
+import { AgentTerminal } from "./AgentTerminal";
+import type { AgentUIState, TerminalEntry } from "./use-agent";
 import type { AgentArtifact } from "@/lib/agent/types";
 
 export function AgentSidebar({
@@ -17,6 +18,8 @@ export function AgentSidebar({
   artifacts,
   plan,
   isExecuting,
+  terminalEntries,
+  onClearTerminal,
   onPreviewFile,
 }: {
   open: boolean;
@@ -27,6 +30,8 @@ export function AgentSidebar({
   artifacts: AgentArtifact[];
   plan: { content: string; step: string } | null;
   isExecuting: boolean;
+  terminalEntries: TerminalEntry[];
+  onClearTerminal: () => void;
   onPreviewFile?: (file: { path: string; name: string; mimeType: string }) => void;
 }) {
   // Keyboard: Escape only closes on mobile; desktop uses toggle button
@@ -61,6 +66,7 @@ export function AgentSidebar({
     { id: "files" as const, label: "Files", icon: FolderTree },
     { id: "plan" as const, label: "Plan", icon: ListChecks },
     { id: "artifacts" as const, label: "Artifacts", icon: Package },
+    { id: "terminal" as const, label: "Terminal", icon: TerminalSquare },
   ];
 
   return (
@@ -150,6 +156,9 @@ export function AgentSidebar({
             )}
             {activeTab === "artifacts" && (
               <AgentArtifactsPanel artifacts={artifacts} sessionId={sessionId} />
+            )}
+            {activeTab === "terminal" && (
+              <AgentTerminal entries={terminalEntries} isExecuting={isExecuting} onClear={onClearTerminal} />
             )}
           </div>
         </div>
