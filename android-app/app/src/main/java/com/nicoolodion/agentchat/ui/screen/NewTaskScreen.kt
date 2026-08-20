@@ -12,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.nicoolodion.agentchat.data.CreateTaskRequest
+import com.nicoolodion.agentchat.data.describeError
 import com.nicoolodion.agentchat.ui.ApiProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,7 +82,7 @@ fun NewTaskScreen(onSubmitted: () -> Unit) {
                             selectedUris = emptyList()
                             onSubmitted()
                         } catch (e: Exception) {
-                            error = e.message ?: "Failed to start task"
+                            error = describeError(e)
                         } finally {
                             loading = false
                         }

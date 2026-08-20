@@ -7,6 +7,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
@@ -16,6 +17,7 @@ import retrofit2.http.POST
 import retrofit2.http.Part
 import retrofit2.http.Path
 import retrofit2.http.Query
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 data class PairRequest(val username: String, val password: String, val installId: String, val label: String? = null)
@@ -58,6 +60,27 @@ data class TaskResult(
 data class UploadResponse(val attachments: List<UploadAttachment>)
 data class UploadAttachment(val id: String, val fileName: String, val mimeType: String, val size: Int, val kind: String)
 
+/**
+ * Convert a Retrofit/OkHttp failure into a readable message. The reverse proxy
+ * (nginx auth_basic) rejects unauthenticated requests with its own 401 HTML —
+ * distinguish that from the app's own 401 ("invalid credentials") so the user
+ * knows to fill in the proxy access fields.
+ */
+fun describeError(t: Throwable): String {
+    if (t is HttpException) {
+        val wwwAuth = t.response()?.headers()?.get("WWW-Authenticate") ?: ""
+        return when {
+            t.code() == 401 && wwwAuth.contains("Basic", ignoreCase = true) ->
+                "The server requires proxy access credentials (nginx). " +
+                    "Expand \"Proxy access\" and enter them, or check the server URL."
+            t.code() == 401 ->
+                "Invalid username or password."
+            else -> t.message() ?: "Request failed (HTTP ${t.code()})"
+        }
+    }
+    return t.message ?: "Request failed"
+}
+
 interface AgentApi {
     @POST("api/mobile/pair")
     suspend fun pair(@Body body: PairRequest): PairResponse
@@ -85,10 +108,24 @@ interface AgentApi {
 object ApiFactory {
     private val moshi: Moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
 
-    fun create(serverUrl: String, token: String?): AgentApi {
+    fun create(serverUrl: String, token: String?, proxyUser: String? = null, proxyPassword: String? = null): AgentApi {
         val authInterceptor = Interceptor { chain ->
             val req = chain.request().newBuilder()
-                .apply { if (!token.isNullOrEmpty()) addHeader("Authorization", "Bearer $token") }
+                .apply {
+                    // nginx auth_basic consumes the standard Authorization
+                    // header, so when proxy credentials are configured they
+                    // take that slot and the app's bearer token moves to
+                    // X-Mobile-Token (the server accepts either).
+                    if (!proxyUser.isNullOrEmpty() || !proxyPassword.isNullOrEmpty()) {
+                        val encoded = Base64.getEncoder().encodeToString(
+                            "${proxyUser ?: ""}:${proxyPassword ?: ""}".toByteArray(Charsets.UTF_8),
+                        )
+                        addHeader("Authorization", "Basic $encoded")
+                        if (!token.isNullOrEmpty()) addHeader("X-Mobile-Token", token)
+                    } else if (!token.isNullOrEmpty()) {
+                        addHeader("Authorization", "Bearer $token")
+                    }
+                }
                 .build()
             chain.proceed(req)
         }

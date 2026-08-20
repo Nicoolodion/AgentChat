@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.mikepenz.markdown.m3.Markdown
 import com.nicoolodion.agentchat.data.TaskResult
+import com.nicoolodion.agentchat.data.describeError
 import com.nicoolodion.agentchat.ui.ApiProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -29,7 +30,10 @@ fun TaskDetailScreen(taskId: String) {
             try {
                 val r = withContext(Dispatchers.IO) { ApiProvider.api().getResult(taskId) }
                 result = r
-            } catch (_: Exception) { }
+                error = null
+            } catch (e: Exception) {
+                error = describeError(e)
+            }
             if (result?.status == "done" || result?.status == "error" || result?.status == "suppressed") break
             delay(3000)
         }

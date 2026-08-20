@@ -28,14 +28,6 @@ import type {
   UploadedAttachment,
 } from "@/lib/chat-types";
 import { decodeUserAttachmentsPayload, encodeUserAttachmentsPayload } from "@/lib/chat-types";
-import { getBasicAuthHeader } from "@/lib/basic-auth";
-
-// Merge the (optional) reverse-proxy basic-auth header into a fetch call so a
-// nginx auth_basic layer in front of the app lets the SSE stream through.
-function authHeaders(headers: Record<string, string> = {}): Record<string, string> {
-  const basic = getBasicAuthHeader();
-  return basic ? { ...headers, Authorization: basic } : headers;
-}
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -347,7 +339,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       try {
         const res = await fetch(`/api/chats/${targetChatId}/messages`, {
           method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
+          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
           body: JSON.stringify({
             content,
             attachments: atts.map((a) => a.id),
@@ -568,7 +560,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       try {
         const res = await fetch(`/api/chats/${targetChatId}/messages/${messageId}/continue`, {
           method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json", "X-Requested-With": "ChatInterface" }),
+          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
           signal: sendAbortRef.current.signal,
         });
 
@@ -683,7 +675,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
 
         try {
           const res = await fetch(`/api/agent/sessions/${agentSessionId}/stream`, {
-            headers: authHeaders(),
+            headers: {},
             signal: ac.signal,
           });
           if (!res.ok || !res.body) {

@@ -6,7 +6,6 @@ import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
 import type { Pluggable } from "unified";
 
-import { getBasicAuthHeader } from "@/lib/basic-auth";
 import {
   Bot,
   Brain,
@@ -81,7 +80,6 @@ async function apiFetch<T>(input: string, init?: RequestInit): Promise<T> {
     headers: {
       "Content-Type": "application/json",
       "X-Requested-With": "ChatInterface",
-      ...(getBasicAuthHeader() ? { Authorization: getBasicAuthHeader() } : {}),
       ...(init?.headers ?? {}),
     },
   });

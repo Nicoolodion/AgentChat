@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.nicoolodion.agentchat.data.TaskRow
+import com.nicoolodion.agentchat.data.describeError
 import com.nicoolodion.agentchat.ui.ApiProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,7 +32,10 @@ fun TaskListScreen(onOpenTask: (String) -> Unit, onNewTask: () -> Unit, onSettin
         while (true) {
             try {
                 tasks = withContext(Dispatchers.IO) { ApiProvider.api().listTasks() }.tasks
-            } catch (_: Exception) { }
+                error = null
+            } catch (e: Exception) {
+                error = describeError(e)
+            }
             delay(5000)
         }
     }

@@ -26,9 +26,18 @@ export function createMobileToken(): string {
  * exact same userKey used everywhere else for at-rest encryption.
  */
 export async function resolveMobileAuth(request: Request): Promise<MobileAuthContext | null> {
+  // The token normally rides in `Authorization: Bearer ...`. When a reverse
+  // proxy with basic auth (nginx auth_basic) is in front of the app, that
+  // header slot is taken by the proxy credentials, so the app sends the
+  // bearer token in `X-Mobile-Token` instead — accept either.
   const header = request.headers.get("authorization") ?? "";
-  if (!header.toLowerCase().startsWith("bearer ")) return null;
-  const token = header.slice(7).trim();
+  const mobileHeader = request.headers.get("x-mobile-token") ?? "";
+  let token: string | null = null;
+  if (header.toLowerCase().startsWith("bearer ")) {
+    token = header.slice(7).trim();
+  } else if (mobileHeader) {
+    token = mobileHeader.trim();
+  }
   if (!token) return null;
 
   const tokenHash = hashToken(token);

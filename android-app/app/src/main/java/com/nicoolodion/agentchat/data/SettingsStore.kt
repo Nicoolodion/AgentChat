@@ -44,6 +44,14 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_USER_ID, null)
         set(v) = prefs.edit().putString(KEY_USER_ID, v).apply()
 
+    var proxyUser: String?
+        get() = prefs.getString(KEY_PROXY_USER, null)
+        set(v) = prefs.edit().putString(KEY_PROXY_USER, v).apply()
+
+    var proxyPassword: String?
+        get() = prefs.getString(KEY_PROXY_PASS, null)
+        set(v) = prefs.edit().putString(KEY_PROXY_PASS, v).apply()
+
     fun clear() {
         prefs.edit().clear().apply()
     }
@@ -58,5 +66,7 @@ class SettingsStore(context: Context) {
         private const val KEY_NTFY_AUTH = "ntfy_auth"
         private const val KEY_NTFY_BASE = "ntfy_base"
         private const val KEY_USER_ID = "user_id"
+        private const val KEY_PROXY_USER = "proxy_user"
+        private const val KEY_PROXY_PASS = "proxy_password"
     }
 }

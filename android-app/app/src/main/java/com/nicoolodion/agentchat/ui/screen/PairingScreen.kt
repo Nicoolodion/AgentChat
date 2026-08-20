@@ -4,14 +4,13 @@ import android.provider.Settings as AndroidSettings
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.nicoolodion.agentchat.AgentChatApp
 import com.nicoolodion.agentchat.data.ApiFactory
 import com.nicoolodion.agentchat.data.PairRequest
-import com.nicoolodion.agentchat.ui.ApiProvider
+import com.nicoolodion.agentchat.data.describeError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,6 +24,9 @@ fun PairingScreen(onPaired: () -> Unit) {
     var serverUrl by remember { mutableStateOf(store.serverUrl) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var proxyUser by remember { mutableStateOf(store.proxyUser ?: "") }
+    var proxyPassword by remember { mutableStateOf(store.proxyPassword ?: "") }
+    var showProxy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
 
@@ -55,6 +57,30 @@ fun PairingScreen(onPaired: () -> Unit) {
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
+            // The Android app can't rely on a browser-style basic-auth popup,
+            // so the nginx proxy account is entered here and sent with every
+            // request. It is optional — leave it collapsed when the domain is
+            // not protected.
+            TextButton(onClick = { showProxy = !showProxy }) {
+                Text(if (showProxy) "Hide proxy access (optional)" else "Proxy access (optional)")
+            }
+            if (showProxy) {
+                OutlinedTextField(
+                    value = proxyUser,
+                    onValueChange = { proxyUser = it },
+                    label = { Text("Proxy username (nginx)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = proxyPassword,
+                    onValueChange = { proxyPassword = it },
+                    label = { Text("Proxy password (nginx)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {
@@ -66,7 +92,7 @@ fun PairingScreen(onPaired: () -> Unit) {
                                 AgentChatApp.instance.contentResolver,
                                 AndroidSettings.Secure.ANDROID_ID,
                             ) ?: "android-install"
-                            val api = ApiFactory.create(serverUrl.trimEnd('/'), null)
+                            val api = ApiFactory.create(serverUrl.trimEnd('/'), null, proxyUser.trim(), proxyPassword)
                             val res = withContext(Dispatchers.IO) {
                                 api.pair(PairRequest(username.trim(), password, installId))
                             }
@@ -76,9 +102,11 @@ fun PairingScreen(onPaired: () -> Unit) {
                             store.ntfyTopic = res.ntfyTopic
                             store.ntfyAuth = res.ntfyAuth
                             store.ntfyBaseUrl = res.ntfyBaseUrl
+                            store.proxyUser = proxyUser.trim().ifBlank { null }
+                            store.proxyPassword = proxyPassword.ifBlank { null }
                             onPaired()
                         } catch (e: Exception) {
-                            error = e.message ?: "Pairing failed"
+                            error = describeError(e)
                         } finally {
                             loading = false
                         }

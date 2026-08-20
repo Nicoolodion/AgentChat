@@ -39,7 +39,7 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     // Surface the specific validation problem instead of a generic 400 so the
     // user can tell what to fix (or whether the request body was mangled by a
-    // proxy / basic-auth layer in front of the app).
+    // reverse proxy in front of the app).
     const firstIssue = parsed.error.issues[0];
     const detail = firstIssue
       ? firstIssue.code === "invalid_type" && "received" in firstIssue && firstIssue.received === "undefined"
