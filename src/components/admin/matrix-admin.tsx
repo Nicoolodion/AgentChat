@@ -833,7 +833,7 @@ function CreatePersonaModal({ onClose, onCreated }: { onClose: () => void; onCre
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Emilia"
+              placeholder="e.g. Assistant"
               autoFocus
               className="w-full border border-line bg-background px-3 py-2 text-sm text-white outline-none transition focus:border-accent/60"
               onKeyDown={(e) => e.key === "Enter" && submit()}
