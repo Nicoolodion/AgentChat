@@ -4,6 +4,7 @@
  * `:online` web-search suffix, Neuralwatt energy metrics) are behavior flags
  * on the provider config, not hardcoded switches.
  */
+import OpenAI from "openai";
 import type {
   ChatCompletionMessageParam,
 } from "openai/resources/chat/completions/completions";
@@ -27,6 +28,53 @@ import {
   resolveProviderWith,
   normalizeDefaultModel,
 } from "./registry";
+import type { ResolvedProvider } from "./types";
+
+/**
+ * CommandCode (and any provider speaking the same API) answers 422
+ * cmd_zdr_no_providers when x-cmd-zdr is set but the model has no
+ * ZDR-capable upstream. Detected so the caller can retry without the header.
+ */
+export function isZdrNoProvidersError(error: unknown): boolean {
+  const err = error as {
+    status?: number;
+    code?: string;
+    message?: string;
+    error?: { code?: string; error?: { code?: string } } | null;
+  } | null;
+  if (!err || err.status !== 422) return false;
+  if (typeof err.code === "string" && err.code.includes("cmd_zdr_no_providers")) return true;
+  const code = err.error?.code ?? err.error?.error?.code;
+  if (typeof code === "string" && code.includes("cmd_zdr_no_providers")) return true;
+  return typeof err.message === "string" && err.message.includes("cmd_zdr_no_providers");
+}
+
+/**
+ * Run a chat.completions.create against the provider's client, sending the
+ * provider's ZDR header (e.g. CommandCode's x-cmd-zdr: 1) when configured. If
+ * the provider answers 422 cmd_zdr_no_providers (model has no ZDR-capable
+ * upstream), retry once without the header — ZDR is used when possible, not
+ * mandated. Returns whether the fallback was needed so callers can surface it.
+ */
+export async function createWithZdrFallback<T>(
+  provider: ResolvedProvider,
+  run: (client: OpenAI) => Promise<T>,
+): Promise<{ result: T; zdrFallback: boolean }> {
+  try {
+    return { result: await run(getClientFor(provider)), zdrFallback: false };
+  } catch (error) {
+    if (provider.config.headers?.["x-cmd-zdr"] === undefined || !isZdrNoProvidersError(error)) {
+      throw error;
+    }
+    console.warn(
+      `[Providers] ${provider.config.displayName}: model has no ZDR-capable upstream — retrying without x-cmd-zdr.`,
+    );
+    return {
+      result: await run(getClientFor(provider, { omitHeaders: ["x-cmd-zdr"] })),
+      zdrFallback: true,
+    };
+  }
+}
 
 /**
  * Apply (or remove) the `:online` web-search suffix on the model id sent to
@@ -116,6 +164,8 @@ export type CompletionResult = {
    * to the client so it can offer a "Continue generating" action.
    */
   finishReason?: string;
+  /** True when the request had to be retried without the ZDR header. */
+  zdrFallback?: boolean;
 };
 
 export async function runModelCompletion(input: {
@@ -166,7 +216,6 @@ export async function streamCompletionWithCallbacks(
   }
 
   const startTime = Date.now();
-  const client = getClientFor(route.provider);
   const model = applyWebSearchSuffix(resolvedModel, input.webSearchEnabled);
   const attachments = input.attachments ?? [];
 
@@ -225,6 +274,7 @@ export async function streamCompletionWithCallbacks(
   };
 
   let lastFinishReason: string | undefined;
+  let streamZdrFallback = false;
 
   const drain = async (response: AsyncIterable<StreamChunk>) => {
     for await (const chunk of response) {
@@ -259,9 +309,14 @@ export async function streamCompletionWithCallbacks(
 
   try {
     createOptions.messages = conversation;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response = await client.chat.completions.create(createOptions as any) as any;
+    const { result: response, zdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
+      route.provider,
+      (client) =>
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        client.chat.completions.create(createOptions as any) as any,
+    );
     await drain(response);
+    streamZdrFallback = zdrFallback;
   } catch (error) {
     if (!usingCompressedAttachments && attachments.length > 0 && isOversizeModelError(error)) {
       usingCompressedAttachments = true;
@@ -278,9 +333,14 @@ export async function streamCompletionWithCallbacks(
       });
 
       createOptions.messages = conversation;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const retryResponse = await client.chat.completions.create(createOptions as any) as any;
+      const { result: retryResponse, zdrFallback: retryZdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
+        route.provider,
+        (client) =>
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          client.chat.completions.create(createOptions as any) as any,
+      );
       await drain(retryResponse);
+      streamZdrFallback = retryZdrFallback;
     } else {
       throw error;
     }
@@ -306,6 +366,7 @@ export async function streamCompletionWithCallbacks(
     energyKwh,
     energyDurationSeconds,
     finishReason: lastFinishReason,
+    zdrFallback: streamZdrFallback || undefined,
     ttftMs: ttftMs ?? Date.now() - startTime,
   };
 }
@@ -337,7 +398,6 @@ export async function generateChatTitle({
     return "New chat";
   }
 
-  const client = getClientFor(route.provider);
   const apiModel = route.apiModelId;
 
   const maxAttempts = 3;
@@ -345,18 +405,20 @@ export async function generateChatTitle({
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const response = await client.chat.completions.create({
-        model: apiModel,
-        messages: [
-          { role: "system", content: TITLE_SYSTEM_PROMPT },
-          {
-            role: "user",
-            content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
-          },
-        ],
-        max_tokens: 60,
-        temperature: 0.3,
-      });
+      const { result: response } = await createWithZdrFallback(route.provider, (client) =>
+        client.chat.completions.create({
+          model: apiModel,
+          messages: [
+            { role: "system", content: TITLE_SYSTEM_PROMPT },
+            {
+              role: "user",
+              content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
+            },
+          ],
+          max_tokens: 60,
+          temperature: 0.3,
+        }),
+      );
 
       const rawTitle =
         response.choices?.[0]?.message?.content?.trim() ?? "";

@@ -1,12 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyWebSearchSuffix,
   buildResolvedProviders,
   defaultNamespaceProviderFor,
+  envSeedProviders,
+  fetchProviderModels,
   getOpenAIClientForModel,
   getProviderBehaviors,
   hasModelBehaviorWith,
+  isZdrNoProvidersError,
   listProviders,
   normalizeDefaultModel,
   normalizeModelIdFor,
@@ -305,6 +308,62 @@ describe("getOpenAIClientForModel", () => {
     setProvidersForTests([makeProvider(commandcodeSeed())]);
     const client = getOpenAIClientForModel("cmd:deepseek/deepseek-v4-flash");
     expect(typeof client.chat.completions.create).toBe("function");
+  });
+});
+
+describe("fetchProviderModels", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("namespaces generic catalog rows with the provider prefix", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ data: [
+        { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash" },
+        { id: "claude-sonnet-4-6" },
+      ] }), { status: 200 }),
+    ));
+    const models = await fetchProviderModels(makeProvider(commandcodeSeed()));
+    // Regression: without the prefix these bare ids routed to the
+    // default-namespace provider (NanoGPT) and failed with "Model not found".
+    expect(models.map((m) => m.id)).toEqual([
+      "cmd:deepseek/deepseek-v4-flash",
+      "cmd:claude-sonnet-4-6",
+    ]);
+    expect(models[0].source).toBe("commandcode");
+    expect(models[0].displayName).toBe("DeepSeek V4 Flash");
+  });
+
+  it("leaves rows of a prefix-less provider unprefixed", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ data: [{ id: "gpt-4o" }] }), { status: 200 }),
+    ));
+    const models = await fetchProviderModels(makeProvider(nanogptSeed()));
+    expect(models.map((m) => m.id)).toEqual(["gpt-4o"]);
+  });
+});
+
+describe("isZdrNoProvidersError", () => {
+  it("detects the CommandCode 422 zdr error in all body shapes", () => {
+    expect(isZdrNoProvidersError({ status: 422, error: { code: "cmd_zdr_no_providers" } })).toBe(true);
+    expect(isZdrNoProvidersError({ status: 422, code: "cmd_zdr_no_providers" })).toBe(true);
+    expect(isZdrNoProvidersError({ status: 422, message: "422 cmd_zdr_no_providers" })).toBe(true);
+  });
+
+  it("ignores unrelated errors", () => {
+    expect(isZdrNoProvidersError({ status: 400, error: { code: "unsupported_model" } })).toBe(false);
+    expect(isZdrNoProvidersError({ status: 422, error: { code: "something_else" } })).toBe(false);
+    expect(isZdrNoProvidersError(new Error("boom"))).toBe(false);
+  });
+});
+
+describe("envSeedProviders", () => {
+  it("seeds an active CommandCode provider with the ZDR header by default", () => {
+    const cmd = envSeedProviders().find((p) => p.id === "commandcode");
+    if (cmd) {
+      expect(cmd.prefix).toBe("cmd:");
+      expect(cmd.headers?.["x-cmd-zdr"]).toBe("1");
+    }
   });
 });
 

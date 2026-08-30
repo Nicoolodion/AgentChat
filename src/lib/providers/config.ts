@@ -72,6 +72,9 @@ export function envSeedProviders(): ProviderConfig[] {
       baseUrl: env.COMMANDCODE_BASE_URL,
       apiKey: env.COMMANDCODE_API_KEY,
       prefix: "cmd:",
+      // Prefer ZDR-capable upstreams; completion.ts automatically retries
+      // without the header when a model has none (422 cmd_zdr_no_providers).
+      headers: { "x-cmd-zdr": "1" },
     });
   }
   return seeds;

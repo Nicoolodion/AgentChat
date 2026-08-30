@@ -347,6 +347,7 @@ export async function POST(
             ttftMs: completion.ttftMs,
             avgTokensPerSecond,
             finishReason: completion.finishReason,
+            zdrFallback: completion.zdrFallback,
           },
         });
 

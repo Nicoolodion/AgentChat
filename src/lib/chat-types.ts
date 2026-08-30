@@ -68,6 +68,9 @@ export type ChatMessage = {
    *  (output truncated by max_output_tokens). Surfaces a "Continue generating"
    *  action. Transient — not persisted. */
   _truncated?: boolean;
+  /** True when the request had to be retried without the provider's ZDR
+   *  header (model has no ZDR-capable upstream). Transient — not persisted. */
+  _zdrFallback?: boolean;
 };
 
 export type ChatDetail = {

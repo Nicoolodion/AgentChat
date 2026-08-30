@@ -99,28 +99,50 @@ export function hasModelBehaviorWith(
 
 const clientCache = new Map<string, OpenAI>();
 
-function clientFingerprint(provider: ResolvedProvider): string {
-  return [
-    provider.config.baseUrl,
-    provider.config.apiKey,
-    JSON.stringify(provider.config.headers ?? {}),
-  ].join("|");
-}
-
 /** OpenAI client for a provider, cached by endpoint+key+headers fingerprint. */
-export function getClientFor(provider: ResolvedProvider): OpenAI {
-  const key = clientFingerprint(provider);
+export function getClientFor(
+  provider: ResolvedProvider,
+  opts?: { omitHeaders?: string[] },
+): OpenAI {
+  const headers = opts?.omitHeaders?.length
+    ? Object.fromEntries(
+        Object.entries(provider.config.headers ?? {}).filter(
+          ([k]) => !opts.omitHeaders!.includes(k),
+        ),
+      )
+    : provider.config.headers ?? {};
+  const key = [provider.config.baseUrl, provider.config.apiKey, JSON.stringify(headers)].join("|");
   let client = clientCache.get(key);
   if (!client) {
     if (clientCache.size > 32) clientCache.clear();
     client = new OpenAI({
       apiKey: provider.config.apiKey || "missing",
       baseURL: provider.config.baseUrl,
-      defaultHeaders: provider.config.headers,
+      defaultHeaders: Object.keys(headers).length > 0 ? headers : undefined,
     });
     clientCache.set(key, client);
   }
   return client;
+}
+
+/**
+ * Resolve and validate the provider for a model id, throwing a descriptive
+ * error when nothing routes to it or its key is missing. For call sites that
+ * need the provider object (e.g. createWithZdrFallback) instead of a client.
+ */
+export function requireProviderForModel(modelId: string): ResolvedProvider {
+  const route = resolveProviderForModel(modelId);
+  if (!route) {
+    throw new Error(
+      `No provider is configured for model "${modelId}". Add one to data/providers.json or set the provider API-key env vars.`,
+    );
+  }
+  if (!route.provider.active) {
+    throw new Error(
+      `Provider "${route.provider.config.displayName}" has no API key configured — set apiKey/apiKeyEnv for it in the provider config (or the matching env var).`,
+    );
+  }
+  return route.provider;
 }
 
 // ── Snapshot-backed wrappers (call sites use these) ──────────────────────────
@@ -150,18 +172,7 @@ export function hasModelBehavior(
  * surface it as the run's failure message.
  */
 export function getOpenAIClientForModel(modelId: string): OpenAI {
-  const route = resolveProviderForModel(modelId);
-  if (!route) {
-    throw new Error(
-      `No provider is configured for model "${modelId}". Add one to ${"data/providers.json"} or set the provider API-key env vars.`,
-    );
-  }
-  if (!route.provider.active) {
-    throw new Error(
-      `Provider "${route.provider.config.displayName}" has no API key configured — set apiKey/apiKeyEnv for it in the provider config (or the matching env var).`,
-    );
-  }
-  return getClientFor(route.provider);
+  return getClientFor(requireProviderForModel(modelId));
 }
 
 /** Picker section metadata for the active providers, in config order. */

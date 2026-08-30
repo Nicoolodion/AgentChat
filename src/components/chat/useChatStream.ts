@@ -463,7 +463,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
               });
             }
             if (asst) {
-              const meta = data.meta as { finishReason?: string } | undefined;
+              const meta = data.meta as { finishReason?: string; zdrFallback?: boolean } | undefined;
               const truncated = meta?.finishReason === "length";
               applyContent((m) => ({
                 ...asst,
@@ -478,6 +478,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                 contentSegments: asst.contentSegments ?? m.contentSegments,
                 avgTokensPerSecond: asst.avgTokensPerSecond ?? m.avgTokensPerSecond,
                 _truncated: truncated,
+                _zdrFallback: meta?.zdrFallback === true,
               }));
             } else {
               applyContent((m) => ({ ...m, _isStreaming: false }));
@@ -595,7 +596,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           }
           if (event === "done") {
             const asst = data.assistantMessage as ChatMessage | undefined;
-            const meta = data.meta as { finishReason?: string } | undefined;
+            const meta = data.meta as { finishReason?: string; zdrFallback?: boolean } | undefined;
             const truncated = meta?.finishReason === "length";
             setError(null);
             if (asst) {
@@ -607,6 +608,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                 contentSegments: asst.contentSegments ?? m.contentSegments,
                 toolCalls: asst.toolCalls ?? m.toolCalls,
                 _truncated: truncated,
+                _zdrFallback: meta?.zdrFallback === true,
               }));
             } else {
               applyContent((m) => ({ ...m, _isStreaming: false, _truncated: truncated }));

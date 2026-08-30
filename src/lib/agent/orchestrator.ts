@@ -14,9 +14,10 @@ import type { ChatCompletionMessageParam } from "openai/resources/chat/completio
 import type { MessageSegment, ReasoningEffort } from "@/lib/chat-types";
 import { env } from "@/lib/env";
 import {
-  getOpenAIClientForModel,
+  createWithZdrFallback,
   hasModelBehavior,
   normalizeDefaultModel,
+  requireProviderForModel,
   resolveApiModelId,
   resolveReasoningEffort,
 } from "@/lib/providers";
@@ -993,7 +994,7 @@ export async function runAgentExecution(input: {
     // model), not at an arbitrary fixed threshold.
     const compactedMessages = compactToolHistory(trimmedMessages, modelContextLength);
     const apiModel = resolveApiModelId(model);
-    const client = getOpenAIClientForModel(model);
+    const provider = requireProviderForModel(model);
     const createOptions: Record<string, unknown> = {
       model: apiModel,
       messages: compactedMessages,
@@ -1032,12 +1033,14 @@ export async function runAgentExecution(input: {
     );
     const useSentinelSplitter = hasModelBehavior(model, "sentinelReasoningSplitter");
     try {
-      response = await client.chat.completions.create(
+      response = await createWithZdrFallback<AsyncIterable<unknown>>(provider, (client) =>
+        client.chat.completions.create(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          createOptions as any,
+          { signal },
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        createOptions as any,
-        { signal },
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ) as any;
+        ) as any,
+      ).then(({ result }) => result);
     } catch (streamErr) {
       if ((streamErr as Error).name === "AbortError") throw streamErr;
       consecutiveStreamErrors++;
@@ -2523,21 +2526,22 @@ print(json.dumps(out))
       const results: Array<{ path: string; content: string; ok: boolean; error?: string }> = [];
 
       async function analyzeWithModel(imagePath: string, dataUrl: string, useDetail: "high" | "low", modelId: string): Promise<{ content: string; status: VisionResponseStatus; error?: string }> {
-        const client = getOpenAIClientForModel(modelId);
-        const response = await client.chat.completions.create({
-          model: resolveApiModelId(modelId),
-          messages: [
-            { role: "system", content: VISION_SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: fullPrompt },
-                { type: "image_url", image_url: { url: dataUrl, detail: useDetail } },
-              ],
-            },
-          ],
-          max_tokens: 1024,
-        });
+        const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+          client.chat.completions.create({
+            model: resolveApiModelId(modelId),
+            messages: [
+              { role: "system", content: VISION_SYSTEM_PROMPT },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: fullPrompt },
+                  { type: "image_url", image_url: { url: dataUrl, detail: useDetail } },
+                ],
+              },
+            ],
+            max_tokens: 1024,
+          }),
+        ).then(({ result }) => result);
         const content = response.choices[0]?.message?.content ?? "";
         const status = classifyImageResponse(content);
         return { content, status, error: status === "empty" ? "Empty response from vision model" : undefined };
@@ -2633,18 +2637,19 @@ print(json.dumps(out))
           for (const modelId of candidateModels) {
             for (const useDetail of [detail, "low"] as const) {
               try {
-                const client = getOpenAIClientForModel(modelId);
-                const response = await client.chat.completions.create({
-                  model: resolveApiModelId(modelId),
-                  messages: [
-                    { role: "system", content: VISION_SYSTEM_PROMPT },
-                    { role: "user", content: [
-                      { type: "text", text: multiPrompt },
-                      ...loaded.map((im) => ({ type: "image_url" as const, image_url: { url: im.dataUrl, detail: useDetail } })),
-                    ] },
-                  ],
-                  max_tokens: 2048,
-                });
+                const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+                  client.chat.completions.create({
+                    model: resolveApiModelId(modelId),
+                    messages: [
+                      { role: "system", content: VISION_SYSTEM_PROMPT },
+                      { role: "user", content: [
+                        { type: "text", text: multiPrompt },
+                        ...loaded.map((im) => ({ type: "image_url" as const, image_url: { url: im.dataUrl, detail: useDetail } })),
+                      ] },
+                    ],
+                    max_tokens: 2048,
+                  }),
+                ).then(({ result }) => result);
                 const content = response.choices[0]?.message?.content ?? "";
                 const status = classifyImageResponse(content);
                 if (status === "ok") {
@@ -2868,18 +2873,19 @@ print(json.dumps(out))
         for (const modelId of candidateModels) {
           for (const useDetail of [detail, "low"] as const) {
             try {
-              const client = getOpenAIClientForModel(modelId);
-              const response = await client.chat.completions.create({
-                model: resolveApiModelId(modelId),
-                messages: [
-                  { role: "system", content: VISION_SYSTEM_PROMPT },
-                  { role: "user", content: [
-                    { type: "text", text: prompt },
-                    ...frames.map((f) => ({ type: "image_url" as const, image_url: { url: f.dataUrl, detail: useDetail } })),
-                  ] },
-                ],
-                max_tokens: 1600,
-              });
+              const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+                client.chat.completions.create({
+                  model: resolveApiModelId(modelId),
+                  messages: [
+                    { role: "system", content: VISION_SYSTEM_PROMPT },
+                    { role: "user", content: [
+                      { type: "text", text: prompt },
+                      ...frames.map((f) => ({ type: "image_url" as const, image_url: { url: f.dataUrl, detail: useDetail } })),
+                    ] },
+                  ],
+                  max_tokens: 1600,
+                }),
+              ).then(({ result }) => result);
               const content = response.choices[0]?.message?.content ?? "";
               const st = classifyImageResponse(content);
               if (st === "ok") return { content, ok: true };
@@ -2921,15 +2927,16 @@ print(json.dumps(out))
         const failures: string[] = [];
         for (const modelId of candidateModels) {
           try {
-            const client = getOpenAIClientForModel(modelId);
-            const response = await client.chat.completions.create({
-              model: resolveApiModelId(modelId),
-              messages: [
-                { role: "system", content: SYNTH_SYSTEM_PROMPT },
-                { role: "user", content: prompt },
-              ],
-              max_tokens: 2200,
-            });
+            const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+              client.chat.completions.create({
+                model: resolveApiModelId(modelId),
+                messages: [
+                  { role: "system", content: SYNTH_SYSTEM_PROMPT },
+                  { role: "user", content: prompt },
+                ],
+                max_tokens: 2200,
+              }),
+            ).then(({ result }) => result);
             const content = response.choices[0]?.message?.content ?? "";
             const st = classifyImageResponse(content);
             if (st === "ok") return content;

@@ -78,11 +78,15 @@ type NeuralwattModelRow = {
 function normalizeGenericRow(row: OpenAIModelRow, provider: ResolvedProvider): ModelInfo {
   const contextLength =
     row.context_length ?? row.contextWindow ?? row.input_token_limit ?? undefined;
+  const display = row.name ?? row.id;
 
   return {
-    id: row.id,
-    name: row.name ?? row.id,
-    displayName: row.name ?? row.id,
+    // Namespace the id with the provider prefix so the cataloged model routes
+    // back to THIS provider when selected (a bare id would fall through to the
+    // default-namespace provider — e.g. CommandCode models landing on NanoGPT).
+    id: `${provider.config.prefix ?? ""}${row.id}`,
+    name: display,
+    displayName: display,
     provider: row.provider ?? row.owned_by ?? provider.config.id,
     source: provider.config.id,
     contextLength,

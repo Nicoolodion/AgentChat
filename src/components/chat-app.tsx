@@ -338,7 +338,7 @@ function AssistantBubble({
         const energy = message.energyJoules;
         const energyKwh = message.energyKwh;
         const dur = message.energyDurationSeconds;
-        if (!p && !c && !energy && !energyKwh) return null;
+        if (!p && !c && !energy && !energyKwh && !message._zdrFallback) return null;
         const energyText = energyKwh != null
           ? `${energyKwh.toFixed(4)} kWh`
           : energy != null
@@ -365,6 +365,11 @@ function AssistantBubble({
               <span title="Provider-reported energy for this response">
                 {energyText}
                 {dur != null ? ` · ${(dur * 1000).toFixed(0)} ms` : ""}
+              </span>
+            )}
+            {message._zdrFallback && (
+              <span title="This model has no ZDR-capable upstream — the request was retried without the zero-data-retention header">
+                ZDR unavailable
               </span>
             )}
           </div>

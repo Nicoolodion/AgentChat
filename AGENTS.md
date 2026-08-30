@@ -96,8 +96,12 @@ same id overrides its env seed.
   `nanogpt` → `:online` web-search suffix + `?detailed=true` catalog;
   `neuralwatt` → energy metrics (`chunk.energy`), sentinel reasoning splitter,
   `metadata.pricing` catalog.
-- **`headers`** are sent with every request (e.g. CommandCode's
-  `x-cmd-zdr: 1` for zero data retention). `apiKeyEnv` reads the key from an
+- **`headers`** are sent with every request. The seeded `commandcode` provider
+  enables **`x-cmd-zdr: 1` (zero data retention) by default**; when a model has
+  no ZDR-capable upstream the provider answers 422 `cmd_zdr_no_providers` and
+  the completion layer automatically retries once without the header — ZDR is
+  used when possible, not mandated (the chat UI shows `ZDR unavailable` in the
+  message meta line when that happens). `apiKeyEnv` reads the key from an
   env var instead of putting it in the JSON file. `format: "anthropic"` is
   reserved — the app speaks OpenAI wire format only, so **Claude models on
   CommandCode are rejected by the upstream 400** (wrong endpoint); the picker
