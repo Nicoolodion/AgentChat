@@ -4,7 +4,6 @@
  * `:online` web-search suffix, Neuralwatt energy metrics) are behavior flags
  * on the provider config, not hardcoded switches.
  */
-import OpenAI from "openai";
 import type {
   ChatCompletionMessageParam,
 } from "openai/resources/chat/completions/completions";

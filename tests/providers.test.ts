@@ -57,6 +57,15 @@ const commandcodeSeed = (): ProviderConfig => ({
   prefix: "cmd:",
 });
 
+const commandcodeViaEnvSeed = (): ProviderConfig => ({
+  id: "commandcode",
+  displayName: "CommandCode",
+  baseUrl: "https://commandcode.test/provider/v1",
+  apiKey: "",
+  apiKeyEnv: "PROVIDERS_TEST_KEY",
+  prefix: "cmd:",
+});
+
 describe("buildResolvedProviders", () => {
   it("appends env seeds whose id is not in the file", () => {
     const resolved = buildResolvedProviders([], [nanogptSeed()]);
@@ -97,7 +106,7 @@ describe("buildResolvedProviders", () => {
     const old = process.env.PROVIDERS_TEST_KEY;
     try {
       process.env.PROVIDERS_TEST_KEY = "from-env";
-      const viaEnv = { ...commandcodeSeed(), apiKey: undefined, apiKeyEnv: "PROVIDERS_TEST_KEY" };
+      const viaEnv = commandcodeViaEnvSeed();
       const resolved = buildResolvedProviders([viaEnv], [nanogptSeed()]);
       expect(resolved[0].config.apiKey).toBe("from-env");
       expect(resolved[0].active).toBe(true);
@@ -106,7 +115,7 @@ describe("buildResolvedProviders", () => {
       else process.env.PROVIDERS_TEST_KEY = old;
     }
     const missing = buildResolvedProviders(
-      [{ ...commandcodeSeed(), apiKey: undefined, apiKeyEnv: "PROVIDERS_TEST_KEY" }],
+      [commandcodeViaEnvSeed()],
       [],
     );
     expect(missing[0].active).toBe(false);
