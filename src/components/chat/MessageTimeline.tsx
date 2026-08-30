@@ -37,6 +37,7 @@ import {
 
 import { cn } from "@/lib/ui";
 import type { ChatMessage, ChatToolCall } from "@/lib/chat-types";
+import { CodeBlock } from "./copy-button";
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -201,9 +202,11 @@ function ReasoningStep({ text }: { text: string }) {
             remarkPlugins={[remarkGfm]}
             components={{
               pre: ({ children }) => (
-                <pre className="overflow-x-auto border border-line bg-background p-2 text-[10px] leading-relaxed text-slate-300">
+                <CodeBlock
+                  preClassName="overflow-x-auto border border-line bg-background p-2 text-[10px] leading-relaxed text-slate-300"
+                >
                   {children}
-                </pre>
+                </CodeBlock>
               ),
               code: ({ className, children }) => {
                 const isBlock = className?.includes("language-");
@@ -374,9 +377,11 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
           th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
           td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
           pre: ({ children }) => (
-            <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300">
+            <CodeBlock
+              preClassName="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300"
+            >
               {children}
-            </pre>
+            </CodeBlock>
           ),
           code: ({ className, children }) => {
             const isBlock = className?.includes("language-");

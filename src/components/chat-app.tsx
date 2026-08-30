@@ -62,6 +62,7 @@ import { NEW_CHAT_ID, decodeUserAttachmentsPayload } from "@/lib/chat-types";
 import { cn } from "@/lib/ui";
 import { useChatStream } from "./chat/useChatStream";
 import { formatTokensPerSecond, formatTTFT, MessageTimeline } from "./chat/MessageTimeline";
+import { CodeBlock, CopyButton } from "./chat/copy-button";
 
 type MePayload = {
   authenticated: boolean;
@@ -148,10 +149,15 @@ function UserBubble({
         <Sparkles className="mt-px h-3 w-3 text-accent" />
         <span className="text-slate-300">you</span>
         <span className="text-slate-600">{prettyDate(message.createdAt)}</span>
+        <CopyButton
+          text={displayContent}
+          className="ml-auto p-1 hover:bg-surface-soft"
+          iconClassName="h-3 w-3"
+        />
         <button
           type="button"
           onClick={onEdit}
-          className="ml-auto px-1 py-0.5 text-[10px] text-slate-500 transition hover:bg-surface-soft hover:text-white"
+          className="px-1 py-0.5 text-[10px] text-slate-500 transition hover:bg-surface-soft hover:text-white"
         >
           Edit
         </button>
@@ -198,9 +204,11 @@ function UserBubble({
               ),
               hr: () => <hr className="my-2 border-line" />,
               pre: ({ children }) => (
-                <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[12px] leading-relaxed text-slate-100">
+                <CodeBlock
+                  preClassName="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[12px] leading-relaxed text-slate-100"
+                >
                   {children}
-                </pre>
+                </CodeBlock>
               ),
               code: ({ className, children }) => {
                 const isBlock = className?.includes("language-");
@@ -317,6 +325,11 @@ function AssistantBubble({
         {message.providerModel && (
           <span className="ml-auto font-mono text-[9px] text-slate-600">{message.providerModel}</span>
         )}
+        <CopyButton
+          text={message.content}
+          className={cn("p-1 hover:bg-surface-soft", !message.providerModel && "ml-auto")}
+          iconClassName="h-3 w-3"
+        />
       </div>
 
       {isEmpty && isStreaming ? (
@@ -2302,9 +2315,11 @@ function FilePreviewDialog({
                       th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
                       td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
                       pre: ({ children }) => (
-                        <pre className="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300">
+                        <CodeBlock
+                          preClassName="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300"
+                        >
                           {children}
-                        </pre>
+                        </CodeBlock>
                       ),
                       code: ({ className, children }) => {
                         const isBlock = className?.includes("language-");
