@@ -62,30 +62,60 @@ the app/sandbox/webhook matrix build).
 
 ## Model selection & provider routing
 
-Models are served by one of two OpenAI-compatible providers, selected by the
-model id's prefix:
+Models are served by a **generic multi-provider registry**
+(`src/lib/providers/`) over OpenAI-compatible endpoints. Providers are
+configured in **`data/providers.json`** (gitignored, hot-reloadable — no
+restart needed) and/or seeded from legacy env vars
+(`NANOGPT_*`, `NEURALWATT_*`, `COMMANDCODE_*`). A config-file entry with the
+same id overrides its env seed.
 
-- **NanoGPT** (default namespace): any id without a prefix, e.g.
-  `moonshotai/kimi-k2.6:thinking`. Routed via `NANOGPT_API_KEY` /
-  `NANOGPT_BASE_URL`.
-- **Neuralwatt**: ids prefixed with `neuralwatt:`, e.g.
-  `neuralwatt:kimi-k2.7-code-flex`. The prefix is stripped before the id is
-  sent to the provider. Routed via `NEURALWATT_API_KEY` /
-  `NEURALWATT_BASE_URL`.
+```json
+{
+  "providers": [
+    {
+      "id": "commandcode",
+      "displayName": "CommandCode",
+      "baseUrl": "https://api.commandcode.ai/provider/v1",
+      "apiKeyEnv": "COMMANDCODE_API_KEY",
+      "prefix": "cmd:",
+      "headers": { "x-cmd-zdr": "1" }
+    }
+  ]
+}
+```
 
-`normalizeDefaultModel()` (in `src/lib/nanogpt.ts`) auto-prefixes a bare
-Neuralwatt model name with `neuralwatt:` **only when no NanoGPT key is
-configured** — so an operator running solely on Neuralwatt can set
-`DEFAULT_MODEL=kimi-k2.7-code-flex` (in `.env`) without the prefix and it still
-routes correctly. The same normalization is applied to `AGENT_VISION_MODEL` /
-`AGENT_VISION_FALLBACK_MODEL` and to the stored chat model at creation time.
-
-**When BOTH provider keys are configured**, normalization does NOT auto-prefix
-(it would be ambiguous which bare name belongs to which provider). In that
-mixed setup, a Neuralwatt `DEFAULT_MODEL` must carry the `neuralwatt:` prefix
-explicitly; otherwise it is treated as a NanoGPT model. The model picker in the
-UI already lists every available model with the correct prefix from the live
-`/models` catalog, so selecting from there is always safe.
+- **Routing is prefix-based.** A model id prefixed with a provider's `prefix`
+  (e.g. `cmd:deepseek/deepseek-v4-flash`) routes to that provider; the prefix
+  is stripped before the API call. At most one provider may omit `prefix` —
+  it owns **bare ids** and is the "default namespace". When exactly one
+  provider is active, it is the default namespace even if it has a prefix
+  (bare ids auto-prefixed) — so an operator running solely on Neuralwatt can
+  set `DEFAULT_MODEL=kimi-k2.7-code-flex` without the prefix.
+- **`type` is optional.** Unknown/omitted type = plain OpenAI-compatible
+  (that's all CommandCode needs). Known types opt into quirks:
+  `nanogpt` → `:online` web-search suffix + `?detailed=true` catalog;
+  `neuralwatt` → energy metrics (`chunk.energy`), sentinel reasoning splitter,
+  `metadata.pricing` catalog.
+- **`headers`** are sent with every request (e.g. CommandCode's
+  `x-cmd-zdr: 1` for zero data retention). `apiKeyEnv` reads the key from an
+  env var instead of putting it in the JSON file. `format: "anthropic"` is
+  reserved — the app speaks OpenAI wire format only, so **Claude models on
+  CommandCode are rejected by the upstream 400** (wrong endpoint); the picker
+  badges `claude*` rows `ANTHROPIC-ONLY`.
+- Any number of providers can be active at once; inactive ones (empty
+  resolved key) are excluded from routing and the catalog.
+- `normalizeDefaultModel()` (now in `src/lib/providers/registry.ts`) keeps its
+  legacy contract: already-prefixed → untouched; single active provider →
+  auto-prefix; otherwise untouched. It runs at create time (chats, tasks,
+  personas, custom agents) and again at request time (completion layer,
+  orchestrator, vision candidates). Stored model ids keep routing because
+  prefix stripping matches *configured* providers even when inactive.
+- Env seeds reproduce the legacy two-provider behavior exactly:
+  `NANOGPT_API_KEY` → provider `nanogpt` (no prefix, type `nanogpt`),
+  `NEURALWATT_API_KEY` → provider `neuralwatt` (prefix `neuralwatt:`, type
+  `neuralwatt`), `COMMANDCODE_API_KEY` → provider `commandcode` (prefix
+  `cmd:`). `PROVIDERS_CONFIG_PATH` overrides the config file location
+  (default `<DATA_DIR>/providers.json`).
 
 ## Matrix / Conduit integration (new, optional)
 

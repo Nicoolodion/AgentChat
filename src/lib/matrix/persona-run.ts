@@ -5,7 +5,7 @@
  * Posts results to the Matrix room (if configured) and persists to the Chat.
  */
 import { env } from "@/lib/env";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 import {
   appendMessageToChat,
   getConversationForModel,
@@ -43,7 +43,7 @@ export async function runPersonaMessage(
 ): Promise<PersonaRunResult> {
   const owner = await resolveOwner();
   const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
-  const customAgentInstructions = await buildPersonaInstructions(persona, message);
+  const customAgentInstructions = await buildPersonaInstructions(persona);
 
   const claim = await claimAgentSessionForRun(persona.agentSessionId);
   if (!claim.claimed) {

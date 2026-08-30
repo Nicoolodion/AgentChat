@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 import {
   readJsonFile,
   writeJsonFileAtomic,
@@ -340,7 +340,7 @@ export async function deletePersona(userId: string, id: string): Promise<boolean
 
 // ── Memory context builder (injected as customAgentInstructions) ─────────
 
-export async function buildPersonaInstructions(persona: Persona, _userMessage: string): Promise<string> {
+export async function buildPersonaInstructions(persona: Persona): Promise<string> {
   const personality = await readPersonaPersonality(persona.normalized);
   const parts: string[] = [];
 

@@ -14,7 +14,7 @@
  */
 
 import type { ModelInfo } from "@/lib/chat-types";
-import { lookupCachedModel } from "@/lib/nanogpt";
+import { lookupCachedModel, resolveApiModelId } from "@/lib/providers";
 
 export type ParallelToolCallsMode = "on" | "off" | "auto";
 
@@ -45,13 +45,13 @@ export function supportsParallelToolCalls(modelId: string): boolean {
   const info: ModelInfo | undefined = lookupCachedModel(modelId);
   if (info?.supportsParallelTools !== undefined) return info.supportsParallelTools;
 
-  const bare = modelId.replace(/^neuralwatt:/, "").toLowerCase();
+  const bare = resolveApiModelId(modelId).toLowerCase();
   for (const hint of PARALLEL_DISABLED_HINTS) {
     if (bare.includes(hint)) return false;
   }
   // Default: modern OpenAI-compatible tool-calling models support parallel
-  // calls. This is the safe default for the two providers in use (NanoGPT +
-  // Neuralwatt), which both advertise tool support.
+  // calls. This is the safe default for the configured providers, which all
+  // advertise tool support.
   return true;
 }
 

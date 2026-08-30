@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 import type { CustomAgent } from "@/lib/chat-types";
 
 function rowToAgent(row: {

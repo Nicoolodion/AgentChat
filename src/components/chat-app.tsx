@@ -54,7 +54,7 @@ import type {
   CustomAgent,
   MessageAttachmentRef,
   ModelInfo,
-  ModelSource,
+  ProviderMeta,
   ReasoningEffort,
   UploadedAttachment,
 } from "@/lib/chat-types";
@@ -403,6 +403,16 @@ function AssistantBubble({
 
 // ── Main app shell ───────────────────────────────────────────────────────────
 
+// Section dot colors, cycled per provider section in the model picker.
+const PROVIDER_DOT_COLORS = [
+  "bg-accent",
+  "bg-slate-100",
+  "bg-emerald-400",
+  "bg-sky-400",
+  "bg-violet-400",
+  "bg-amber-400",
+];
+
 export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -412,6 +422,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   const [me, setMe] = useState<MePayload | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  // Picker section metadata (one entry per configured provider, config order).
+  const [providerMeta, setProviderMeta] = useState<ProviderMeta[]>([]);
   // The server-normalized configured DEFAULT_MODEL, used as the preselected
   // model for new chats instead of blindly taking models[0] (which, with only a
   // Neuralwatt key, used to be a non-routable bare NanoGPT placeholder).
@@ -534,12 +546,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           router.replace("/login");
           return;
         }
-        const [{ models: modelRows, defaultModel: serverDefaultModel }, { chats: chatRows }, { agents: agentRows }] = await Promise.all([
-          apiFetch<{ models: ModelInfo[]; defaultModel?: string }>("/api/models"),
+        const [{ models: modelRows, providers: providerRows, defaultModel: serverDefaultModel }, { chats: chatRows }, { agents: agentRows }] = await Promise.all([
+          apiFetch<{ models: ModelInfo[]; providers?: ProviderMeta[]; defaultModel?: string }>("/api/models"),
           apiFetch<{ chats: ChatListItem[] }>("/api/chats"),
           apiFetch<{ agents: CustomAgent[] }>("/api/agents").catch(() => ({ agents: [] as CustomAgent[] })),
         ]);
         setModels(modelRows);
+        setProviderMeta(providerRows ?? []);
         if (serverDefaultModel) setDefaultModelId(serverDefaultModel);
         setChats(chatRows);
         setCustomAgents(agentRows);
@@ -820,29 +833,31 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     );
   }, [modelSearch, models]);
 
-  // Group models into provider sections (NanoGPT / Neuralwatt) preserving order.
+  // Group models into provider sections, ordered by the server's provider
+  // config (labels from the config, "(default)" on the default-namespace
+  // provider). Unknown sources (e.g. a model row without provider metadata)
+  // are appended at the end.
   const groupedModels = useMemo(() => {
-    const order: ModelSource[] = ["neuralwatt", "nanogpt"];
-    const sections = new Map<ModelSource, ModelInfo[]>();
+    const sections = new Map<string, ModelInfo[]>();
     for (const m of displayModels) {
-      const key: ModelSource = m.source ?? "nanogpt";
+      const key = m.source ?? "";
       const list = sections.get(key) ?? [];
       list.push(m);
       sections.set(key, list);
     }
-    return order
-      .filter((src) => sections.has(src))
-      .map((src) => ({
-        source: src,
-        label: src === "neuralwatt" ? "Neuralwatt" : "Default provider",
-        models: sections.get(src)!,
-      }))
-      .concat(
-        [...sections.keys()]
-          .filter((k) => k !== "neuralwatt" && k !== "nanogpt")
-          .map((k) => ({ source: k, label: k, models: sections.get(k)! })),
-      );
-  }, [displayModels]);
+    const known = new Set(providerMeta.map((p) => p.id));
+    const ordered = providerMeta
+      .filter((p) => sections.has(p.id))
+      .map((p) => ({
+        source: p.id,
+        label: p.isDefault ? `${p.displayName} (default)` : p.displayName,
+        models: sections.get(p.id)!,
+      }));
+    const extra = [...sections.keys()]
+      .filter((k) => !known.has(k))
+      .map((k) => ({ source: k, label: k || "Other", models: sections.get(k)! }));
+    return [...ordered, ...extra];
+  }, [displayModels, providerMeta]);
 
   // ── Chat CRUD (URL-driven) ───────────────────────────────────────────────
   // The active chat is the single source of truth in memory; the address bar
@@ -1610,13 +1625,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                           <div className="my-1 border-t border-line" />
                         </div>
                       )}
-                      {groupedModels.map((section) => (
+                      {groupedModels.map((section, sectionIndex) => (
                         <div key={section.source} className="mb-1">
                           <div className="sticky top-0 z-10 flex items-center gap-1.5 bg-surface px-2.5 py-1.5 font-mono text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
                             <span
                               className={cn(
                                 "h-1.5 w-1.5",
-                                section.source === "neuralwatt" ? "bg-slate-100" : "bg-accent",
+                                PROVIDER_DOT_COLORS[sectionIndex % PROVIDER_DOT_COLORS.length],
                               )}
                             />
                             {section.label}
@@ -1665,6 +1680,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                                     {m.deprecated && (
                                       <span className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn">
                                         DEPRECATED
+                                      </span>
+                                    )}
+                                    {m.id.toLowerCase().startsWith("claude") && (
+                                      <span
+                                        className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn"
+                                        title="Requires the Anthropic /v1/messages endpoint — not supported by this app yet"
+                                      >
+                                        ANTHROPIC-ONLY
                                       </span>
                                     )}
                                   </div>
@@ -2235,6 +2258,7 @@ function FilePreviewDialog({
         </div>
         <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
           {isImage ? (
+            // eslint-disable-next-line @next/next/no-img-element -- blob/object URLs (uploaded file previews) can't use next/image's optimizer
             <img src={url} alt={file.name} className="mx-auto max-h-[78vh] w-auto max-w-full" />
           ) : isPdf ? (
             <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={file.name} />
@@ -2372,6 +2396,7 @@ function AttachmentPreviewDialog({
         </div>
         <div className="max-h-[calc(92vh-64px)] overflow-auto bg-background p-3">
           {attachment.kind === "image" ? (
+            // eslint-disable-next-line @next/next/no-img-element -- blob/object URLs (uploaded attachment previews) can't use next/image's optimizer
             <img src={url} alt={attachment.fileName} className="mx-auto max-h-[78vh] w-auto max-w-full" />
           ) : attachment.kind === "pdf" ? (
             <iframe src={url} className="h-[78vh] w-full border border-line bg-white" title={attachment.fileName} />

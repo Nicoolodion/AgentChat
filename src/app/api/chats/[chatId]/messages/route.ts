@@ -24,7 +24,7 @@ import {
 } from "@/lib/chat-store";
 import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
-import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength } from "@/lib/nanogpt";
+import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
@@ -248,7 +248,7 @@ export async function POST(
           );
         } catch (error) {
           const err = error as Error & { status?: number; response?: { status?: number }; code?: string; error?: unknown };
-          log.error("NanoGPT completion error", {
+          log.error("Model completion error", {
             message: err?.message,
             status: err?.status ?? err?.response?.status,
             code: err?.code,

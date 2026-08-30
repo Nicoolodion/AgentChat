@@ -1,8 +1,9 @@
-# Chatinterface (NanoGPT + Prisma)
+# Chatinterface (Prisma)
 
-A self-hostable chat interface for NanoGPT-compatible LLM providers, with a
-powerful in-browser agent that can create documents, run code, search the web
-and reason across multi-step tasks.
+A self-hostable chat interface for OpenAI-compatible LLM providers (NanoGPT,
+Neuralwatt, CommandCode, or any custom endpoint), with a powerful in-browser
+agent that can create documents, run code, search the web and reason across
+multi-step tasks.
 
 ## Features
 
@@ -10,7 +11,7 @@ and reason across multi-step tasks.
 - Encrypted at rest: chat content, reasoning, tool payloads and titles
 - Secure attachment uploads (images, PDF, DOCX/ODT/ODP/PPTX, text files)
 - PDF analysis with page-image + text context for multimodal models
-- NanoGPT model selection with optional web-search suffix
+- Multi-provider model selection (any OpenAI-compatible endpoint) with optional web-search suffix
 - Tool-capable agent with a Docker sandbox (Python/Node/.NET, Playwright)
 - **Live streaming timeline UI** — see reasoning, tool calls, tool output and
   the final answer in the exact order the agent produced them
@@ -24,7 +25,7 @@ and reason across multi-step tasks.
 - Next.js 16 (App Router)
 - TypeScript, React 19
 - Prisma + SQLite (PostgreSQL-ready)
-- NanoGPT OpenAI-compatible API
+- OpenAI-compatible provider APIs (NanoGPT / Neuralwatt / CommandCode / custom)
 - Vitest unit tests
 - Tailwind CSS v4
 
@@ -33,7 +34,7 @@ and reason across multi-step tasks.
 ```bash
 npm install
 cp .env.example .env
-# Edit .env and set NANOGPT_API_KEY and the two encryption keys
+# Edit .env and set a provider API key (e.g. NANOGPT_API_KEY) + the two encryption keys
 npm run prisma:generate
 npm run prisma:push
 npm run dev
@@ -156,7 +157,7 @@ src/
     chat-store.ts         # DB layer (encrypted columns)
     crypto.ts             # AES-256-GCM helpers
     auth.ts               # Session / user key handling
-    nanogpt.ts            # OpenAI client + streaming
+    providers/            # Provider registry, config, catalog, completions
 ```
 
 ### Live timeline

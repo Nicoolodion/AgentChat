@@ -396,13 +396,14 @@ export function useAgent(chatId: string | undefined) {
 
   // Auto-poll running sessions (e.g. after page refresh)
   useEffect(() => {
-    if (state.agentSession && (state.agentSession.status === "thinking" || state.agentSession.status === "executing")) {
-      startPolling(state.agentSession.id);
+    const session = state.agentSession;
+    if (session && (session.status === "thinking" || session.status === "executing")) {
+      startPolling(session.id);
     } else {
       stopPolling();
     }
     return () => stopPolling();
-  }, [state.agentSession?.id, state.agentSession?.status, startPolling, stopPolling]);
+  }, [state.agentSession, startPolling, stopPolling]);
 
   // Auto-restore agent mode on mount / chatId change
   useEffect(() => {

@@ -54,11 +54,11 @@ services:
       # then creates/uses a STRAY host /workspace/data — a different, empty DB
       # that silently breaks login. Always bind via $HOST_DEPLOY_PATH here.
       - ${HOST_DEPLOY_PATH}/data:/app/data
-    # A dedicated GET /api/health route returning 200 unauthenticated is the
-    # recommended probe; it does not exist yet, so treat any HTTP response < 500
-    # (the 401 from /api/auth/me proves the server is up) as healthy.
+    # Dedicated GET /api/health returns 200 unauthenticated with a live DB
+    # check; the healthcheck treats any non-503 (incl. transient startup 404s)
+    # as "server is up".
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/auth/me').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.status<503?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -111,7 +111,11 @@ services:
       - FIREWALL_VPN_CONNECTION_STARTUP=false
     ports:
       # Published here (not on the sandbox) — the sandbox shares this netns.
-      - "18080:8080"
+      # Bound to loopback only: the app reaches the sandbox as
+      # http://agent-sandbox:8080 over app-net, so the host port exists solely
+      # for local debugging. Publishing it LAN-wide would expose the (token-
+      # gated) sandbox API to every host on the network.
+      - "127.0.0.1:18080:8080"
     networks:
       - app-net
     healthcheck:
@@ -154,6 +158,10 @@ services:
     environment:
       - SANDBOX_LOG_LEVEL=info
       - SANDBOX_MAX_EXECUTION_TIME=300
+      # Shared bearer token every sandbox API route requires (except /health).
+      # Must match SANDBOX_AUTH_TOKEN in the app's .env. When empty the sandbox
+      # starts but returns 503 on every route — the app then reports it offline.
+      - SANDBOX_AUTH_TOKEN=${SANDBOX_AUTH_TOKEN:-}
       # Default-deny egress policy for user code (ipython/shell): public
       # internet + allowlisted LAN services only. Set to "off" only for
       # LAN-lab setups that need unrestricted sandbox egress.

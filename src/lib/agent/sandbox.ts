@@ -20,6 +20,14 @@ const DEFAULT_TIMEOUT = 30_000;
 // not capped, so we enforce it here before buffering and defensively after.
 const MAX_SANDBOX_RESPONSE_BYTES = 50 * 1024 * 1024;
 
+// Shared bearer token for the sandbox API (SANDBOX_AUTH_TOKEN). When unset the
+// sandbox may be running unauthenticated in local dev; production sends it on
+// every call so the sandbox's fail-closed auth gate passes.
+const SANDBOX_AUTH_HEADER: Record<string, string> =
+  env.SANDBOX_AUTH_TOKEN
+    ? { Authorization: `Bearer ${env.SANDBOX_AUTH_TOKEN}` }
+    : {};
+
 // ── Low-level helpers ────────────────────────────────────────────────────────
 
 async function sandboxFetch<T = unknown>(
@@ -48,6 +56,7 @@ async function sandboxFetch<T = unknown>(
       signal: controller.signal,
       headers: {
         "Content-Type": "application/json",
+        ...SANDBOX_AUTH_HEADER,
         ...(init?.headers ?? {}),
       },
     });
@@ -228,7 +237,7 @@ export async function sandboxExecPythonStream(
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...SANDBOX_AUTH_HEADER },
       body: JSON.stringify({ code, session_id: sessionId, timeout }),
       signal: controller.signal,
     });
@@ -691,7 +700,7 @@ export async function sandboxPptxRunStream(
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...SANDBOX_AUTH_HEADER },
       body: JSON.stringify({
         action,
         session_id: sessionId,

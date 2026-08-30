@@ -467,6 +467,14 @@ describe("web-tools: isPrivateHost", () => {
     expect(isPrivateHost("bar.local")).toBe(true);
     expect(isPrivateHost("localhost")).toBe(true);
   });
+  it("blocks docker-compose internal service names (SSRF via service DNS)", () => {
+    expect(isPrivateHost("app")).toBe(true);
+    expect(isPrivateHost("agent-sandbox")).toBe(true);
+    expect(isPrivateHost("gluetun")).toBe(true);
+    expect(isPrivateHost("deploy-webhook")).toBe(true);
+    expect(isPrivateHost("ntfy")).toBe(true);
+    expect(isPrivateHost("conduit")).toBe(true);
+  });
   it("allows public hosts", () => {
     expect(isPrivateHost("example.com")).toBe(false);
     expect(isPrivateHost("8.8.8.8")).toBe(false);
@@ -488,6 +496,11 @@ describe("web-tools: validateFetchUrl", () => {
     expect(validateFetchUrl("http://127.0.0.1/admin").ok).toBe(false);
     expect(validateFetchUrl("http://169.254.169.254/latest/meta-data/").ok).toBe(false);
     expect(validateFetchUrl("http://metadata.google.internal/").ok).toBe(false);
+  });
+  it("rejects docker-compose internal service URLs", () => {
+    expect(validateFetchUrl("http://deploy-webhook:9000/deploy").ok).toBe(false);
+    expect(validateFetchUrl("http://ntfy:8090/").ok).toBe(false);
+    expect(validateFetchUrl("http://app:3000/api/auth/me").ok).toBe(false);
   });
   it("rejects malformed urls", () => {
     expect(validateFetchUrl("not a url").ok).toBe(false);

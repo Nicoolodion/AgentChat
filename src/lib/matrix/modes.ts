@@ -19,7 +19,7 @@
  */
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
-import { normalizeDefaultModel, runNanoGPTCompletion } from "@/lib/nanogpt";
+import { normalizeDefaultModel, runModelCompletion } from "@/lib/providers";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
 import {
   appendMessageToChat,
@@ -197,7 +197,7 @@ async function runChatMode(input: InboundMessage, out: MatrixOutput): Promise<Ro
       : undefined,
   });
 
-  const result = await runNanoGPTCompletion({
+  const result = await runModelCompletion({
     model: matrixModel(),
     webSearchEnabled: false,
     messages: [

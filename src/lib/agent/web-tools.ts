@@ -878,11 +878,36 @@ const BLOCKED_HOSTS = new Set([
   "metadata.aws.internal",
 ]);
 
-/** True if a literal hostname/IP points at a private/loopback/link-local target. */
+/**
+ * Docker-compose internal service names on the app-net bridge network. These
+ * resolve only inside the compose stack and are never a legitimate target for
+ * the agent's web_fetch/web_download/render tools — the agent's job is the
+ * public internet. Blocking them closes the "fetch the internal deploy
+ * webhook / ntfy / conduit / app admin" SSRF hole. NOTE: `searxng` is NOT
+ * here because web_search reaches it through a dedicated, hardcoded path
+ * (SEARXNG_URL), not through web_fetch.
+ */
+const BLOCKED_INTERNAL_HOSTS = new Set([
+  "app",
+  "agent-sandbox",
+  "sandbox",
+  "gluetun",
+  "deploy-webhook",
+  "webhook",
+  "ntfy",
+  "conduit",
+  "searxng-internal",
+  "sandbox-watchdog",
+  "watchdog",
+]);
+
+/** True if a literal hostname/IP points at a private/loopback/link-local
+ * target OR at a docker-compose internal service name. */
 export function isPrivateHost(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "").trim();
   if (!h) return true;
   if (BLOCKED_HOSTS.has(h)) return true;
+  if (BLOCKED_INTERNAL_HOSTS.has(h)) return true;
   if (h.endsWith(".internal") || h.endsWith(".local") || h.endsWith(".localhost")) return true;
 
   // IPv4 literal
@@ -966,7 +991,13 @@ def _ssrf_private_ip(ip):
 def is_blocked_host(host):
     host = (host or "").lower().strip("[]")
     blocked = {"localhost", "metadata.google.internal", "metadata", "169.254.169.254", "metadata.aws.internal"}
-    if host in blocked:
+    # Docker-compose internal service names (app-net bridge). These are never
+    # legitimate web_fetch/web_download targets — the agent fetches the public
+    # internet. Blocking them closes the internal-SSRF hole. searxng is NOT
+    # blocked here because web_search reaches it via the hardcoded SEARXNG_URL.
+    internal = {"app", "agent-sandbox", "sandbox", "gluetun", "deploy-webhook",
+                "webhook", "ntfy", "conduit", "sandbox-watchdog", "watchdog"}
+    if host in blocked or host in internal:
         return True
     if host.endswith(".internal") or host.endswith(".local") or host.endswith(".localhost"):
         return True

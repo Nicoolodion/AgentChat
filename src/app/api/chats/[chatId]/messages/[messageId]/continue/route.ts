@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { log } from "@/lib/logger";
-import { resolveModelContextLength, streamCompletionWithCallbacks } from "@/lib/nanogpt";
+import { resolveModelContextLength, streamCompletionWithCallbacks } from "@/lib/providers";
 import {
   appendContentToMessageForUser,
   appendTailSegmentToMessageForUser,

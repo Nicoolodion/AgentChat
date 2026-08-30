@@ -1,0 +1,380 @@
+/**
+ * Completion engine — streams chat completions from whichever provider the
+ * model id routes to (see registry.ts). Provider-specific quirks (the NanoGPT
+ * `:online` web-search suffix, Neuralwatt energy metrics) are behavior flags
+ * on the provider config, not hardcoded switches.
+ */
+import OpenAI from "openai";
+import type {
+  ChatCompletionMessageParam,
+} from "openai/resources/chat/completions/completions";
+
+import {
+  buildMultimodalUserContent,
+  isOversizeModelError,
+  type PreparedAttachment,
+} from "@/lib/attachments";
+import type { ReasoningEffort } from "@/lib/chat-types";
+import { env } from "@/lib/env";
+
+import {
+  resolveReasoningEffort,
+} from "./catalog";
+import { getProvidersSnapshot, reloadProviders } from "./config";
+import {
+  defaultNamespaceProviderFor,
+  getClientFor,
+  resolveProviderForModel,
+  resolveProviderWith,
+  normalizeDefaultModel,
+} from "./registry";
+
+/**
+ * Apply (or remove) the `:online` web-search suffix on the model id sent to
+ * the API. Only providers whose type advertises `webSearchSuffix` (NanoGPT)
+ * support the suffix; for everyone else the prefix-stripped id passes through
+ * untouched.
+ */
+export function applyWebSearchSuffix(modelId: string, webSearchEnabled: boolean): string {
+  const providers = getProvidersSnapshot();
+  const route = resolveProviderWith(providers, modelId);
+  const apiId = route ? route.apiModelId : modelId;
+  const provider = route?.provider ?? defaultNamespaceProviderFor(providers);
+  if (!provider?.behaviors.webSearchSuffix) return apiId;
+
+  const segments = apiId.split(":");
+  const base = segments[0];
+  const suffixes = segments.slice(1).filter((suffix) => !suffix.startsWith("online"));
+
+  if (webSearchEnabled) {
+    suffixes.unshift("online");
+  }
+
+  return [base, ...suffixes].join(":");
+}
+
+type MessageInput = {
+  role: "system" | "user" | "assistant";
+  content: string;
+  tool_call_id?: string;
+  name?: string;
+};
+
+async function buildConversationMessages(input: {
+  messages: MessageInput[];
+  attachments: PreparedAttachment[];
+  latestUserPrompt?: string;
+  compressedAttachments: boolean;
+}): Promise<ChatCompletionMessageParam[]> {
+  const baseConversation: ChatCompletionMessageParam[] = input.messages.map((msg) => ({
+    role: msg.role,
+    content: msg.content,
+  }));
+
+  if (input.attachments.length === 0) {
+    return baseConversation;
+  }
+
+  const lastUserIndex = [...input.messages]
+    .reverse()
+    .findIndex((message) => message.role === "user");
+
+  if (lastUserIndex === -1) {
+    return baseConversation;
+  }
+
+  const absoluteUserIndex = input.messages.length - 1 - lastUserIndex;
+  const prompt = input.latestUserPrompt ?? input.messages[absoluteUserIndex]?.content ?? "";
+
+  const multimodalContent = await buildMultimodalUserContent({
+    prompt,
+    attachments: input.attachments,
+    compressed: input.compressedAttachments,
+  });
+
+  baseConversation[absoluteUserIndex] = {
+    role: "user",
+    content: multimodalContent,
+  } as ChatCompletionMessageParam;
+
+  return baseConversation;
+}
+
+export type CompletionResult = {
+  content: string;
+  reasoning?: string;
+  providerModel?: string;
+  usagePromptTokens?: number;
+  usageCompletionTokens?: number;
+  usageTotalTokens?: number;
+  usageCachedTokens?: number;
+  energyJoules?: number;
+  energyKwh?: number;
+  energyDurationSeconds?: number;
+  /**
+   * The provider's finish_reason (e.g. "stop", "length", "tool_calls").
+   * "length" means the output was truncated by max_output_tokens — surfaced
+   * to the client so it can offer a "Continue generating" action.
+   */
+  finishReason?: string;
+};
+
+export async function runModelCompletion(input: {
+  model: string;
+  webSearchEnabled: boolean;
+  messages: MessageInput[];
+  attachments?: PreparedAttachment[];
+  latestUserPrompt?: string;
+  reasoningEffort?: ReasoningEffort;
+}): Promise<CompletionResult> {
+  const result = await streamCompletionWithCallbacks(input, {
+    onTTFT() {},
+    onContent() {},
+    onReasoning() {},
+  });
+  return result;
+}
+
+type StreamCallbacks = {
+  onContent: (text: string) => void;
+  onReasoning: (text: string) => void;
+  onTTFT: (ttftMs: number) => void;
+};
+
+type StreamCompletionResult = CompletionResult & { ttftMs: number };
+
+export async function streamCompletionWithCallbacks(
+  input: {
+    model: string;
+    webSearchEnabled: boolean;
+    messages: MessageInput[];
+    attachments?: PreparedAttachment[];
+    latestUserPrompt?: string;
+    reasoningEffort?: ReasoningEffort;
+  },
+  callbacks: StreamCallbacks,
+): Promise<StreamCompletionResult> {
+  // Refresh the provider snapshot so config-file edits apply without restart.
+  await reloadProviders();
+  // Normalize at the routing boundary so bare model ids stored before
+  // normalization (or configured without a prefix) still route correctly.
+  const resolvedModel = normalizeDefaultModel(input.model);
+  const route = resolveProviderForModel(resolvedModel);
+  if (!route || !route.provider.active) {
+    throw new Error(
+      `No active provider configured for model "${resolvedModel}" — check data/providers.json or the provider API-key env vars.`,
+    );
+  }
+
+  const startTime = Date.now();
+  const client = getClientFor(route.provider);
+  const model = applyWebSearchSuffix(resolvedModel, input.webSearchEnabled);
+  const attachments = input.attachments ?? [];
+
+  const effectiveReasoningEffort = await resolveReasoningEffort(resolvedModel, input.reasoningEffort);
+  const createOptions: Record<string, unknown> = {
+    model,
+    messages: [] as ChatCompletionMessageParam[],
+    stream: true,
+  };
+  if (effectiveReasoningEffort) {
+    createOptions.reasoning_effort = effectiveReasoningEffort;
+  }
+  let usingCompressedAttachments = false;
+  let conversation = await buildConversationMessages({
+    messages: input.messages,
+    attachments,
+    latestUserPrompt: input.latestUserPrompt,
+    compressedAttachments: false,
+  });
+
+  let finalContent = "";
+  let finalReasoning = "";
+  let providerModel: string | undefined;
+  let ttftMs: number | undefined;
+  let ttftEmitted = false;
+  let lastUsage: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+  } | undefined;
+  // Energy metrics (Neuralwatt-type providers) arrive as a top-level chunk
+  // field; other providers simply never send it.
+  let lastEnergy: {
+    energy_joules?: number;
+    energy_kwh?: number;
+    duration_seconds?: number;
+    measurement_available?: boolean;
+  } | undefined;
+
+  type StreamChunk = {
+    model?: string;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+    };
+    energy?: {
+      energy_joules?: number;
+      energy_kwh?: number;
+      duration_seconds?: number;
+      measurement_available?: boolean;
+    };
+    choices?: Array<{ delta?: { content?: string; reasoning?: string; tool_calls?: unknown[] }; finish_reason?: string | null }>;
+  };
+
+  let lastFinishReason: string | undefined;
+
+  const drain = async (response: AsyncIterable<StreamChunk>) => {
+    for await (const chunk of response) {
+      const usage = chunk.usage ?? undefined;
+      if (usage) lastUsage = usage;
+      const energy = chunk.energy ?? undefined;
+      if (energy) lastEnergy = energy;
+      if (!providerModel && typeof chunk.model === "string") providerModel = chunk.model;
+      const choice = chunk.choices?.[0];
+      const delta = choice?.delta;
+      // The provider reports finish_reason on the final chunk (often with an
+      // empty delta). Capture it so the caller can detect truncation ("length").
+      if (choice?.finish_reason) lastFinishReason = choice.finish_reason;
+
+      if (!ttftEmitted && (delta?.content || delta?.reasoning)) {
+        ttftMs = Date.now() - startTime;
+        ttftEmitted = true;
+        callbacks.onTTFT(ttftMs);
+      }
+
+      if (delta?.reasoning) {
+        finalReasoning += delta.reasoning;
+        callbacks.onReasoning(delta.reasoning);
+      }
+
+      if (delta?.content) {
+        finalContent += delta.content;
+        callbacks.onContent(delta.content);
+      }
+    }
+  };
+
+  try {
+    createOptions.messages = conversation;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const response = await client.chat.completions.create(createOptions as any) as any;
+    await drain(response);
+  } catch (error) {
+    if (!usingCompressedAttachments && attachments.length > 0 && isOversizeModelError(error)) {
+      usingCompressedAttachments = true;
+      finalContent = "";
+      finalReasoning = "";
+      ttftEmitted = false;
+      ttftMs = undefined;
+
+      conversation = await buildConversationMessages({
+        messages: input.messages,
+        attachments,
+        latestUserPrompt: input.latestUserPrompt,
+        compressedAttachments: true,
+      });
+
+      createOptions.messages = conversation;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const retryResponse = await client.chat.completions.create(createOptions as any) as any;
+      await drain(retryResponse);
+    } else {
+      throw error;
+    }
+  }
+
+  const usagePromptTokens = lastUsage?.prompt_tokens;
+  const usageCompletionTokens = lastUsage?.completion_tokens;
+  const usageTotalTokens = lastUsage?.total_tokens;
+  const usageCachedTokens = lastUsage?.prompt_tokens_details?.cached_tokens;
+  const energyJoules = lastEnergy?.energy_joules;
+  const energyKwh = lastEnergy?.energy_kwh;
+  const energyDurationSeconds = lastEnergy?.duration_seconds;
+
+  return {
+    content: finalContent,
+    reasoning: finalReasoning || undefined,
+    providerModel,
+    usagePromptTokens,
+    usageCompletionTokens,
+    usageTotalTokens,
+    usageCachedTokens,
+    energyJoules,
+    energyKwh,
+    energyDurationSeconds,
+    finishReason: lastFinishReason,
+    ttftMs: ttftMs ?? Date.now() - startTime,
+  };
+}
+
+const TITLE_SYSTEM_PROMPT =
+  "You are a title generator. Given a user's first message and the AI's response, generate a concise descriptive title for this chat. Output ONLY the title - no quotes, no explanation, no extra text. Keep it to 6 words or fewer. Use title case.";
+
+function countWords(str: string): number {
+  return str
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 0).length;
+}
+
+export async function generateChatTitle({
+  userMessage,
+  assistantMessage,
+  model,
+}: {
+  userMessage: string;
+  assistantMessage: string;
+  /** Optional model override (e.g. TASK_TITLE_MODEL); defaults to TITLE_MODEL. */
+  model?: string;
+}): Promise<string> {
+  await reloadProviders();
+  const titleModel = normalizeDefaultModel(model || env.TITLE_MODEL);
+  const route = resolveProviderForModel(titleModel);
+  if (!route || !route.provider.active) {
+    return "New chat";
+  }
+
+  const client = getClientFor(route.provider);
+  const apiModel = route.apiModelId;
+
+  const maxAttempts = 3;
+  let lastResult = "";
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await client.chat.completions.create({
+        model: apiModel,
+        messages: [
+          { role: "system", content: TITLE_SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
+          },
+        ],
+        max_tokens: 60,
+        temperature: 0.3,
+      });
+
+      const rawTitle =
+        response.choices?.[0]?.message?.content?.trim() ?? "";
+
+      if (countWords(rawTitle) >= 2 && countWords(rawTitle) <= 10) {
+        return rawTitle;
+      }
+
+      lastResult = rawTitle;
+    } catch {
+      lastResult = "";
+    }
+  }
+
+  if (lastResult && countWords(lastResult) >= 2 && countWords(lastResult) <= 14) {
+    return lastResult;
+  }
+
+  return "New chat";
+}

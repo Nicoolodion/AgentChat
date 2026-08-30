@@ -56,6 +56,11 @@ MAX_EXECUTION_TIME = int(os.environ.get("SANDBOX_MAX_EXECUTION_TIME", "300"))
 DEFAULT_TIMEOUT = int(os.environ.get("SANDBOX_DEFAULT_TIMEOUT", "60"))
 MAX_OUTPUT_SIZE = 10 * 1024 * 1024  # 10MB
 
+# Shared bearer token required on every API route. When unset, the sandbox
+# starts (local dev / LAN-lab setups) but every non-health route returns 401 —
+# the app's sandbox client must send `Authorization: Bearer <token>` to work.
+SANDBOX_AUTH_TOKEN = os.environ.get("SANDBOX_AUTH_TOKEN", "")
+
 # Per-session UID isolation (see isolation.py). The server runs as root and
 # chowns each session directory to a dedicated uid (mode 0700). User code runs
 # as that uid via a full privilege drop, so one session cannot touch another's
@@ -207,6 +212,26 @@ def make_success(data: dict[str, Any]) -> Response:
 # The TS client always sends UUID/cuid ids; "default" is tolerated for legacy
 # callers. Every other value must match this safe pattern.
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
+@app.before_request
+def _check_auth() -> Optional[tuple]:
+    """Require the shared bearer token on every route except /health.
+
+    The health endpoint stays open so the container healthcheck and the app's
+    sandbox-reachability probe work without a token. Every other route
+    (code exec, file I/O, conversions, OCR/whisper status) returns 401 when the
+    token is missing or wrong.
+    """
+    if request.path == "/health":
+        return None
+    if not SANDBOX_AUTH_TOKEN:
+        return make_error("Sandbox auth token (SANDBOX_AUTH_TOKEN) is not configured", 503)
+    header = request.headers.get("Authorization", "")
+    expected = f"Bearer {SANDBOX_AUTH_TOKEN}"
+    if header != expected:
+        return make_error("Unauthorized", 401)
+    return None
 
 
 @app.before_request
@@ -994,13 +1019,22 @@ def file_info() -> Response:
 # is an empty shell. Used as a fallback by the agent's web_fetch tool.
 # ═══════════════════════════════════════════════════════════════════════════════
 
+_INTERNAL_SERVICE_HOSTS = {
+    "app", "agent-sandbox", "sandbox", "gluetun", "deploy-webhook",
+    "webhook", "ntfy", "conduit", "sandbox-watchdog", "watchdog",
+    # searxng is deliberately NOT blocked: web_search reaches it via the
+    # hardcoded SEARXNG_URL over the docker bridge. web_fetch/web_download/render
+    # (which use _block_private_route / the Python guard) never need it.
+}
+
+
 def _block_private_route(url: str) -> bool:
     """Reject private/loopback/internal hosts before launching a browser at them."""
     from urllib.parse import urlparse
     host = (urlparse(url).hostname or "").lower().strip("[]")
     blocked = {"localhost", "metadata.google.internal", "metadata",
               "169.254.169.254", "metadata.aws.internal"}
-    if host in blocked:
+    if host in blocked or host in _INTERNAL_SERVICE_HOSTS:
         return True
     if host.endswith(".internal") or host.endswith(".local") or host.endswith(".localhost"):
         return True
@@ -1079,6 +1113,20 @@ def web_render() -> Response:
             except Exception as e:
                 browser.close()
                 return make_error(f"Navigation failed: {e}", 502)
+
+            # SSRF via redirect: the initial URL passed the lexical check, but a
+            # redirect may point at a private/internal host. Re-validate the
+            # FINAL url after navigation; if it's no longer public, abort.
+            try:
+                from urllib.parse import urlparse as _urlparse
+                final_host = (_urlparse(page.url).hostname or "").lower().strip("[]")
+            except Exception:
+                final_host = ""
+            if _block_private_route(page.url):
+                browser.close()
+                return make_error(
+                    f"Blocked redirect to private/internal host: {final_host or page.url}", 400
+                )
 
             try:
                 if wait_for:

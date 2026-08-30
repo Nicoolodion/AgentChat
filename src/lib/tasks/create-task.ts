@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 
 import { encryptString } from "@/lib/crypto";
 import { createChatForUser } from "@/lib/chat-store";

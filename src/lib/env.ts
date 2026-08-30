@@ -58,6 +58,10 @@ const envSchema = z.object({
   NANOGPT_BASE_URL: z.string().url().default("https://nano-gpt.com/api/v1"),
   NEURALWATT_API_KEY: z.string().optional(),
   NEURALWATT_BASE_URL: z.string().url().default("https://api.neuralwatt.com/v1"),
+  COMMANDCODE_API_KEY: z.string().optional(),
+  COMMANDCODE_BASE_URL: z.string().url().default("https://api.commandcode.ai/provider/v1"),
+  // Optional path override for the multi-provider config file.
+  PROVIDERS_CONFIG_PATH: z.string().optional(),
   DEFAULT_MODEL: z.string().default("moonshotai/kimi-k2.6:thinking"),
   TITLE_MODEL: z.string().default("Qwen/Qwen3.6-35B-A3B"),
   AUTH_REQUIRED: boolLike.default(true),
@@ -74,6 +78,11 @@ const envSchema = z.object({
   // Agent configuration
   AGENT_ENABLED: boolLike.default(true),
   AGENT_SANDBOX_URL: z.string().default("http://127.0.0.1:18080"),
+  // Shared bearer token the sandbox requires on every route (except /health).
+  // When empty (local dev against an unauthenticated sandbox), no header is
+  // sent. In production the sandbox will 503 until this is set — matching the
+  // sandbox server's own fail-closed posture.
+  SANDBOX_AUTH_TOKEN: z.string().default(""),
   AGENT_MAX_TOOL_CALLS: z.coerce.number().int().positive().default(50),
   // Aggregate token budget for a single agent run (prompt+completion across
   // all turns). 0 = unlimited. Stops the run when exceeded so a runaway loop
@@ -200,6 +209,9 @@ export const env = envSchema.parse({
   NANOGPT_BASE_URL: process.env.NANOGPT_BASE_URL,
   NEURALWATT_API_KEY: process.env.NEURALWATT_API_KEY,
   NEURALWATT_BASE_URL: process.env.NEURALWATT_BASE_URL,
+  COMMANDCODE_API_KEY: process.env.COMMANDCODE_API_KEY,
+  COMMANDCODE_BASE_URL: process.env.COMMANDCODE_BASE_URL,
+  PROVIDERS_CONFIG_PATH: process.env.PROVIDERS_CONFIG_PATH,
   DEFAULT_MODEL: process.env.DEFAULT_MODEL,
   TITLE_MODEL: process.env.TITLE_MODEL,
   AUTH_REQUIRED: process.env.AUTH_REQUIRED,
@@ -215,6 +227,7 @@ export const env = envSchema.parse({
   DATA_DIR: process.env.DATA_DIR,
   AGENT_ENABLED: process.env.AGENT_ENABLED,
   AGENT_SANDBOX_URL: process.env.AGENT_SANDBOX_URL,
+  SANDBOX_AUTH_TOKEN: process.env.SANDBOX_AUTH_TOKEN,
   AGENT_MAX_TOOL_CALLS: process.env.AGENT_MAX_TOOL_CALLS,
   AGENT_MAX_TOKENS_PER_RUN: process.env.AGENT_MAX_TOKENS_PER_RUN,
   AGENT_MAX_RUN_SECONDS: process.env.AGENT_MAX_RUN_SECONDS,

@@ -34,6 +34,10 @@ services:
       - SANDBOX_LOG_LEVEL=info
       - SANDBOX_MAX_EXECUTION_TIME=300
       - SANDBOX_DEFAULT_TIMEOUT=60
+      # Shared bearer token for the sandbox API. Keep in sync with the app's
+      # .env (SANDBOX_AUTH_TOKEN). When empty, every route except /health
+      # returns 503 (fail closed).
+      - SANDBOX_AUTH_TOKEN=${SANDBOX_AUTH_TOKEN:-}
       - TMPDIR=/tmp
       # Default-deny egress policy for user code (ipython/shell): public
       # internet + allowlisted LAN services only. Set to "off" only for

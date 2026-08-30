@@ -5,7 +5,7 @@ import { createChatForUser, listChatsForUser } from "@/lib/chat-store";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { env } from "@/lib/env";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 
 const createSchema = z.object({
   model: z.string().min(1).max(150).regex(/^[a-zA-Z0-9/._:-]+$/).optional(),

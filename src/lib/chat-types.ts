@@ -83,7 +83,8 @@ export type ChatDetail = {
   agentSession: { id: string; status: string } | null;
 };
 
-export type ModelSource = "nanogpt" | "neuralwatt";
+/** Picker section metadata for one configured provider (from /api/models). */
+export type ProviderMeta = { id: string; displayName: string; isDefault: boolean };
 
 /**
  * A user-defined agent preset. `defaultAttachmentIds` references uploaded
@@ -109,7 +110,8 @@ export type ModelInfo = {
   displayName: string;
   name?: string;
   provider?: string;
-  source?: ModelSource;
+  /** Provider config id the model row came from (see data/providers.json). */
+  source?: string;
   contextLength?: number;
   supportsVision?: boolean;
   supportsTools?: boolean;

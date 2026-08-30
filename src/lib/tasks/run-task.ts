@@ -9,7 +9,7 @@ import {
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
-import { generateChatTitle } from "@/lib/nanogpt";
+import { generateChatTitle } from "@/lib/providers";
 
 import type { TaskSource } from "./types";
 
@@ -172,6 +172,7 @@ export async function runTask(taskId: string): Promise<void> {
       void generateChatTitle({
         userMessage: prompt,
         assistantMessage: completion.content,
+        model: env.TASK_TITLE_MODEL,
       })
         .then((title) =>
           prisma.chat.update({

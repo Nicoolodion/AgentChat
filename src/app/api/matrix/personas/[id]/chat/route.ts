@@ -15,7 +15,7 @@ import { resolveOwner } from "@/lib/matrix/modes";
 import { appendMessageToChat, getConversationForModel } from "@/lib/chat-store";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import { claimAgentSessionForRun, agentSignals } from "@/lib/agent/runner-store";
-import { normalizeDefaultModel } from "@/lib/nanogpt";
+import { normalizeDefaultModel } from "@/lib/providers";
 import { env } from "@/lib/env";
 import type { AgentSseEvent } from "@/lib/agent/types";
 
@@ -52,7 +52,7 @@ export async function POST(
   // Resolve owner and build persona instructions.
   const owner = await resolveOwner();
   const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
-  const customAgentInstructions = await buildPersonaInstructions(persona, message);
+  const customAgentInstructions = await buildPersonaInstructions(persona);
 
   // Claim the session (blocks concurrent runs).
   const claim = await claimAgentSessionForRun(persona.agentSessionId);

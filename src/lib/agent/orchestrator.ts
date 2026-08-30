@@ -15,11 +15,11 @@ import type { MessageSegment, ReasoningEffort } from "@/lib/chat-types";
 import { env } from "@/lib/env";
 import {
   getOpenAIClientForModel,
-  isNeuralwattModel,
+  hasModelBehavior,
   normalizeDefaultModel,
   resolveApiModelId,
   resolveReasoningEffort,
-} from "@/lib/nanogpt";
+} from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { consumeGracefulStop } from "./runner-store";
 import {
@@ -725,11 +725,11 @@ export async function runAgentExecution(input: {
 }> {
   const { sessionId, userMessage, priorConversation, model: inputModel, sendEvent, signal, reasoningEffort, modelContextLength } = input;
 
-  // Normalize at the routing boundary so a bare Neuralwatt default/vision model
-  // id (stored in the DB before normalization, or configured without the
-  // `neuralwatt:` prefix) routes to the Neuralwatt client instead of the
-  // keyless NanoGPT client. This also keeps downstream capability lookups
-  // (isNeuralwattModel, reasoning_effort) consistent with the actual provider.
+  // Normalize at the routing boundary so a bare model id (stored in the DB
+  // before normalization, or configured without its provider prefix) still
+  // routes to the right provider. This also keeps downstream capability
+  // lookups (behavior flags, reasoning_effort) consistent with the actual
+  // provider.
   const model = normalizeDefaultModel(inputModel);
 
   // Check sandbox availability before starting
@@ -1022,7 +1022,7 @@ export async function runAgentExecution(input: {
       sendEvent({ type: "reasoning", data: { text } });
     };
     const thinker = new ThinkingSplitter(onContent, onReasoning);
-    // Neuralwatt reasoning models (e.g. Kimi flex variants) sometimes wrap
+    // Neuralwatt-type reasoning models (e.g. Kimi flex variants) sometimes wrap
     // their thinking in invisible sentinel characters that leak into the
     // content stream. When present, route the sentinel-delimited reasoning to
     // the reasoning channel before the XML-tag splitter sees it.
@@ -1030,7 +1030,7 @@ export async function runAgentExecution(input: {
       (text) => thinker.push(text),
       onReasoning,
     );
-    const useSentinelSplitter = isNeuralwattModel(model);
+    const useSentinelSplitter = hasModelBehavior(model, "sentinelReasoningSplitter");
     try {
       response = await client.chat.completions.create(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
