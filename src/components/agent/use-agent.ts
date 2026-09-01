@@ -177,10 +177,20 @@ export function useAgent(chatId: string | undefined) {
             );
           }
 
+          const session = data.session;
+
           setState((s) => ({
             ...s,
-            isExecuting: ["thinking", "executing"].includes(data.session!.status),
-            currentStep: ["thinking", "executing"].includes(data.session!.status) ? s.currentStep : null,
+            isExecuting: ["thinking", "executing"].includes(session.status),
+            currentStep: ["thinking", "executing"].includes(session.status) ? s.currentStep : null,
+            // Refresh the working-plan snapshot so the Plan panel keeps
+            // updating live while the run is active (the poll is the only
+            // live source after a refresh/re-attach — the /stream route
+            // replays tool calls but never re-emits plan_update).
+            plan:
+              typeof session.planSnapshot === "string" && session.planSnapshot.length > 0
+                ? { content: session.planSnapshot, step: session.lastStep ?? "" }
+                : s.plan,
           }));
         } catch {
           // ignore poll errors
@@ -273,7 +283,7 @@ export function useAgent(chatId: string | undefined) {
         plan:
           typeof data.session.planSnapshot === "string" && data.session.planSnapshot.length > 0
             ? { content: data.session.planSnapshot, step: data.session.lastStep ?? "" }
-            : s.plan,
+            : null,
         currentStep: isRunning ? { number: 1, total: 1, description: data.session.lastStep ?? "Restored session" } : s.currentStep,
       }));
 

@@ -215,6 +215,9 @@ export async function GET(
         // session is running. Uses a self-scheduling timeout so a slow DB poll
         // never overlaps the next tick (setInterval with an async callback can).
         let lastEmittedStatus: string | undefined;
+        // Tracks the last plan snapshot sent to this client so we only emit
+        // plan_update when the orchestrator has actually rewritten the plan.
+        let lastEmittedPlan: string | undefined;
         const poll = async () => {
           if (closed) return;
           try {
@@ -243,6 +246,22 @@ export async function GET(
               if (cur.status !== lastEmittedStatus && cur.status !== session.status) {
                 lastEmittedStatus = cur.status;
                 sse(controller, "status", { status: cur.status, step: cur.errorMessage ?? undefined });
+              }
+              // Working-plan updates: the orchestrator persists the plan
+              // snapshot onto the session row (throttled to every 5s), so
+              // surface any change to re-attached clients here. The poll is
+              // the only live source of plan changes after a refresh — the
+              // original SSE stream that carried plan_update is long gone.
+              if (
+                typeof cur.planSnapshot === "string" &&
+                cur.planSnapshot.length > 0 &&
+                cur.planSnapshot !== lastEmittedPlan
+              ) {
+                lastEmittedPlan = cur.planSnapshot;
+                sse(controller, "plan_update", {
+                  plan: cur.planSnapshot,
+                  step: cur.lastStep ?? "",
+                });
               }
               if (cur.status !== "thinking" && cur.status !== "executing") {
                 const artifacts = await prisma.agentArtifact.findMany({
