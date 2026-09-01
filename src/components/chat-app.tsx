@@ -527,6 +527,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       const forwarded = forwardAgentEvent(event, data);
       if (forwarded) agent.processSseEvent(forwarded.event, forwarded.data);
     },
+    onSendError: (text, attachments) => {
+      // The send failed before any content streamed (network error, 4xx/5xx,
+      // or a non-agent request that couldn't re-attach). Restore the composer
+      // so the user can retry without retyping. Only if the user hasn't typed
+      // something new in the meantime.
+      setMessageInput((current) => (current.trim() ? current : text));
+      setPendingAttachments((current) => (current.length > 0 ? current : attachments));
+    },
   });
 
   // ── URL helpers ────────────────────────────────────────────────────────

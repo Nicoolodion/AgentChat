@@ -46,6 +46,14 @@ export type UseChatStreamOptions = {
    * surfaces — e.g. the agent sidebar's terminal.
    */
   onSseEvent?: (event: string, data: Record<string, unknown>) => void;
+  /**
+   * Called when a send fails before any stream content was produced (e.g.
+   * network error, 4xx/5xx, no re-attachable agent session). Lets the caller
+   * restore the typed text + attachments into the composer so the user can
+   * retry without retyping. Receives the exact text/attachments that were
+   * submitted.
+   */
+  onSendError?: (text: string, attachments: UploadedAttachment[]) => void;
 };
 
 export type UseChatStream = {
@@ -87,7 +95,7 @@ export type UseChatStream = {
 };
 
 export function useChatStream(options: UseChatStreamOptions): UseChatStream {
-  const { chat, agentEnabled, onTitleUpdate, onChatsRefresh, onSseEvent } = options;
+  const { chat, agentEnabled, onTitleUpdate, onChatsRefresh, onSseEvent, onSendError } = options;
 
   const [messages, setMessages] = useState<ChatMessage[]>(chat.messages);
   const [toolOutputs, setToolOutputs] = useState<Record<string, ToolOutputEntry[]>>({});
@@ -513,6 +521,8 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         setMessages((current) =>
           current.filter((m) => !m.id.startsWith("temp-") && !m.id.startsWith("user-temp-")),
         );
+        // Restore the composer so the user can retry without retyping.
+        onSendError?.(content, atts);
       } finally {
         setSending(false);
         sendTargetChatIdRef.current = null;
@@ -526,7 +536,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     // the deps array would hit the temporal dead zone. It's accessed at call
     // time via restoreRef so the deps can stay stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chat.id, agentEnabled, onTitleUpdate, onChatsRefresh],
+    [chat.id, agentEnabled, onTitleUpdate, onChatsRefresh, onSendError],
   );
 
   // ── Continue generating (truncated response) ──────────────────────────────
