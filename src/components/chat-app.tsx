@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
@@ -26,11 +26,14 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  UnfoldVertical,
   X,
   ChevronRight,
   Zap,
   Activity,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Square,
   Users,
   Plus,
@@ -73,6 +76,128 @@ type MePayload = {
     username: string;
     isGuest: boolean;
   } | null;
+};
+
+// ── UI layout preferences (persisted per browser) ─────────────────────────────
+
+const SIDEBAR_COLLAPSED_KEY = "chatinterface:sidebarCollapsed";
+const COMPOSER_HEIGHT_KEY = "chatinterface:composerHeight";
+const COMPOSER_AUTOGROW_KEY = "chatinterface:composerAutoGrow";
+const LEFT_SIDEBAR_WIDTH_KEY = "chatinterface:leftSidebarWidth";
+const AGENT_SIDEBAR_WIDTH_KEY = "chatinterface:agentSidebarWidth";
+
+// Composer geometry. MIN is the fail-safe floor: dragging can never go below
+// it, and a stored value outside [MIN, MAX] is clamped on read, so the
+// composer can never disappear entirely or be dragged past the viewport. The
+// MAX is additionally bounded by the window height (see clampComposerHeight).
+const COMPOSER_MIN_HEIGHT = 92; // ≈ collapsed: one textarea line + toolbar row
+const COMPOSER_MAX_HEIGHT = 480;
+const COMPOSER_DEFAULT_HEIGHT = 132; // ≈ the previous rows={3} height
+
+// Sidebar width geometry (left chat list + right agent rail). Both drag via a
+// grip on their inner edge, are clamped the same fail-safe way as the composer
+// height, and persist per browser. MIN keeps the rail above the collapsed
+// strip's width (44px), MAX keeps each panel from eating the whole viewport.
+const LEFT_SIDEBAR_MIN_WIDTH = 220;
+const LEFT_SIDEBAR_MAX_WIDTH = 520;
+const LEFT_SIDEBAR_DEFAULT_WIDTH = 300;
+const AGENT_SIDEBAR_MIN_WIDTH = 260;
+const AGENT_SIDEBAR_MAX_WIDTH = 560;
+const AGENT_SIDEBAR_DEFAULT_WIDTH = 360;
+
+function clampComposerHeight(px: number, viewportHeight?: number): number {
+  const max = viewportHeight
+    ? Math.min(COMPOSER_MAX_HEIGHT, Math.max(COMPOSER_MIN_HEIGHT, Math.floor(viewportHeight * 0.6)))
+    : COMPOSER_MAX_HEIGHT;
+  const min = viewportHeight
+    ? Math.min(COMPOSER_MIN_HEIGHT, Math.max(48, Math.floor(viewportHeight * 0.25)))
+    : COMPOSER_MIN_HEIGHT;
+  return Math.min(Math.max(Math.round(px), min), max);
+}
+
+function clampWidth(px: number, min: number, max: number, viewportWidth?: number): number {
+  const hardMax = viewportWidth
+    ? Math.min(max, Math.max(min, Math.floor(viewportWidth * 0.5)))
+    : max;
+  return Math.min(Math.max(Math.round(px), min), hardMax);
+}
+
+function readStoredWidth(raw: string | null, fallback: number, min: number, max: number): number {
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  // Fail-safe: NaN / negative / absurd values fall back to the default;
+  // anything merely out of range gets clamped — never a broken layout.
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return clampWidth(parsed, min, max);
+}
+
+// Tiny localStorage-backed external store. Reading via useSyncExternalStore
+// keeps hydration safe (SSR snapshot ≠ client snapshot re-renders, no mismatch)
+// and lets any write notify every consumer immediately.
+function createPrefStore(key: string) {
+  const listeners = new Set<() => void>();
+  if (typeof window !== "undefined") {
+    // Keep multiple tabs in sync.
+    window.addEventListener("storage", (e) => {
+      if (e.key === key || e.key === null) listeners.forEach((l) => l());
+    });
+    // Re-clamp viewport-dependent values (composer height) on resize.
+    window.addEventListener("resize", () => listeners.forEach((l) => l()));
+  }
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    read(): string | null {
+      try {
+        return window.localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    write(value: string) {
+      try {
+        window.localStorage.setItem(key, value);
+      } catch {
+        // storage unavailable (private mode etc.) — prefs still work in-session
+      }
+      listeners.forEach((l) => l());
+    },
+  };
+}
+
+const sidebarPref = createPrefStore(SIDEBAR_COLLAPSED_KEY);
+const composerPref = createPrefStore(COMPOSER_HEIGHT_KEY);
+const composerAutoGrowPref = createPrefStore(COMPOSER_AUTOGROW_KEY);
+const leftSidebarWidthPref = createPrefStore(LEFT_SIDEBAR_WIDTH_KEY);
+const agentSidebarWidthPref = createPrefStore(AGENT_SIDEBAR_WIDTH_KEY);
+
+// Viewport size as an external store so width/height clamps track the live
+// window (and re-clamp on resize) without effects. Both snapshots are cached:
+// useSyncExternalStore requires getSnapshot/getServerSnapshot to return stable
+// references between calls or it would re-render forever.
+const VIEWPORT_NULL_SNAPSHOT: { w: number | null; h: number | null } = { w: null, h: null };
+let viewportCache: { w: number | null; h: number | null } = { ...VIEWPORT_NULL_SNAPSHOT };
+const viewportStore = {
+  subscribe(listener: () => void) {
+    if (typeof window === "undefined") return () => undefined;
+    window.addEventListener("resize", listener);
+    return () => {
+      window.removeEventListener("resize", listener);
+    };
+  },
+  read(): { w: number | null; h: number | null } {
+    if (typeof window === "undefined") return VIEWPORT_NULL_SNAPSHOT;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (viewportCache.w !== w || viewportCache.h !== h) {
+      viewportCache = { w, h };
+    }
+    return viewportCache;
+  },
 };
 
 async function apiFetch<T>(input: string, init?: RequestInit): Promise<T> {
@@ -461,9 +586,294 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const [modelSearch, setModelSearch] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  // Desktop left-sidebar collapse: persisted per browser, expanded by default.
+  // useSyncExternalStore hydrates safely (SSR snapshot = false, expanded) and
+  // re-renders when the stored value or another tab changes it.
+  const leftSidebarCollapsed = useSyncExternalStore(
+    sidebarPref.subscribe,
+    () => sidebarPref.read() === "1",
+    () => false,
+  );
+  const toggleLeftSidebar = useCallback(() => {
+    sidebarPref.write(leftSidebarCollapsed ? "0" : "1");
+  }, [leftSidebarCollapsed]);
+  // Ctrl+B toggles the left sidebar on desktop.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "b" || e.key === "B")) {
+        e.preventDefault();
+        toggleLeftSidebar();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleLeftSidebar]);
   // Custom Agents: user-defined presets selectable instead of a bare model.
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
   const [agentsModalOpen, setAgentsModalOpen] = useState(false);
+
+  // ── Resizable composer ────────────────────────────────────────────────────
+  // The chat bar at the bottom can be dragged taller/shorter via the grip
+  // handle on its top edge. Height is clamped to [MIN, min(MAX, 60vh)] both
+  // during the drag and on restore, persisted in localStorage, and reset by
+  // double-clicking the grip — so it can never collapse out of sight.
+  const composerStoredHeight = useSyncExternalStore(
+    composerPref.subscribe,
+    () => {
+      const raw = composerPref.read();
+      if (!raw) return COMPOSER_DEFAULT_HEIGHT;
+      const parsed = Number(raw);
+      // Fail-safe: NaN / negative / absurd values fall back to the default;
+      // anything merely out of range gets clamped — never a broken layout.
+      if (!Number.isFinite(parsed) || parsed <= 0) return COMPOSER_DEFAULT_HEIGHT;
+      return parsed;
+    },
+    () => COMPOSER_DEFAULT_HEIGHT,
+  );
+  // The rendered height additionally honors the live viewport (window resizes,
+  // dragging with a small window) without writing to storage on every change.
+  const viewport = useSyncExternalStore(
+    viewportStore.subscribe,
+    () => viewportStore.read(),
+    () => VIEWPORT_NULL_SNAPSHOT,
+  );
+
+  // ── Resizable sidebar widths ────────────────────────────────────────────
+  // Left chat list: drag the grip on its right edge. Fail-safe clamps mirror
+  // the composer height behavior; the value persists and re-clamps on resize.
+  const leftSidebarStoredWidth = useSyncExternalStore(
+    leftSidebarWidthPref.subscribe,
+    () => readStoredWidth(leftSidebarWidthPref.read(), LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH),
+    () => LEFT_SIDEBAR_DEFAULT_WIDTH,
+  );
+  const leftSidebarWidth = clampWidth(leftSidebarStoredWidth, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, viewport.w ?? undefined);
+  const leftWidthResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [leftWidthDrag, setLeftWidthDrag] = useState<number | null>(null);
+  const [isResizingLeftWidth, setIsResizingLeftWidth] = useState(false);
+  const leftWidthDragRef = useRef<number | null>(null);
+
+  const startLeftWidthResize = useCallback((e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    leftWidthResizeRef.current = { startX: e.clientX, startWidth: leftSidebarWidth };
+    setIsResizingLeftWidth(true);
+  }, [leftSidebarWidth]);
+
+  useEffect(() => {
+    if (!isResizingLeftWidth) return;
+    function onPointerMove(e: PointerEvent) {
+      const drag = leftWidthResizeRef.current;
+      if (!drag) return;
+      const delta = e.clientX - drag.startX; // dragging right = wider
+      const next = clampWidth(drag.startWidth + delta, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, window.innerWidth);
+      leftWidthDragRef.current = next;
+      setLeftWidthDrag(next);
+    }
+    function finish() {
+      leftWidthResizeRef.current = null;
+      setIsResizingLeftWidth(false);
+      const finalWidth = leftWidthDragRef.current;
+      leftWidthDragRef.current = null;
+      setLeftWidthDrag(null);
+      if (finalWidth !== null) {
+        leftSidebarWidthPref.write(String(clampWidth(finalWidth, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, window.innerWidth)));
+      }
+    }
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, [isResizingLeftWidth]);
+
+  const resetLeftSidebarWidth = useCallback(() => {
+    leftSidebarWidthPref.write(String(clampWidth(LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, window.innerWidth)));
+  }, []);
+
+  // Right agent rail width. Same drag pattern, mirrored direction (dragging
+  // left = wider). The AgentSidebar renders its fixed-width internals, so the
+  // width is passed down and applied via style.
+  const agentSidebarStoredWidth = useSyncExternalStore(
+    agentSidebarWidthPref.subscribe,
+    () => readStoredWidth(agentSidebarWidthPref.read(), AGENT_SIDEBAR_DEFAULT_WIDTH, AGENT_SIDEBAR_MIN_WIDTH, AGENT_SIDEBAR_MAX_WIDTH),
+    () => AGENT_SIDEBAR_DEFAULT_WIDTH,
+  );
+  const agentSidebarWidth = clampWidth(agentSidebarStoredWidth, AGENT_SIDEBAR_MIN_WIDTH, AGENT_SIDEBAR_MAX_WIDTH, viewport.w ?? undefined);
+  const agentWidthResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [agentWidthDrag, setAgentWidthDrag] = useState<number | null>(null);
+  const [isResizingAgentWidth, setIsResizingAgentWidth] = useState(false);
+  const agentWidthDragRef = useRef<number | null>(null);
+
+  const startAgentWidthResize = useCallback((e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    agentWidthResizeRef.current = { startX: e.clientX, startWidth: agentSidebarWidth };
+    setIsResizingAgentWidth(true);
+  }, [agentSidebarWidth]);
+
+  useEffect(() => {
+    if (!isResizingAgentWidth) return;
+    function onPointerMove(e: PointerEvent) {
+      const drag = agentWidthResizeRef.current;
+      if (!drag) return;
+      const delta = drag.startX - e.clientX; // dragging left = wider
+      const next = clampWidth(drag.startWidth + delta, AGENT_SIDEBAR_MIN_WIDTH, AGENT_SIDEBAR_MAX_WIDTH, window.innerWidth);
+      agentWidthDragRef.current = next;
+      setAgentWidthDrag(next);
+    }
+    function finish() {
+      agentWidthResizeRef.current = null;
+      setIsResizingAgentWidth(false);
+      const finalWidth = agentWidthDragRef.current;
+      agentWidthDragRef.current = null;
+      setAgentWidthDrag(null);
+      if (finalWidth !== null) {
+        agentSidebarWidthPref.write(String(clampWidth(finalWidth, AGENT_SIDEBAR_MIN_WIDTH, AGENT_SIDEBAR_MAX_WIDTH, window.innerWidth)));
+      }
+    }
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, [isResizingAgentWidth]);
+
+  const resetAgentSidebarWidth = useCallback(() => {
+    agentSidebarWidthPref.write(String(clampWidth(AGENT_SIDEBAR_DEFAULT_WIDTH, AGENT_SIDEBAR_MIN_WIDTH, AGENT_SIDEBAR_MAX_WIDTH, window.innerWidth)));
+  }, []);
+
+  const composerHeight = clampComposerHeight(composerStoredHeight, viewport.h ?? undefined);
+  const composerResizeRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const [isResizingComposer, setIsResizingComposer] = useState(false);
+
+  const startComposerResize = useCallback((e: React.PointerEvent) => {
+    // Primary button only; ignore multi-touch / right-click drags.
+    if (e.button !== 0) return;
+    e.preventDefault();
+    // Dragging is a manual sizing gesture: it wins over auto-grow for this
+    // session and stays off afterwards (persisted).
+    if (composerAutoGrowPref.read() === "1") composerAutoGrowPref.write("0");
+    composerResizeRef.current = { startY: e.clientY, startHeight: composerHeight };
+    setIsResizingComposer(true);
+  }, [composerHeight]);
+
+  // Live drag: adjust a local override while the pointer is down (smooth,
+  // nothing persisted mid-drag), then commit the final clamped height.
+  const [composerDragHeight, setComposerDragHeight] = useState<number | null>(null);
+  const composerDragHeightRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isResizingComposer) return;
+    function onPointerMove(e: PointerEvent) {
+      const drag = composerResizeRef.current;
+      if (!drag) return;
+      const delta = drag.startY - e.clientY; // dragging up = taller
+      const next = clampComposerHeight(drag.startHeight + delta, window.innerHeight);
+      composerDragHeightRef.current = next;
+      setComposerDragHeight(next);
+    }
+    function finish() {
+      composerResizeRef.current = null;
+      setIsResizingComposer(false);
+      const finalHeight = composerDragHeightRef.current;
+      composerDragHeightRef.current = null;
+      setComposerDragHeight(null);
+      if (finalHeight !== null) {
+        composerPref.write(String(clampComposerHeight(finalHeight, window.innerHeight)));
+      }
+    }
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, [isResizingComposer]);
+
+  const resetComposerHeight = useCallback(() => {
+    composerPref.write(String(clampComposerHeight(COMPOSER_DEFAULT_HEIGHT, window.innerHeight)));
+  }, []);
+
+  const nudgeComposerHeight = useCallback((deltaPx: number) => {
+    // Manual nudge wins over auto-grow, same as dragging.
+    if (composerAutoGrowPref.read() === "1") composerAutoGrowPref.write("0");
+    const raw = composerPref.read();
+    const current = raw ? Number(raw) : COMPOSER_DEFAULT_HEIGHT;
+    const base = Number.isFinite(current) && current > 0 ? current : COMPOSER_DEFAULT_HEIGHT;
+    composerPref.write(String(clampComposerHeight(base + deltaPx, window.innerHeight)));
+  }, []);
+
+  // ── Composer auto-grow ───────────────────────────────────────────────────
+  // When enabled, the composer grows with the typed content up to the same
+  // fail-safe max used by the drag resize (min(MAX, 60vh)); past that the
+  // textarea gets an internal scrollbar instead of filling the screen. The
+  // grip still overrides: dragging sets a manual height and turns auto-grow
+  // off, double-clicking the grip resets. The toggle itself is persisted.
+  const composerAutoGrow = useSyncExternalStore(
+    composerAutoGrowPref.subscribe,
+    () => composerAutoGrowPref.read() === "1",
+    () => false,
+  );
+  const toggleComposerAutoGrow = useCallback(() => {
+    composerAutoGrowPref.write(composerAutoGrow ? "0" : "1");
+  }, [composerAutoGrow]);
+
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [composerContentHeight, setComposerContentHeight] = useState<number | null>(null);
+
+  // Measure the textarea's CONTENT height whenever the text or auto-grow flag
+  // changes, via a hidden mirror div (the textarea itself is flex-sized, so
+  // its scrollHeight reflects the composer height, not the text). rAF so the
+  // state update isn't synchronous within the effect.
+  useEffect(() => {
+    if (!composerAutoGrow) {
+      const raf = requestAnimationFrame(() => setComposerContentHeight(null));
+      return () => cancelAnimationFrame(raf);
+    }
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      const cs = window.getComputedStyle(el);
+      const mirror = document.createElement("div");
+      mirror.style.position = "absolute";
+      mirror.style.visibility = "hidden";
+      mirror.style.pointerEvents = "none";
+      mirror.style.boxSizing = "border-box";
+      mirror.style.width = `${el.clientWidth}px`;
+      mirror.style.font = cs.font;
+      mirror.style.lineHeight = cs.lineHeight;
+      mirror.style.letterSpacing = cs.letterSpacing;
+      mirror.style.paddingTop = cs.paddingTop;
+      mirror.style.paddingBottom = cs.paddingBottom;
+      mirror.style.whiteSpace = "pre-wrap";
+      mirror.style.overflowWrap = "break-word";
+      // Trailing-newline sentinel so a final empty line still occupies a row.
+      mirror.textContent = el.value.length ? el.value.replace(/\n$/, "\u200b") : " ";
+      document.body.appendChild(mirror);
+      // 38 ≈ toolbar row + composer borders on top of the textarea content.
+      setComposerContentHeight(mirror.scrollHeight + 38);
+      mirror.remove();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [composerAutoGrow, messageInput]);
+
+  // Effective height: drag override > auto-grow content > stored manual height.
+  // Auto-grow grows from the default 3-line size (not the tiny min floor) so
+  // an empty composer with auto-grow looks the same as before.
+  const composerEffectiveHeight = composerDragHeight
+    ?? (composerAutoGrow && composerContentHeight !== null
+      ? clampComposerHeight(Math.max(composerContentHeight, COMPOSER_DEFAULT_HEIGHT), viewport.h ?? undefined)
+      : composerHeight);
+  // Textarea scrolls internally once content exceeds the composer height.
+  const composerAtMax = composerEffectiveHeight >= clampComposerHeight(COMPOSER_MAX_HEIGHT, viewport.h ?? undefined);
   // Mobile: open the agent sidebar (right rail) as an overlay drawer, since
   // it is otherwise only laid out in the xl grid.
   const [mobileAgentSidebarOpen, setMobileAgentSidebarOpen] = useState(false);
@@ -483,6 +893,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  // The scroll-to-bottom button sits directly above the composer grip; hide it
+  // while any grip is hovered or being dragged so the two never collide.
+  const [gripHovered, setGripHovered] = useState(false);
   // "Stick to bottom" — when true, new content auto-scrolls the view to the
   // bottom. Flipped to false the moment the user scrolls up away from the
   // bottom, and re-enabled once they scroll all the way back down. This stops
@@ -1344,10 +1757,19 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       <div
         className={cn(
           "grid h-full w-full grid-cols-1 overflow-hidden",
-          showAgentSidebar && agent.sidebarOpen ? "xl:grid-cols-[300px_minmax(0,1fr)_360px]" :
-            showAgentSidebar ? "xl:grid-cols-[300px_minmax(0,1fr)_48px]" :
-              "xl:grid-cols-[300px_minmax(0,1fr)]",
+          // Columns: [left rail][width grip][main] (+ [agent grip][agent rail]
+          // when the agent panel is open). Grips are 6px hit areas, hidden
+          // below xl; on mobile everything collapses to one column.
+          showAgentSidebar && agent.sidebarOpen
+            ? "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_6px_var(--agent-w)]"
+            : showAgentSidebar
+              ? "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_48px]"
+              : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)]",
         )}
+        style={{
+          "--left-w": leftSidebarCollapsed ? "44px" : `${leftWidthDrag ?? leftSidebarWidth}px`,
+          "--agent-w": `${agentWidthDrag ?? agentSidebarWidth}px`,
+        } as React.CSSProperties}
       >
         {/* ── Left: chat list ─────────────────────────────────────────────── */}
         {mobileSidebarOpen && (
@@ -1357,12 +1779,47 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           "border-b border-line bg-surface xl:border-b-0 xl:border-r",
           mobileSidebarOpen ? "fixed inset-y-0 left-0 z-50 w-80 bg-surface" : "hidden xl:block",
         )}>
+          {leftSidebarCollapsed && !mobileSidebarOpen ? (
+            /* ── Collapsed rail: icon strip with expand + new-chat actions ── */
+            <div className="flex h-full w-11 flex-col items-center gap-2 py-3">
+              <button
+                onClick={toggleLeftSidebar}
+                aria-label="Expand sidebar"
+                title="Expand sidebar (Ctrl+B)"
+                className="rounded-sm p-2 text-slate-500 transition hover:bg-surface-soft hover:text-white"
+              >
+                <PanelLeftOpen className="mt-px h-4 w-4" />
+              </button>
+              <a
+                href={`/chat/${NEW_CHAT_ID}`}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  startNewChat(activeChat?.model ?? (defaultModelId || models[0]?.id));
+                }}
+                aria-label="New chat"
+                title="New chat (Ctrl+N)"
+                className="rounded-sm p-2 text-slate-500 transition hover:bg-surface-soft hover:text-accent"
+              >
+                <MessageSquarePlus className="mt-px h-4 w-4" />
+              </a>
+            </div>
+          ) : (
+            <>
           <div className="mb-4 flex items-center justify-between gap-3 px-4 pt-4">
             <div>
               <div className="font-mono text-[10px] uppercase tracking-[0.22em] text-slate-500">Chatinterface</div>
               <div className="font-display text-base font-semibold text-white">Agent Desk</div>
             </div>
             <div className="flex items-center gap-2">
+              <button
+                onClick={toggleLeftSidebar}
+                aria-label="Collapse sidebar"
+                title="Collapse sidebar (Ctrl+B)"
+                className="hidden rounded-sm border border-line p-1.5 text-slate-500 transition hover:bg-surface-soft hover:text-white xl:inline-flex"
+              >
+                <PanelLeftClose className="mt-px h-4 w-4" />
+              </button>
               <a
                 href={`/chat/${NEW_CHAT_ID}`}
                 onClick={(e) => {
@@ -1516,7 +1973,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     <span className="inline-flex items-center gap-1 border border-agent/30 bg-agent-dim/20 px-1 py-px font-mono text-[9px] font-medium text-agent" title={`Agent ${activeRunChats[c.id]!.status} in background`}>
                       <span className="relative flex h-1 w-1">
                         <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-agent opacity-60" />
-                        <span className="relative inline-flex h-1 w-1 rounded-full bg-agent" />
+                        <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-agent" />
                       </span>
                       running
                     </span>
@@ -1525,7 +1982,46 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               </a>
             ))}
           </div>
+            </>
+          )}
         </aside>
+
+        {/* Left sidebar width grip (desktop, expanded only) */}
+        {!leftSidebarCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar. Drag to resize, double-click to reset."
+            tabIndex={0}
+            onPointerDown={startLeftWidthResize}
+            onDoubleClick={resetLeftSidebarWidth}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                const step = e.shiftKey ? 48 : 16;
+                const next = clampWidth(
+                  (leftWidthDrag ?? leftSidebarWidth) + (e.key === "ArrowRight" ? step : -step),
+                  LEFT_SIDEBAR_MIN_WIDTH,
+                  LEFT_SIDEBAR_MAX_WIDTH,
+                  window.innerWidth,
+                );
+                leftSidebarWidthPref.write(String(next));
+              }
+            }}
+            title="Drag to resize · double-click to reset"
+            className={cn(
+              "relative z-10 hidden w-1.5 -ml-0.5 cursor-ew-resize touch-none self-stretch transition-colors xl:block",
+              isResizingLeftWidth ? "bg-accent/20" : "hover:bg-accent/10",
+            )}
+          >
+            <div
+              className={cn(
+                "absolute left-1/2 top-1/2 h-10 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors",
+                isResizingLeftWidth ? "bg-accent" : "bg-slate-600",
+              )}
+            />
+          </div>
+        )}
 
         {/* ── Center: conversation ───────────────────────────────────────── */}
         <main className="relative flex min-h-0 flex-col">
@@ -1856,7 +2352,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           />
 
           <div className="flex min-h-0 flex-1 flex-col px-4 py-3">
-            <div ref={scrollContainerRef} className="relative flex-1 space-y-3 overflow-y-auto pb-2" onScroll={handleScroll}>
+            <div className="relative min-h-0 flex-1">
+            <div ref={scrollContainerRef} className="h-full space-y-3 overflow-y-auto pb-2" onScroll={handleScroll}>
               {stream.messages.length === 0 && !stream.sending && (
                 <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
                   <div className="font-mono text-[10px] uppercase tracking-[0.22em] text-slate-600">
@@ -1872,7 +2369,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     {" · "}Enter to send, Shift+Enter for a newline
                   </p>
                   <p className="max-w-md font-mono text-[10px] text-slate-600">
-                    Ctrl+N new chat · Ctrl+Shift+N focus composer · drop or paste files to attach
+                    Ctrl+N new chat · Ctrl+B toggle sidebar · Ctrl+Shift+N focus composer · drop or paste files to attach
                   </p>
                 </div>
               )}
@@ -1905,19 +2402,56 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               )}
               <div ref={bottomRef} />
             </div>
-            {showScrollBtn && (
+            {showScrollBtn && !gripHovered && !isResizingComposer && (
               <button
                 type="button"
                 onClick={() => { stickToBottomRef.current = true; setShowScrollBtn(false); scrollToBottom("smooth"); }}
-                className="absolute bottom-20 right-6 z-10 border border-line-strong bg-surface p-1.5 text-slate-300 shadow-lg shadow-black/30 transition hover:border-accent/50 hover:text-accent"
+                className="absolute bottom-3 right-4 z-10 border border-line-strong bg-surface p-1.5 text-slate-300 shadow-lg shadow-black/30 transition hover:border-accent/50 hover:text-accent"
                 aria-label="Scroll to bottom"
               >
                 <ChevronRight className="mt-px h-4 w-4 rotate-90" />
               </button>
             )}
+            </div>
 
-            {/* Composer */}
-            <div className="relative border border-line-strong bg-surface">
+            {/* Composer — resizable via the drag handle on its top edge; with
+                auto-grow on it follows the typed content up to the same max,
+                then the textarea scrolls internally. */}
+            <div
+              className="relative flex flex-col border border-line-strong bg-surface"
+              style={{ height: composerEffectiveHeight }}
+            >
+              {/* Resize grip: drag up/down to resize, double-click to reset.
+                  Pointer events are captured on the window during the drag so
+                  it keeps working when the cursor leaves the handle. */}
+              <div
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize composer. Drag to resize, double-click to reset."
+                tabIndex={0}
+                onPointerDown={startComposerResize}
+                onDoubleClick={resetComposerHeight}
+                onPointerEnter={() => setGripHovered(true)}
+                onPointerLeave={() => setGripHovered(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    nudgeComposerHeight(e.key === "ArrowUp" ? (e.shiftKey ? 48 : 16) : (e.shiftKey ? -48 : -16));
+                  }
+                }}
+                title="Drag to resize · double-click to reset"
+                className={cn(
+                  "absolute inset-x-0 top-0 z-10 flex h-2.5 cursor-ns-resize touch-none items-center justify-center transition-colors",
+                  isResizingComposer ? "bg-accent/20" : "hover:bg-surface-soft",
+                )}
+              >
+                <div
+                  className={cn(
+                    "h-1 w-10 rounded-full transition-colors",
+                    isResizingComposer ? "bg-accent" : "bg-slate-600",
+                  )}
+                />
+              </div>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1932,7 +2466,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               />
 
               {pendingAttachments.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 border-b border-line px-2.5 pt-2 pb-2">
+                <div className="flex max-h-[40%] shrink-0 flex-wrap gap-1.5 overflow-y-auto border-b border-line px-2.5 pt-2 pb-2">
                   {pendingAttachments.map((a) => {
                     const Icon = a.kind === "image" ? FileImage : a.kind === "pdf" ? FileText : File;
                     return (
@@ -1996,13 +2530,16 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     void sendMessage();
                   }
                 }}
-                rows={3}
+                ref={composerTextareaRef}
                 placeholder={
                   agent.isAgentMode
                     ? "Ask the agent to create documents, analyze files, write code, search the web..."
                     : "Ask anything, or drop/paste images/docs/PDFs here. Enter sends, Shift+Enter newline."
                 }
-                className="w-full resize-none bg-transparent px-3 py-2 text-sm leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base"
+                className={cn(
+                  "min-h-0 w-full flex-1 resize-none bg-transparent px-3 pb-2 pt-3.5 text-sm leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base",
+                  composerAutoGrow && composerAtMax && "overflow-y-auto",
+                )}
               />
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-2.5 py-1.5">
                 <div className="flex items-center gap-2 font-mono text-[10px] text-slate-500">
@@ -2021,6 +2558,25 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   >
                     {uploadingAttachments ? <Loader2 className="mt-px h-3 w-3 animate-spin" /> : <Paperclip className="mt-px h-3 w-3" />}
                     Attach
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleComposerAutoGrow}
+                    aria-pressed={composerAutoGrow}
+                    title={
+                      composerAutoGrow
+                        ? "Auto-grow on — composer follows your text (up to the max), then scrolls. Click to switch to a fixed height."
+                        : "Auto-grow off — fixed height. Click to let the composer grow with your text (up to the max)."
+                    }
+                    className={cn(
+                      "inline-flex items-center gap-1.5 border px-2 py-1 text-[11px] transition",
+                      composerAutoGrow
+                        ? "border-accent/50 bg-accent-dim/25 text-accent"
+                        : "border-line bg-surface-soft text-slate-300 hover:border-line-strong hover:text-white",
+                    )}
+                  >
+                    <UnfoldVertical className="mt-px h-3 w-3" />
+                    Grow
                   </button>
                   <span className="hidden sm:inline">
                     {agent.isAgentMode ? "agent mode" : "tools enabled"} · 30-day encrypted files ·{" "}
@@ -2104,10 +2660,46 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
         </main>
 
         {/* ── Right: agent sidebar ───────────────────────────────────────── */}
+        {showAgentSidebar && agent.sidebarOpen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize agent panel. Drag to resize, double-click to reset."
+            tabIndex={0}
+            onPointerDown={startAgentWidthResize}
+            onDoubleClick={resetAgentSidebarWidth}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                const step = e.shiftKey ? 48 : 16;
+                const next = clampWidth(
+                  (agentWidthDrag ?? agentSidebarWidth) + (e.key === "ArrowLeft" ? step : -step),
+                  AGENT_SIDEBAR_MIN_WIDTH,
+                  AGENT_SIDEBAR_MAX_WIDTH,
+                  window.innerWidth,
+                );
+                agentSidebarWidthPref.write(String(next));
+              }
+            }}
+            title="Drag to resize · double-click to reset"
+            className={cn(
+              "relative z-10 hidden w-1.5 -mr-0.5 cursor-ew-resize touch-none self-stretch transition-colors xl:block",
+              isResizingAgentWidth ? "bg-accent/20" : "hover:bg-accent/10",
+            )}
+          >
+            <div
+              className={cn(
+                "absolute left-1/2 top-1/2 h-10 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors",
+                isResizingAgentWidth ? "bg-agent" : "bg-slate-600",
+              )}
+            />
+          </div>
+        )}
         {showAgentSidebar && agent.agentSession && (
           <div className="hidden xl:block">
             <AgentSidebar
               open={agent.sidebarOpen}
+              width={agentWidthDrag ?? agentSidebarWidth}
               onToggle={agent.sidebarOpen ? agent.closeSidebar : agent.openSidebar}
               activeTab={agent.activeTab}
               onSetTab={agent.setActiveTab}

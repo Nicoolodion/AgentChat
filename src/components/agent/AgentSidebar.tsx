@@ -11,6 +11,7 @@ import type { AgentArtifact } from "@/lib/agent/types";
 
 export function AgentSidebar({
   open,
+  width = 360,
   onToggle,
   activeTab,
   onSetTab,
@@ -23,6 +24,8 @@ export function AgentSidebar({
   onPreviewFile,
 }: {
   open: boolean;
+  /** Panel width in px when expanded (resizable from the chat shell). */
+  width?: number;
   onToggle: () => void;
   activeTab: AgentUIState["activeTab"];
   onSetTab: (tab: AgentUIState["activeTab"]) => void;
@@ -75,9 +78,9 @@ export function AgentSidebar({
       onTouchEnd={onTouchEnd}
       className="relative h-full transition-all duration-200 ease-in-out border-l border-line bg-surface overflow-hidden"
       style={{
-        width: open ? 360 : 48,
-        minWidth: open ? 360 : 48,
-        maxWidth: open ? 360 : 48,
+        width: open ? width : 48,
+        minWidth: open ? width : 48,
+        maxWidth: open ? width : 48,
       }}
     >
       {/* Collapsed vertical strip */}
@@ -114,7 +117,8 @@ export function AgentSidebar({
 
       {/* Expanded panel */}
       <div
-        className={`animate-panel-in absolute inset-0 flex w-[360px] flex-col transition-opacity duration-200 ${open ? "opacity-100" : "opacity-0 pointer-events-none"}`}
+        className={`animate-panel-in absolute inset-0 flex flex-col transition-opacity duration-200 ${open ? "opacity-100" : "opacity-0 pointer-events-none"}`}
+        style={{ width }}
       >
         {/* Tabs + collapse button */}
         <div className="flex items-center border-b border-line">
