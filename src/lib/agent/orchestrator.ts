@@ -48,15 +48,19 @@ import {
   extractJsonStringsFromJs,
   extractPageMeta,
   extractScriptData,
+  formatRedditThreadMarkdown,
   formatScriptData,
   htmlToMarkdown,
   htmlToText,
   isHtmlBody,
+  parseRedditThreadUrl,
   sanitizeVisionError,
   stripNonContent,
   truncateForOutput,
   validateFetchUrl,
   type FetchFormat,
+  type RedditArchiveComment,
+  type RedditArchivePost,
   type VisionResponseStatus,
   sanitizeHtml,
   SSRF_PYTHON_GUARD,
@@ -1558,6 +1562,92 @@ export async function runAgentExecution(input: {
 
 // ── Tool execution dispatcher ────────────────────────────────────────────────
 
+/** Fetch a Reddit thread (post + flat comment list) from the Arctic Shift
+ *  Reddit archive via the sandbox. Used as web_fetch's fast path for
+ *  reddit.com thread URLs — reddit.com itself 403s / serves a JS shell to
+ *  datacenter IPs on every path (static fetch, .json endpoints, old.reddit,
+ *  headless render), which used to push the model into long curl-gymnastics
+ *  side quests. Returns null on ANY failure so the caller falls through to
+ *  the normal fetch pipeline unchanged. */
+async function fetchRedditThreadViaArchive(
+  sessionId: string,
+  postId: string,
+  signal?: AbortSignal,
+): Promise<{ post: RedditArchivePost; comments: RedditArchiveComment[] } | null> {
+  const code = `
+import json, urllib.request, urllib.parse, gzip
+
+${SSRF_PYTHON_GUARD}
+
+base = "https://arctic-shift.photon-reddit.com"
+headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36", "Accept": "application/json"}
+out = {"ok": False, "post": None, "comments": [], "error": None}
+
+def _archive_get(path):
+    _host = urllib.parse.urlparse(base).hostname or ""
+    if host_blocked_full(_host):
+        raise RuntimeError("blocked archive host")
+    req = urllib.request.Request(base + path, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            try: raw = gzip.decompress(raw)
+            except Exception: pass
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+try:
+    posts = (_archive_get("/api/posts/ids?ids=" + urllib.parse.quote(${JSON.stringify(postId)})) or {}).get("data") or []
+    if not posts:
+        out["error"] = "post not found in Reddit archive"
+    else:
+        out["post"] = posts[0]
+        comments, seen, after, capped = [], set(), None, False
+        for _page in range(5):
+            q = "/api/comments/search?link_id=" + urllib.parse.quote(${JSON.stringify(postId)}) + "&limit=100&sort=asc"
+            if after is not None:
+                q += "&after=" + str(int(after))
+            batch = (_archive_get(q) or {}).get("data") or []
+            fresh, last_ts = 0, after
+            for c in batch:
+                cid = c.get("id")
+                if not cid or cid in seen:
+                    continue
+                seen.add(cid)
+                body = c.get("body")
+                if isinstance(body, str) and len(body) > 2400:
+                    c["body"] = body[:2400] + " ..."
+                comments.append(c)
+                fresh += 1
+                ts = c.get("created_utc")
+                if isinstance(ts, (int, float)) and (last_ts is None or ts > last_ts):
+                    last_ts = ts
+                if len(comments) >= 500:
+                    capped = True
+                    break
+            if capped or not batch or fresh == 0 or last_ts is None or last_ts == after:
+                break
+            after = last_ts
+        out["comments"] = comments
+        out["ok"] = True
+except Exception as e:
+    out["error"] = f"archive fetch failed: {e}"
+print(json.dumps(out))
+`;
+  try {
+    const res = await sandboxExecPython(sessionId, code, 90, signal);
+    const lastLine = (res.stdout || "").trim().split("\n").filter(Boolean).pop() ?? "";
+    const parsed = JSON.parse(lastLine) as {
+      ok?: boolean;
+      post?: RedditArchivePost;
+      comments?: RedditArchiveComment[];
+    };
+    if (!parsed?.ok || !parsed.post) return null;
+    return { post: parsed.post, comments: Array.isArray(parsed.comments) ? parsed.comments : [] };
+  } catch {
+    return null;
+  }
+}
+
 async function executeSandboxTool(
   sessionId: string,
   toolName: string,
@@ -2042,6 +2132,37 @@ print(json.dumps({"results": results[:max_results], "error": error}))
       if (cookies.length > 0) {
         headers["Cookie"] = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
       }
+
+      // Reddit thread fast path: serve the post + full comment tree from the
+      // Arctic Shift Reddit archive instead of scraping reddit.com (which
+      // 403s / JS-shells every datacenter fetch path). An explicit
+      // render_js=true overrides it — that means the caller really wants the
+      // live site. Any archive failure falls through to the normal pipeline.
+      if (!renderJs) {
+        const redditThread = parseRedditThreadUrl(url);
+        if (redditThread) {
+          const reddit = await fetchRedditThreadViaArchive(sessionId, redditThread.postId, signal);
+          if (reddit) {
+            const md = truncateForOutput(
+              formatRedditThreadMarkdown(reddit.post, reddit.comments),
+              100_000,
+            );
+            return {
+              ok: true,
+              result: {
+                kind: "reddit-thread",
+                source: "arctic-shift-reddit-archive",
+                postId: redditThread.postId,
+                format,
+                commentCount: reddit.comments.length,
+                content: md,
+              },
+              stdout: md,
+            };
+          }
+        }
+      }
+
       const fetchCode = `
 import json, urllib.request, urllib.parse, gzip, zlib
 

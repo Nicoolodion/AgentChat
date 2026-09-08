@@ -1034,6 +1034,250 @@ def host_blocked_full(host):
     return host_resolves_blocked(host)
 `;
 
+// ── Reddit thread fast path (Arctic Shift archive) ───────────────────────────
+//
+// reddit.com serves a JS shell / consent wall to datacenter IPs: the static
+// fetch returns CSS garbage, the headless render hits the login/consent wall,
+// and old.reddit + the .json endpoints 403. A plain web_fetch of a thread
+// therefore forces the model into long curl-gymnastics side quests. Threads
+// are instead served from the Arctic Shift Reddit archive (pushshift
+// successor), which hands out the full post + flat comment list as JSON.
+// Parsing/rendering here is pure and tested; the orchestrator does the fetch.
+
+export const REDDIT_ARCHIVE_BASE = "https://arctic-shift.photon-reddit.com";
+
+export type RedditArchivePost = {
+  id?: string;
+  title?: string;
+  author?: string | null;
+  subreddit?: string | null;
+  score?: number;
+  upvote_ratio?: number;
+  num_comments?: number;
+  created_utc?: number;
+  permalink?: string;
+  url?: string;
+  domain?: string | null;
+  link_flair_text?: string | null;
+  selftext?: string;
+  over_18?: boolean;
+  removed_by_category?: string | null;
+  crosspost_parent_list?: Array<{
+    title?: string;
+    author?: string | null;
+    subreddit?: string | null;
+    selftext?: string;
+  }>;
+  [key: string]: unknown;
+};
+
+export type RedditArchiveComment = {
+  id?: string;
+  author?: string | null;
+  body?: string;
+  score?: number;
+  created_utc?: number;
+  parent_id?: string;
+  is_submitter?: boolean;
+  [key: string]: unknown;
+};
+
+export type ParsedRedditThreadUrl = {
+  /** Base36 post id, e.g. "1w4x2qm". */
+  postId: string;
+  /** Subreddit name when present in the URL (e.g. "StableDiffusion"). */
+  subreddit: string | null;
+};
+
+const REDDIT_POST_ID_RE = /^[a-z0-9]{4,10}$/i;
+
+/** Recognize Reddit *thread* URLs and extract the post id. Handles
+ *  www/old/np/etc. `.reddit.com`, bare `reddit.com`, `redd.it` short links,
+ *  `/comments/<id>` short form, `/r/<sub>/comments/<id>[/<slug>]` and even
+ *  `/comment/<cid>` permalinks, plus a `.json` suffix and any query/hash.
+ *  Returns null for everything else (subreddit listings, user pages,
+ *  non-Reddit URLs) so those keep using the normal fetch pipeline. */
+export function parseRedditThreadUrl(raw: string): ParsedRedditThreadUrl | null {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  const isReddit = host === "reddit.com" || host.endsWith(".reddit.com");
+  const isShort = host === "redd.it";
+  if (!isReddit && !isShort) return null;
+
+  const cleanSeg = (s: string) => s.replace(/\.json$/i, "").trim();
+  const segments = u.pathname.split("/").map(cleanSeg).filter(Boolean);
+
+  if (isShort) {
+    // redd.it/<id>
+    const id = segments[0];
+    return id && REDDIT_POST_ID_RE.test(id) ? { postId: id, subreddit: null } : null;
+  }
+
+  const commentsIdx = segments.indexOf("comments");
+  if (commentsIdx === -1 || commentsIdx === segments.length - 1) return null;
+  const id = segments[commentsIdx + 1];
+  if (!id || !REDDIT_POST_ID_RE.test(id)) return null;
+
+  const rIdx = segments.findIndex((s, i) => i < commentsIdx && s === "r");
+  const subreddit = rIdx !== -1 && segments[rIdx + 1] ? segments[rIdx + 1] : null;
+  return { postId: id, subreddit };
+}
+
+/** Format epoch seconds as "YYYY-MM-DD HH:MM UTC" (deterministic, no locale). */
+export function formatUnixUtc(sec: number | undefined | null): string {
+  if (typeof sec !== "number" || !Number.isFinite(sec)) return "unknown date";
+  const d = new Date(sec * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
+}
+
+const MAX_REDDIT_COMMENT_BODY = 4000;
+const MAX_REDDIT_COMMENTS = 500;
+
+function redditAuthor(name: string | null | undefined): string {
+  const a = (name ?? "").trim();
+  return a && a !== "[deleted]" ? `u/${a}` : "u/[deleted]";
+}
+
+function redditCommentBody(body: string | undefined | null): string {
+  const b = (body ?? "").trim();
+  if (!b || b === "[removed]" || b === "[deleted]") return "*(removed)*";
+  return b.length > MAX_REDDIT_COMMENT_BODY
+    ? `${b.slice(0, MAX_REDDIT_COMMENT_BODY)}… [truncated]`
+    : b;
+}
+
+/** Render an Arctic Shift post + flat comment list into readable markdown:
+ *  header with metadata, selftext/link, then the comment tree (top-level
+ *  sorted by score descending, replies in chronological order — Reddit's
+ *  default reading order; multi-level nesting rebuilt from parent_id). */
+export function formatRedditThreadMarkdown(
+  post: RedditArchivePost,
+  comments: RedditArchiveComment[],
+): string {
+  const lines: string[] = [];
+  const title = (post.title ?? "").trim() || "(untitled post)";
+  lines.push(`# ${title}`, "");
+
+  const sub = (post.subreddit ?? "").trim();
+  const permalinkPath =
+    post.permalink ??
+    (post.id ? (sub ? `/r/${sub}/comments/${post.id}/` : `/comments/${post.id}/`) : null);
+  const sourceLine = permalinkPath
+    ? `[Reddit${sub ? ` — r/${sub}` : ""}](https://www.reddit.com${permalinkPath.startsWith("/") ? permalinkPath : `/${permalinkPath}`})`
+    : "Reddit";
+  lines.push(`> **Source:** ${sourceLine}`);
+
+  const metaBits: string[] = [];
+  metaBits.push(`**Posted:** ${formatUnixUtc(post.created_utc)} by **${redditAuthor(post.author)}**`);
+  if (typeof post.score === "number") {
+    const ratio =
+      typeof post.upvote_ratio === "number"
+        ? ` (${Math.round(post.upvote_ratio * 100)}% upvoted)`
+        : "";
+    metaBits.push(`${post.score} points${ratio}`);
+  }
+  if (typeof post.num_comments === "number") {
+    metaBits.push(`${post.num_comments} comments`);
+  }
+  if (post.link_flair_text) metaBits.push(`flair: ${post.link_flair_text}`);
+  if (post.over_18) metaBits.push("[NSFW]");
+  lines.push(`> ${metaBits.join(" · ")}`, "");
+
+  const crosspost = post.crosspost_parent_list?.[0];
+  if (crosspost?.title) {
+    lines.push(
+      `> **Crosspost of:** "${crosspost.title}" by ${redditAuthor(crosspost.author)}${
+        crosspost.subreddit ? ` in r/${crosspost.subreddit}` : ""
+      }`,
+      "",
+    );
+  }
+
+  const selftext = (post.selftext ?? "").trim();
+  if (selftext && selftext !== "[removed]" && selftext !== "[deleted]") {
+    lines.push(selftext, "");
+  } else {
+    if (post.removed_by_category) {
+      lines.push("*(post body was removed on Reddit)*", "");
+    }
+    const domain = (post.domain ?? "").trim();
+    if (post.url && domain && !domain.endsWith("reddit.com")) {
+      lines.push(`**Link:** ${post.url}`, "");
+    }
+  }
+
+  const commentCount = comments.length;
+  const reported = typeof post.num_comments === "number" ? post.num_comments : null;
+  if (commentCount === 0) {
+    if (reported === null || reported > 0) {
+      lines.push(
+        "## Comments",
+        "",
+        "No comments were returned by the archive (deleted, quarantined, or not yet archived).",
+        "",
+      );
+    }
+    return lines.join("\n").trimEnd() + "\n";
+  }
+  const heading =
+    reported !== null && commentCount < reported
+      ? `## Comments (${commentCount} of ${reported} — the rest are deleted or not yet archived)`
+      : `## Comments (${commentCount})`;
+  lines.push(heading, "");
+
+  // Build the tree from the flat list. parent_id is "t3_<postId>" for
+  // top-level and "t1_<commentId>" for replies; orphans (missing parent) are
+  // rendered top-level so nothing is silently dropped.
+  const byId = new Map<string, RedditArchiveComment>();
+  for (const c of comments) {
+    if (c.id) byId.set(c.id, c);
+  }
+  const childrenOf = new Map<string, RedditArchiveComment[]>();
+  const topLevel: RedditArchiveComment[] = [];
+  for (const c of comments) {
+    const parent = c.parent_id ?? "";
+    const parentId = parent.startsWith("t1_") ? parent.slice(3) : "";
+    const parentComment = parentId ? byId.get(parentId) : undefined;
+    if (parentId && parentComment) {
+      const list = childrenOf.get(parentId) ?? [];
+      list.push(c);
+      childrenOf.set(parentId, list);
+    } else {
+      topLevel.push(c);
+    }
+  }
+  topLevel.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  const byTimeAsc = (a: RedditArchiveComment, b: RedditArchiveComment) =>
+    (a.created_utc ?? 0) - (b.created_utc ?? 0);
+
+  const renderComment = (c: RedditArchiveComment, depth: number) => {
+    const indent = "  ".repeat(depth);
+    const opBadge = c.is_submitter ? " [OP]" : "";
+    const scoreBit = typeof c.score === "number" ? ` · ${c.score} point${c.score === 1 ? "" : "s"}` : "";
+    lines.push(`${indent}- **${redditAuthor(c.author)}**${opBadge}${scoreBit} · ${formatUnixUtc(c.created_utc)}`);
+    for (const bodyLine of redditCommentBody(c.body).split("\n")) {
+      lines.push(`${indent}  ${bodyLine}`);
+    }
+    lines.push("");
+    const kids = (childrenOf.get(c.id ?? "") ?? []).slice().sort(byTimeAsc);
+    // Clamp depth instead of dropping deep branches — the tree is finite, so
+    // rendering continues (flattened) past the indent ceiling.
+    for (const kid of kids) renderComment(kid, Math.min(depth + 1, 8));
+  };
+
+  for (const c of topLevel) renderComment(c, 0);
+  if (commentCount >= MAX_REDDIT_COMMENTS) {
+    lines.push(`*(comment list capped at ${MAX_REDDIT_COMMENTS} entries)*`, "");
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
 // ── Vision response classification & error sanitization ──────────────────────
 
 export type VisionResponseStatus = "ok" | "no-image" | "refusal" | "empty";

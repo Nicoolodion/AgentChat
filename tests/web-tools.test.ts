@@ -12,14 +12,19 @@ import {
   extractPageMeta,
   extractScriptData,
   formatScriptData,
+  formatRedditThreadMarkdown,
+  formatUnixUtc,
   htmlToMarkdown,
   htmlToText,
   isHtmlBody,
   isPrivateHost,
+  parseRedditThreadUrl,
   sanitizeVisionError,
   stripNonContent,
   truncateForOutput,
   validateFetchUrl,
+  type RedditArchiveComment,
+  type RedditArchivePost,
 } from "@/lib/agent/web-tools";
 
 describe("web-tools: deriveReferer", () => {
@@ -577,5 +582,158 @@ describe("web-tools: sanitizeVisionError", () => {
     const long = "x".repeat(5000);
     const out = sanitizeVisionError(long, "m1");
     expect(out.length).toBeLessThan(400);
+  });
+});
+
+describe("web-tools: parseRedditThreadUrl", () => {
+  it("parses a full www.reddit.com permalink with slug", () => {
+    expect(
+      parseRedditThreadUrl("https://www.reddit.com/r/StableDiffusion/comments/1w4x2qm/new_speedup_for_minimax_h3/"),
+    ).toEqual({ postId: "1w4x2qm", subreddit: "StableDiffusion" });
+  });
+  it("parses the /comments/<id> short form", () => {
+    expect(parseRedditThreadUrl("https://www.reddit.com/comments/1w4x2qm")).toEqual({
+      postId: "1w4x2qm",
+      subreddit: null,
+    });
+  });
+  it("strips a .json suffix and query string (old.reddit)", () => {
+    expect(
+      parseRedditThreadUrl("https://old.reddit.com/r/StableDiffusion/comments/1w4x2qm/.json?limit=100&sort=top"),
+    ).toEqual({ postId: "1w4x2qm", subreddit: "StableDiffusion" });
+  });
+  it("parses redd.it short links", () => {
+    expect(parseRedditThreadUrl("https://redd.it/1w4x2qm")).toEqual({
+      postId: "1w4x2qm",
+      subreddit: null,
+    });
+  });
+  it("parses a specific-comment permalink to the whole thread", () => {
+    expect(
+      parseRedditThreadUrl("https://www.reddit.com/r/StableDiffusion/comments/1w4x2qm/slug/comment/m1abcd/"),
+    ).toEqual({ postId: "1w4x2qm", subreddit: "StableDiffusion" });
+  });
+  it("rejects subreddit listings, user pages and non-reddit urls", () => {
+    expect(parseRedditThreadUrl("https://www.reddit.com/r/StableDiffusion/")).toBeNull();
+    expect(parseRedditThreadUrl("https://www.reddit.com/user/someone/")).toBeNull();
+    expect(parseRedditThreadUrl("https://example.com/comments/1w4x2qm")).toBeNull();
+    expect(parseRedditThreadUrl("https://i.redd.it/abc123.png")).toBeNull();
+    expect(parseRedditThreadUrl("not a url")).toBeNull();
+  });
+});
+
+describe("web-tools: formatUnixUtc", () => {
+  it("formats epoch seconds deterministically", () => {
+    expect(formatUnixUtc(1788314713)).toBe("2026-09-02 02:05 UTC");
+  });
+  it("returns a placeholder for missing/invalid values", () => {
+    expect(formatUnixUtc(undefined)).toBe("unknown date");
+    expect(formatUnixUtc(Number.NaN)).toBe("unknown date");
+  });
+});
+
+describe("web-tools: formatRedditThreadMarkdown", () => {
+  const post: RedditArchivePost = {
+    id: "1w4x2qm",
+    title: "New speedup for Minimax H3",
+    author: "AiCreatorCamp",
+    subreddit: "StableDiffusion",
+    score: 129,
+    upvote_ratio: 0.97,
+    num_comments: 59,
+    created_utc: 1788314713,
+    permalink: "/r/StableDiffusion/comments/1w4x2qm/new_speedup_for_minimax_h3/",
+    link_flair_text: "Resource - Update",
+    selftext: "This H3VAE TRT custom node can make the encoding/decoding step about 1.7× faster.",
+  };
+  const comments: RedditArchiveComment[] = [
+    {
+      id: "m2top",
+      author: "gerryn",
+      body: "Proper benchmark: 1.74x decode-only, 1.06x end-to-end.",
+      score: 64,
+      created_utc: 1788315521,
+      parent_id: "t3_1w4x2qm",
+    },
+    {
+      id: "m3reply",
+      author: "ReplyGuy",
+      body: "Thanks for the numbers!",
+      score: 5,
+      created_utc: 1788316000,
+      parent_id: "t1_m2top",
+    },
+    {
+      id: "m1low",
+      author: "LowScore",
+      body: "[removed]",
+      score: 2,
+      created_utc: 1788315100,
+      parent_id: "t3_1w4x2qm",
+    },
+    {
+      id: "m4op",
+      author: "AiCreatorCamp",
+      body: "OP here, link in the post.",
+      score: 9,
+      created_utc: 1788317000,
+      parent_id: "t3_1w4x2qm",
+      is_submitter: true,
+    },
+  ];
+
+  it("renders header metadata, selftext and a source link", () => {
+    const md = formatRedditThreadMarkdown(post, comments);
+    expect(md).toContain("# New speedup for Minimax H3");
+    expect(md).toContain(
+      "[Reddit — r/StableDiffusion](https://www.reddit.com/r/StableDiffusion/comments/1w4x2qm/new_speedup_for_minimax_h3/)",
+    );
+    expect(md).toContain("**Posted:** 2026-09-02 02:05 UTC by **u/AiCreatorCamp**");
+    expect(md).toContain("129 points (97% upvoted)");
+    expect(md).toContain("flair: Resource - Update");
+    expect(md).toContain("This H3VAE TRT custom node");
+  });
+  it("sorts top-level comments by score and nests replies under their parent", () => {
+    const md = formatRedditThreadMarkdown(post, comments);
+    const gerryn = md.indexOf("- **u/gerryn**");
+    const op = md.indexOf("- **u/AiCreatorCamp** [OP]");
+    const low = md.indexOf("- **u/LowScore**");
+    // score desc: gerryn (64) → OP (9) → LowScore (2)
+    expect(gerryn).toBeGreaterThan(-1);
+    expect(gerryn).toBeLessThan(op);
+    expect(op).toBeLessThan(low);
+    // the reply is nested (2-space indent) directly under gerryn's block
+    const reply = md.indexOf("- **u/ReplyGuy**");
+    expect(reply).toBeGreaterThan(gerryn);
+    expect(reply).toBeLessThan(op);
+    expect(md.slice(reply - 2, reply)).toBe("  ");
+  });
+  it("renders removed bodies as a placeholder and keeps orphans visible", () => {
+    const md = formatRedditThreadMarkdown(post, comments);
+    expect(md).toContain("*(removed)*");
+    const orphan = formatRedditThreadMarkdown(post, [
+      { id: "orph", author: "Ghost", body: "hi", score: 1, created_utc: 1, parent_id: "t1_missing" },
+    ]);
+    expect(orphan).toContain("- **u/Ghost**");
+  });
+  it("renders link posts and removed posts without selftext", () => {
+    const linkPost: RedditArchivePost = { ...post, selftext: "", url: "https://github.com/x/y", domain: "github.com" };
+    expect(formatRedditThreadMarkdown(linkPost, [])).toContain("**Link:** https://github.com/x/y");
+    const removedPost: RedditArchivePost = { ...post, selftext: "", removed_by_category: "moderator" };
+    expect(formatRedditThreadMarkdown(removedPost, [])).toContain("*(post body was removed on Reddit)*");
+  });
+  it("notes missing comments and renders a zero-comment thread", () => {
+    const md = formatRedditThreadMarkdown(post, comments.slice(0, 1));
+    expect(md).toMatch(/## Comments \(1 of 59 — the rest are deleted or not yet archived\)/);
+    const none = formatRedditThreadMarkdown(post, []);
+    expect(none).toContain("No comments were returned by the archive");
+  });
+  it("truncates oversized comment bodies", () => {
+    const long: RedditArchiveComment[] = [
+      { id: "l", author: "Ranter", body: "x".repeat(5000), score: 1, created_utc: 1, parent_id: "t3_1w4x2qm" },
+    ];
+    const md = formatRedditThreadMarkdown(post, long);
+    expect(md).toContain("… [truncated]");
+    expect(md.length).toBeLessThan(5000);
   });
 });
