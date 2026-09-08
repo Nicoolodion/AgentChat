@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="chipGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00A4E0"/>
+      <stop offset="100%" stop-color="#0056B3"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(256,256)">
+    <rect x="-120" y="-120" width="240" height="240" rx="28" fill="none" stroke="#F74C00" stroke-width="10"/>
+    <rect x="-92" y="-92" width="184" height="184" rx="18" fill="url(#chipGrad)"/>
+    <path d="M-50,-20 L-20,-20 L0,-50 L30,-10 L50,-30" fill="none" stroke="white" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+    <circle cx="60" cy="60" r="22" fill="#F74C00"/>
+    <circle cx="60" cy="60" r="10" fill="white"/>
+    <line x1="-148" y1="-80" x2="-120" y2="-80" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-148" y1="-40" x2="-120" y2="-40" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-148" y1="0" x2="-120" y2="0" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-148" y1="40" x2="-120" y2="40" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-148" y1="80" x2="-120" y2="80" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="120" y1="-80" x2="148" y2="-80" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="120" y1="-40" x2="148" y2="-40" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="120" y1="0" x2="148" y2="0" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="120" y1="40" x2="148" y2="40" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="120" y1="80" x2="148" y2="80" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-80" y1="-148" x2="-80" y2="-120" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-40" y1="-148" x2="-40" y2="-120" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="0" y1="-148" x2="0" y2="-120" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="40" y1="-148" x2="40" y2="-120" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="80" y1="-148" x2="80" y2="-120" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-80" y1="120" x2="-80" y2="148" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="-40" y1="120" x2="-40" y2="148" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="0" y1="120" x2="0" y2="148" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="40" y1="120" x2="40" y2="148" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+    <line x1="80" y1="120" x2="80" y2="148" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/>
+  </g>
+</svg>
