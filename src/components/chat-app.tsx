@@ -29,6 +29,7 @@ import {
   UnfoldVertical,
   X,
   ChevronRight,
+  ChevronDown,
   Zap,
   Activity,
   Menu,
@@ -555,6 +556,129 @@ const PROVIDER_DOT_COLORS = [
   "bg-violet-400",
   "bg-amber-400",
 ];
+
+/** Human label for a provider config id (falls back to the raw id). */
+function providerLabelFor(source: string | undefined, providerMeta: ProviderMeta[]): string {
+  if (!source) return "";
+  const meta = providerMeta.find((p) => p.id === source);
+  if (meta) return meta.isDefault ? `${meta.displayName} (default)` : meta.displayName;
+  return source;
+}
+
+// Group models into provider sections, ordered by the server's provider config
+// (labels from the config, "(default)" on the default-namespace provider).
+// Unknown sources (e.g. a model row without provider metadata) are appended at
+// the end. Shared by the chat toolbar picker and the Custom Agents modal.
+function groupModelsByProvider(
+  models: ModelInfo[],
+  providerMeta: ProviderMeta[],
+): { source: string; label: string; models: ModelInfo[] }[] {
+  const sections = new Map<string, ModelInfo[]>();
+  for (const m of models) {
+    const key = m.source ?? "";
+    const list = sections.get(key) ?? [];
+    list.push(m);
+    sections.set(key, list);
+  }
+  const known = new Set(providerMeta.map((p) => p.id));
+  const ordered = providerMeta
+    .filter((p) => sections.has(p.id))
+    .map((p) => ({
+      source: p.id,
+      label: p.isDefault ? `${p.displayName} (default)` : p.displayName,
+      models: sections.get(p.id)!,
+    }));
+  const extra = [...sections.keys()]
+    .filter((k) => !known.has(k))
+    .map((k) => ({ source: k, label: k || "Other", models: sections.get(k)! }));
+  return [...ordered, ...extra];
+}
+
+// One model row in a picker list. Shared by the chat toolbar picker and the
+// Custom Agents modal so capability badges / pricing never drift apart.
+function ModelOptionRow({
+  model: m,
+  selected,
+  onSelect,
+  variant,
+}: {
+  model: ModelInfo;
+  selected: boolean;
+  onSelect: () => void;
+  variant: "accent" | "agent";
+}) {
+  const inputHint = m.inputPricePerMillion;
+  const outputHint = m.outputPricePerMillion;
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      onClick={onSelect}
+      className={cn(
+        "flex w-full items-center gap-2 border-l-2 px-2.5 py-1.5 text-left transition",
+        selected
+          ? variant === "agent"
+            ? "border-agent bg-agent-dim/25"
+            : "border-accent bg-accent-dim/30"
+          : "border-transparent hover:bg-surface-soft",
+      )}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="truncate font-mono text-[11px] text-white">{m.name || m.displayName}</span>
+          {m.supportsVision && <span className="font-mono text-[9px] text-slate-500" title="Vision">VIS</span>}
+          {m.supportsTools && <span className="font-mono text-[9px] text-slate-500" title="Tool support">TOOL</span>}
+          {m.supportsReasoning && <span className="font-mono text-[9px] text-slate-500" title="Reasoning">RSN</span>}
+          {m.supportsJsonMode && <span className="font-mono text-[9px] text-slate-500" title="JSON mode">JSON</span>}
+          {m.contextLength && (
+            <span className="font-mono text-[9px] text-slate-500" title="Context window">
+              {formatContext(m.contextLength)}
+            </span>
+          )}
+          {m.maxOutputTokens && (
+            <span className="font-mono text-[9px] text-slate-600" title="Max output tokens">
+              →{formatContext(m.maxOutputTokens)}
+            </span>
+          )}
+          {m.deprecated && (
+            <span className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn">
+              DEPRECATED
+            </span>
+          )}
+          {m.id.toLowerCase().startsWith("claude") && (
+            <span
+              className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn"
+              title="Requires the Anthropic /v1/messages endpoint — not supported by this app yet"
+            >
+              ANTHROPIC-ONLY
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">
+          <span className="truncate">{m.displayName}</span>
+          {m.pricingTbd ? (
+            <span className="shrink-0 text-slate-600">pricing TBD</span>
+          ) : (inputHint !== undefined || outputHint !== undefined) ? (
+            <span className="shrink-0 font-mono text-[10px] text-slate-500" title="Per million tokens (in / out)">
+              {formatPrice(inputHint)} / {formatPrice(outputHint)}
+            </span>
+          ) : null}
+        </div>
+      </div>
+      {selected && (
+        <span
+          className={cn(
+            "font-mono text-[9px] font-semibold",
+            variant === "agent" ? "text-agent" : "text-accent",
+          )}
+        >
+          ACTIVE
+        </span>
+      )}
+    </button>
+  );
+}
 
 export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const router = useRouter();
@@ -1276,27 +1400,10 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // config (labels from the config, "(default)" on the default-namespace
   // provider). Unknown sources (e.g. a model row without provider metadata)
   // are appended at the end.
-  const groupedModels = useMemo(() => {
-    const sections = new Map<string, ModelInfo[]>();
-    for (const m of displayModels) {
-      const key = m.source ?? "";
-      const list = sections.get(key) ?? [];
-      list.push(m);
-      sections.set(key, list);
-    }
-    const known = new Set(providerMeta.map((p) => p.id));
-    const ordered = providerMeta
-      .filter((p) => sections.has(p.id))
-      .map((p) => ({
-        source: p.id,
-        label: p.isDefault ? `${p.displayName} (default)` : p.displayName,
-        models: sections.get(p.id)!,
-      }));
-    const extra = [...sections.keys()]
-      .filter((k) => !known.has(k))
-      .map((k) => ({ source: k, label: k || "Other", models: sections.get(k)! }));
-    return [...ordered, ...extra];
-  }, [displayModels, providerMeta]);
+  const groupedModels = useMemo(
+    () => groupModelsByProvider(displayModels, providerMeta),
+    [displayModels, providerMeta],
+  );
 
   // ── Chat CRUD (URL-driven) ───────────────────────────────────────────────
   // The active chat is the single source of truth in memory; the address bar
@@ -2159,77 +2266,22 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                             {section.label}
                             <span className="text-slate-600">· {section.models.length}</span>
                           </div>
-                          {section.models.map((m) => {
-                            const inputHint = m.inputPricePerMillion;
-                            const outputHint = m.outputPricePerMillion;
-                            return (
-                              <button
-                                key={m.id}
-                                role="option"
-                                aria-selected={activeChat?.model === m.id}
-                                onClick={() => {
-                                  // Picking a plain model clears any active
-                                  // custom-agent binding so the two never clash.
-                                  void updateChat({ model: m.id, customAgentId: null });
-                                  setModelDropdownOpen(false);
-                                  setModelSearch("");
-                                  modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-                                }}
-                                className={cn(
-                                  "flex w-full items-center gap-2 border-l-2 px-2.5 py-1.5 text-left transition",
-                                  activeChat?.model === m.id
-                                    ? "border-accent bg-accent-dim/30"
-                                    : "border-transparent hover:bg-surface-soft",
-                                )}
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="truncate font-mono text-[11px] text-white">{m.name || m.displayName}</span>
-                                    {m.supportsVision && <span className="font-mono text-[9px] text-slate-500" title="Vision">VIS</span>}
-                                    {m.supportsTools && <span className="font-mono text-[9px] text-slate-500" title="Tool support">TOOL</span>}
-                                    {m.supportsReasoning && <span className="font-mono text-[9px] text-slate-500" title="Reasoning">RSN</span>}
-                                    {m.supportsJsonMode && <span className="font-mono text-[9px] text-slate-500" title="JSON mode">JSON</span>}
-                                    {m.contextLength && (
-                                      <span className="font-mono text-[9px] text-slate-500" title="Context window">
-                                        {formatContext(m.contextLength)}
-                                      </span>
-                                    )}
-                                    {m.maxOutputTokens && (
-                                      <span className="font-mono text-[9px] text-slate-600" title="Max output tokens">
-                                        →{formatContext(m.maxOutputTokens)}
-                                      </span>
-                                    )}
-                                    {m.deprecated && (
-                                      <span className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn">
-                                        DEPRECATED
-                                      </span>
-                                    )}
-                                    {m.id.toLowerCase().startsWith("claude") && (
-                                      <span
-                                        className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn"
-                                        title="Requires the Anthropic /v1/messages endpoint — not supported by this app yet"
-                                      >
-                                        ANTHROPIC-ONLY
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-2 truncate text-[11px] text-slate-500">
-                                    <span className="truncate">{m.displayName}</span>
-                                    {m.pricingTbd ? (
-                                      <span className="shrink-0 text-slate-600">pricing TBD</span>
-                                    ) : (inputHint !== undefined || outputHint !== undefined) ? (
-                                      <span className="shrink-0 font-mono text-[10px] text-slate-500" title="Per million tokens (in / out)">
-                                        {formatPrice(inputHint)} / {formatPrice(outputHint)}
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                </div>
-                                {activeChat?.model === m.id && (
-                                  <span className="font-mono text-[9px] font-semibold text-accent">ACTIVE</span>
-                                )}
-                              </button>
-                            );
-                          })}
+                          {section.models.map((m) => (
+                            <ModelOptionRow
+                              key={m.id}
+                              model={m}
+                              variant="accent"
+                              selected={activeChat?.model === m.id}
+                              onSelect={() => {
+                                // Picking a plain model clears any active
+                                // custom-agent binding so the two never clash.
+                                void updateChat({ model: m.id, customAgentId: null });
+                                setModelDropdownOpen(false);
+                                setModelSearch("");
+                                modelDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+                              }}
+                            />
+                          ))}
                         </div>
                       ))}
                       {groupedModels.length === 0 && (
@@ -2765,6 +2817,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       {agentsModalOpen && (
         <CustomAgentsModal
           models={models}
+          providerMeta={providerMeta}
           defaultModelId={defaultModelId}
           agents={customAgents}
           onChange={reloadAgents}
@@ -3094,6 +3147,165 @@ function forwardAgentEvent(
   }
 }
 
+// ── Model select (searchable, provider-aware) ────────────────────────────────
+// Reusable dropdown used where a bare model id must be chosen outside the main
+// chat toolbar (currently the Custom Agents modal). Mirrors the chat picker:
+// search, provider grouping, capability badges, price hints.
+function ModelSelect({
+  models,
+  providerMeta,
+  value,
+  onChange,
+  disabled,
+}: {
+  models: ModelInfo[];
+  providerMeta: ProviderMeta[];
+  value: string;
+  onChange: (id: string) => void;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const selected = useMemo(() => models.find((m) => m.id === value), [models, value]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q),
+    );
+  }, [search, models]);
+
+  const sections = useMemo(
+    () => groupModelsByProvider(filtered, providerMeta),
+    [filtered, providerMeta],
+  );
+
+  // Close on outside click.
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(e: MouseEvent) {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open]);
+
+  // Focus the search box when the panel opens.
+  useEffect(() => {
+    if (open) requestAnimationFrame(() => searchRef.current?.focus());
+  }, [open]);
+
+  const selectedLabel = selected ? (selected.name || selected.displayName) : value;
+  const selectedProvider = selected ? providerLabelFor(selected.source, providerMeta) : "";
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && open) {
+            e.preventDefault();
+            // Don't let the modal's document-level Escape handler close the
+            // whole editor (and discard the draft) while the dropdown is open.
+            e.stopPropagation();
+            setOpen(false);
+          }
+        }}
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="Select model"
+        className={cn(
+          "flex w-full items-center gap-2 border bg-background px-2.5 py-1.5 text-left text-sm text-white outline-none transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 disabled:opacity-50",
+          open ? "border-agent/60" : "border-line hover:border-line-strong",
+        )}
+      >
+        <span className="min-w-0 flex-1 truncate font-mono text-[13px]">
+          {selectedLabel || "no models configured"}
+        </span>
+        {selectedProvider && (
+          <span
+            className="shrink-0 border border-line bg-surface-soft px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wide text-slate-400"
+            title={`Provider: ${selectedProvider}`}
+          >
+            {selectedProvider}
+          </span>
+        )}
+        <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-slate-500 transition", open && "rotate-180")} />
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label="Models"
+          className="animate-menu-in absolute left-0 right-0 z-50 mt-1 border border-line-strong bg-surface shadow-2xl shadow-black/40"
+        >
+          <div className="flex items-center gap-1.5 border-b border-line px-2.5">
+            <Search className="h-3 w-3 shrink-0 text-slate-500" />
+            <input
+              ref={searchRef}
+              type="text"
+              role="searchbox"
+              aria-label="Search models"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  // Keep the modal's document-level Escape handler from closing
+                  // the editor and losing the in-progress draft.
+                  e.stopPropagation();
+                  setOpen(false);
+                  setSearch("");
+                }
+              }}
+              placeholder="search models…"
+              className="w-full bg-transparent py-2 font-mono text-xs text-white outline-none placeholder:text-slate-600"
+            />
+          </div>
+          <div className="max-h-[300px] overflow-y-auto p-1">
+            {sections.map((section, sectionIndex) => (
+              <div key={section.source || "other"} className="mb-1">
+                <div className="sticky top-0 z-10 flex items-center gap-1.5 bg-surface px-2.5 py-1.5 font-mono text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5",
+                      PROVIDER_DOT_COLORS[sectionIndex % PROVIDER_DOT_COLORS.length],
+                    )}
+                  />
+                  {section.label}
+                  <span className="text-slate-600">· {section.models.length}</span>
+                </div>
+                {section.models.map((m) => (
+                  <ModelOptionRow
+                    key={m.id}
+                    model={m}
+                    variant="agent"
+                    selected={m.id === value}
+                    onSelect={() => {
+                      onChange(m.id);
+                      setOpen(false);
+                      setSearch("");
+                    }}
+                  />
+                ))}
+              </div>
+            ))}
+            {sections.length === 0 && (
+              <div className="px-3 py-4 text-center font-mono text-[11px] text-slate-600">no models found</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Custom Agents management modal ───────────────────────────────────────────
 
 type DraftAgent = {
@@ -3111,12 +3323,14 @@ function emptyDraft(modelId: string): DraftAgent {
 
 function CustomAgentsModal({
   models,
+  providerMeta,
   defaultModelId,
   agents,
   onChange,
   onClose,
 }: {
   models: ModelInfo[];
+  providerMeta: ProviderMeta[];
   defaultModelId: string;
   agents: CustomAgent[];
   onChange: () => Promise<CustomAgent[]>;
@@ -3348,17 +3562,15 @@ function CustomAgentsModal({
               />
 
               <label className="mb-1 block font-mono text-[11px] text-slate-500">Model</label>
-              <select
-                value={draft.model}
-                onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                className="mb-3 w-full border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
-                disabled={saving}
-              >
-                {models.length === 0 && <option value={draft.model}>{draft.model || "no models configured"}</option>}
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name || m.displayName}</option>
-                ))}
-              </select>
+              <div className="mb-3">
+                <ModelSelect
+                  models={models}
+                  providerMeta={providerMeta}
+                  value={draft.model}
+                  onChange={(id) => setDraft({ ...draft, model: id })}
+                  disabled={saving}
+                />
+              </div>
 
               <label className="mb-1 block font-mono text-[11px] text-slate-500">Extra instructions</label>
               <textarea
