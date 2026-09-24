@@ -1867,11 +1867,20 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           // Columns: [left rail][width grip][main] (+ [agent grip][agent rail]
           // when the agent panel is open). Grips are 6px hit areas, hidden
           // below xl; on mobile everything collapses to one column.
+          // The left grip column only exists while the sidebar is expanded —
+          // the grip element is unmounted when collapsed, so the template must
+          // drop its column too or `main` would shift into the 6px slot.
           showAgentSidebar && agent.sidebarOpen
-            ? "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_6px_var(--agent-w)]"
+            ? leftSidebarCollapsed
+              ? "xl:grid-cols-[var(--left-w)_minmax(0,1fr)_6px_var(--agent-w)]"
+              : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_6px_var(--agent-w)]"
             : showAgentSidebar
-              ? "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_48px]"
-              : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)]",
+              ? leftSidebarCollapsed
+                ? "xl:grid-cols-[var(--left-w)_minmax(0,1fr)_48px]"
+                : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_48px]"
+              : leftSidebarCollapsed
+                ? "xl:grid-cols-[var(--left-w)_minmax(0,1fr)]"
+                : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)]",
         )}
         style={{
           "--left-w": leftSidebarCollapsed ? "44px" : `${leftWidthDrag ?? leftSidebarWidth}px`,
