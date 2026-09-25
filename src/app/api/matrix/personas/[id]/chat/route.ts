@@ -6,7 +6,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { getPersona } from "@/lib/matrix/personas";
 import { buildPersonaInstructions } from "@/lib/matrix/personas";
@@ -16,6 +16,7 @@ import { appendMessageToChat, getConversationForModel } from "@/lib/chat-store";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import { claimAgentSessionForRun, agentSignals } from "@/lib/agent/runner-store";
 import { normalizeDefaultModel } from "@/lib/providers";
+import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import type { AgentSseEvent } from "@/lib/agent/types";
 
@@ -34,8 +35,9 @@ export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
+  const auth = guard.auth;
 
   const csrfError = requireCsrfHeader(request);
   if (csrfError) return csrfError;
@@ -51,7 +53,8 @@ export async function POST(
 
   // Resolve owner and build persona instructions.
   const owner = await resolveOwner();
-  const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  await reloadAppSettings();
+  const model = normalizeDefaultModel(persona.model || effectiveMatrixModel());
   const customAgentInstructions = await buildPersonaInstructions(persona);
 
   // Claim the session (blocks concurrent runs).

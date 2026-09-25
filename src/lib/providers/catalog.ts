@@ -11,7 +11,7 @@
  * (60s TTL cache, shared with the agent orchestrator's hot loop).
  */
 import type { ModelInfo, ReasoningEffort } from "@/lib/chat-types";
-import { env } from "@/lib/env";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
 import { getProvidersSnapshot, reloadProviders } from "./config";
 import { normalizeDefaultModel } from "./registry";
@@ -185,6 +185,7 @@ export async function fetchProviderModels(
  */
 export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
   await reloadProviders();
+  await reloadAppSettings();
   const search = (filter ?? "").trim().toLowerCase();
   const providers = getProvidersSnapshot().filter((p) => p.active);
 
@@ -201,7 +202,7 @@ export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
   const models = [...byId.values()];
   if (models.length > 0) return models;
 
-  const placeholder = normalizeDefaultModel(env.DEFAULT_MODEL);
+  const placeholder = normalizeDefaultModel(getAppSettings().models.default);
   if (search && !placeholder.toLowerCase().includes(search)) return [];
   return [{ id: placeholder, name: placeholder, displayName: placeholder }];
 }

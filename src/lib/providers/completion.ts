@@ -15,7 +15,7 @@ import {
   type PreparedAttachment,
 } from "@/lib/attachments";
 import type { ReasoningEffort } from "@/lib/chat-types";
-import { env } from "@/lib/env";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
 import {
   resolveReasoningEffort,
@@ -392,7 +392,8 @@ export async function generateChatTitle({
   model?: string;
 }): Promise<string> {
   await reloadProviders();
-  const titleModel = normalizeDefaultModel(model || env.TITLE_MODEL);
+  await reloadAppSettings();
+  const titleModel = normalizeDefaultModel(model || getAppSettings().models.title);
   const route = resolveProviderForModel(titleModel);
   if (!route || !route.provider.active) {
     return "New chat";

@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { normalizeDefaultModel } from "@/lib/providers";
 
@@ -23,7 +24,8 @@ import type { CreateTaskInput, CreateTaskResult } from "./types";
  * "list my tasks" query doesn't need to decrypt chat titles to render.
  */
 export async function createTask(input: CreateTaskInput): Promise<CreateTaskResult> {
-  const model = normalizeDefaultModel(input.model?.trim() || env.DEFAULT_MODEL);
+  await reloadAppSettings();
+  const model = normalizeDefaultModel(input.model?.trim() || getAppSettings().models.default);
 
   // Create the chat (1:1 per task). agentModeLocked=true so the session
   // survives re-runs (replies via email reactivate the same session instead

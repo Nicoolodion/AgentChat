@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { resolveMobileAuth } from "@/lib/mobile-auth";
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
@@ -13,6 +14,8 @@ export async function GET(request: Request) {
   const auth = await resolveMobileAuth(request);
   if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
+  await reloadAppSettings();
+
   const [email, profile] = await Promise.all([
     prisma.userEmail.findFirst({
       where: { userId: auth.userId },
@@ -25,7 +28,7 @@ export async function GET(request: Request) {
   ]);
 
   return NextResponse.json({
-    defaultModel: env.DEFAULT_MODEL,
+    defaultModel: getAppSettings().models.default,
     verifiedEmail: email?.verifiedAt ? email.address : null,
     pendingEmail: email && !email.verifiedAt ? email.address : null,
     locale: profile ?? null,

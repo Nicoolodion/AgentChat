@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { createChatForUser, listChatsForUser } from "@/lib/chat-store";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
-import { env } from "@/lib/env";
 import { normalizeDefaultModel } from "@/lib/providers";
 
 const createSchema = z.object({
@@ -38,12 +38,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid chat payload." }, { status: 400 });
   }
 
+  await reloadAppSettings();
   const chat = await createChatForUser({
     userId: auth.userId,
     userKey: auth.userKey,
     // Normalize whichever model the client picked (or the configured default)
     // so a bare Neuralwatt default name routes to the Neuralwatt provider.
-    model: normalizeDefaultModel(parsed.data.model ?? env.DEFAULT_MODEL),
+    model: normalizeDefaultModel(parsed.data.model ?? getAppSettings().models.default),
     webSearchEnabled: parsed.data.webSearchEnabled ?? false,
     title: parsed.data.title,
     customAgentId: parsed.data.customAgentId ?? null,

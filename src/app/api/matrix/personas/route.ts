@@ -8,14 +8,15 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { isConfigured } from "@/lib/matrix/client";
 import { createPersona, listPersonas } from "@/lib/matrix/personas";
 
 export async function GET(request: Request) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
+  const auth = guard.auth;
 
   const personas = await listPersonas(auth.userId);
   return NextResponse.json({ personas });
@@ -28,8 +29,9 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
+  const auth = guard.auth;
 
   const csrfError = requireCsrfHeader(request);
   if (csrfError) return csrfError;

@@ -13,6 +13,7 @@ import type { ChatCompletionMessageParam } from "openai/resources/chat/completio
 
 import type { MessageSegment, ReasoningEffort } from "@/lib/chat-types";
 import { env } from "@/lib/env";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import {
   createWithZdrFallback,
   hasModelBehavior,
@@ -729,6 +730,9 @@ export async function runAgentExecution(input: {
   runDurationMs?: number;
 }> {
   const { sessionId, userMessage, priorConversation, model: inputModel, sendEvent, signal, reasoningEffort, modelContextLength } = input;
+
+  // Pick up admin settings changes (vision models) without a restart.
+  await reloadAppSettings();
 
   // Normalize at the routing boundary so a bare model id (stored in the DB
   // before normalization, or configured without its provider prefix) still
@@ -2630,7 +2634,7 @@ print(json.dumps(out))
       // provider instead of trusting the refusal as the final answer.
       const candidateModels: string[] = [];
       const seen = new Set<string>();
-      for (const m of [env.AGENT_VISION_MODEL, model, env.AGENT_VISION_FALLBACK_MODEL]) {
+      for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
         if (m && !seen.has(m)) {
           seen.add(m);
           candidateModels.push(normalizeDefaultModel(m));
@@ -2935,7 +2939,7 @@ print(json.dumps(out))
       // Candidate vision models, in priority order (mirrors image_analyze).
       const candidateModels: string[] = [];
       const seenM = new Set<string>();
-      for (const m of [env.AGENT_VISION_MODEL, model, env.AGENT_VISION_FALLBACK_MODEL]) {
+      for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
         if (m && !seenM.has(m)) {
           seenM.add(m);
           candidateModels.push(normalizeDefaultModel(m));

@@ -5,13 +5,13 @@
  */
 import { NextResponse } from "next/server";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
 import { isConfigured } from "@/lib/matrix/client";
 import { readRecentLogs, readTodayLog } from "@/lib/matrix/memory";
 
 export async function GET(request: Request) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
   if (!isConfigured()) return NextResponse.json({ error: "Matrix not configured" }, { status: 503 });
 
   const sp = new URL(request.url).searchParams;

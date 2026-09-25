@@ -143,6 +143,14 @@ async function ensureUserDir(userId: string): Promise<void> {
   await mkdir(getUserDir(userId), { recursive: true });
 }
 
+/**
+ * Delete every attachment (data + metadata) for a user. Used when an admin
+ * deletes an account; best-effort (missing dirs are ignored).
+ */
+export async function deleteUserAttachmentData(userId: string): Promise<void> {
+  await rm(getUserDir(userId), { recursive: true, force: true });
+}
+
 async function safeDeleteFile(filePath: string): Promise<void> {
   await rm(filePath, { force: true }).catch(() => undefined);
 }

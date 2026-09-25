@@ -54,18 +54,20 @@ const encryptionKeySchema = (devDefault: string) => {
 
 const envSchema = z.object({
   DATABASE_URL: z.string().default("file:./prisma/dev.db"),
-  NANOGPT_API_KEY: z.string().optional(),
-  NANOGPT_BASE_URL: z.string().url().default("https://nano-gpt.com/api/v1"),
-  NEURALWATT_API_KEY: z.string().optional(),
-  NEURALWATT_BASE_URL: z.string().url().default("https://api.neuralwatt.com/v1"),
-  COMMANDCODE_API_KEY: z.string().optional(),
-  COMMANDCODE_BASE_URL: z.string().url().default("https://api.commandcode.ai/provider/v1"),
   // Optional path override for the multi-provider config file.
   PROVIDERS_CONFIG_PATH: z.string().optional(),
-  DEFAULT_MODEL: z.string().default("moonshotai/kimi-k2.6:thinking"),
-  TITLE_MODEL: z.string().default("Qwen/Qwen3.6-35B-A3B"),
   AUTH_REQUIRED: boolLike.default(true),
-  REGISTRATION_ENABLED: boolLike.default(true),
+  // ── Admin panel ──────────────────────────────────────────────────────────
+  // Username (must match an existing account) that may open /settings, and
+  // the Argon2id hash of its admin password (generate with
+  // `npm run admin:hash`). Both must be set for the admin area to exist.
+  ADMIN_USERNAME: z.string().optional(),
+  ADMIN_PASSWORD_HASH: z
+    .string()
+    .optional()
+    .refine((value) => value === undefined || value.startsWith("$argon2"), {
+      message: "ADMIN_PASSWORD_HASH must be an Argon2 hash (generate it with `npm run admin:hash`)",
+    }),
   COOKIE_NAME: z.string().default("chatinterface_session"),
   COOKIE_SECURE: boolLike.optional(),
   SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
@@ -102,12 +104,7 @@ const envSchema = z.object({
   AGENT_PARALLEL_TOOL_CALLS: z.enum(["on", "off", "auto"]).default("auto"),
   AGENT_PARALLEL_TOOL_CONCURRENCY: z.coerce.number().int().positive().default(4),
   AGENT_WORKSPACE_DIR: z.string().default("data/agent-workspaces"),
-  // Optional override models for image analysis. When set, image_analyze routes
-  // to AGENT_VISION_MODEL first (instead of the session model) and falls back to
-  // AGENT_VISION_FALLBACK_MODEL on a refusal / empty response before retrying.
-  AGENT_VISION_MODEL: z.string().optional(),
-  AGENT_VISION_FALLBACK_MODEL: z.string().optional(),
-  // Local OCR engine (PP-OCRv6_medium via paddleocr + transformers in the
+  // Optional OCR engine (PP-OCRv6_medium via paddleocr + transformers in the
   // agent sandbox). When false, the OCR tool is never advertised to the agent
   // (no sandbox probe).
   AGENT_OCR_ENABLED: boolLike.default(true),
@@ -134,8 +131,6 @@ const envSchema = z.object({
   // ── Mobile Task Launcher / Email-reply feature ───────────────────────────
   // Mobile bearer tokens mirror Session TTL by default (7 days).
   MOBILE_TOKEN_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
-  // Title (subject line) model for task emails; defaults to TITLE_MODEL.
-  TASK_TITLE_MODEL: z.string().optional(),
 
   // Outbound mail (SMTP) — all optional. When MAIL_SMTP_HOST is unset the app
   // skips the email-completion path entirely (push-only or nothing).
@@ -190,9 +185,6 @@ const envSchema = z.object({
   MATRIX_ROOM_MAP: z.string().optional(),
   // Default runtime mode for new rooms/DMs. chat | agent | persona.
   MATRIX_DEFAULT_MODE: z.enum(["chat", "agent", "persona"]).default("agent"),
-  // Model used for matrix-driven agent/persona runs + chat-mode completions.
-  // Defaults to DEFAULT_MODEL.
-  MATRIX_MODEL: z.string().optional(),
   // Persisted state root for memory files + task store + cached token.
   MATRIX_DATA_DIR: z.string().default("data/matrix"),
   // Scheduler tick interval (seconds). Reads tasks.json and runs due tasks.
@@ -205,17 +197,10 @@ const envSchema = z.object({
 
 export const env = envSchema.parse({
   DATABASE_URL: process.env.DATABASE_URL,
-  NANOGPT_API_KEY: process.env.NANOGPT_API_KEY,
-  NANOGPT_BASE_URL: process.env.NANOGPT_BASE_URL,
-  NEURALWATT_API_KEY: process.env.NEURALWATT_API_KEY,
-  NEURALWATT_BASE_URL: process.env.NEURALWATT_BASE_URL,
-  COMMANDCODE_API_KEY: process.env.COMMANDCODE_API_KEY,
-  COMMANDCODE_BASE_URL: process.env.COMMANDCODE_BASE_URL,
   PROVIDERS_CONFIG_PATH: process.env.PROVIDERS_CONFIG_PATH,
-  DEFAULT_MODEL: process.env.DEFAULT_MODEL,
-  TITLE_MODEL: process.env.TITLE_MODEL,
   AUTH_REQUIRED: process.env.AUTH_REQUIRED,
-  REGISTRATION_ENABLED: process.env.REGISTRATION_ENABLED,
+  ADMIN_USERNAME: process.env.ADMIN_USERNAME,
+  ADMIN_PASSWORD_HASH: process.env.ADMIN_PASSWORD_HASH,
   COOKIE_NAME: process.env.COOKIE_NAME,
   COOKIE_SECURE: process.env.COOKIE_SECURE,
   SESSION_TTL_HOURS: process.env.SESSION_TTL_HOURS,
@@ -236,8 +221,6 @@ export const env = envSchema.parse({
   AGENT_PARALLEL_TOOL_CALLS: process.env.AGENT_PARALLEL_TOOL_CALLS,
   AGENT_PARALLEL_TOOL_CONCURRENCY: process.env.AGENT_PARALLEL_TOOL_CONCURRENCY,
   AGENT_WORKSPACE_DIR: process.env.AGENT_WORKSPACE_DIR,
-  AGENT_VISION_MODEL: process.env.AGENT_VISION_MODEL,
-  AGENT_VISION_FALLBACK_MODEL: process.env.AGENT_VISION_FALLBACK_MODEL,
   AGENT_OCR_ENABLED: process.env.AGENT_OCR_ENABLED,
   AGENT_AUDIO_ENABLED: process.env.AGENT_AUDIO_ENABLED,
   AGENT_VIDEO_MAX_VIDEOS: process.env.AGENT_VIDEO_MAX_VIDEOS,
@@ -246,7 +229,6 @@ export const env = envSchema.parse({
   AGENT_VIDEO_VISION_CONCURRENCY: process.env.AGENT_VIDEO_VISION_CONCURRENCY,
   SEARXNG_URL: process.env.SEARXNG_URL,
   MOBILE_TOKEN_TTL_HOURS: process.env.MOBILE_TOKEN_TTL_HOURS,
-  TASK_TITLE_MODEL: process.env.TASK_TITLE_MODEL,
   MAIL_FROM: process.env.MAIL_FROM,
   MAIL_SMTP_HOST: process.env.MAIL_SMTP_HOST,
   MAIL_SMTP_PORT: process.env.MAIL_SMTP_PORT,
@@ -271,7 +253,6 @@ export const env = envSchema.parse({
   MATRIX_OWNER_USERNAME: process.env.MATRIX_OWNER_USERNAME,
   MATRIX_ROOM_MAP: process.env.MATRIX_ROOM_MAP,
   MATRIX_DEFAULT_MODE: process.env.MATRIX_DEFAULT_MODE,
-  MATRIX_MODEL: process.env.MATRIX_MODEL,
   MATRIX_DATA_DIR: process.env.MATRIX_DATA_DIR,
   MATRIX_SCHEDULER_INTERVAL_SECONDS: process.env.MATRIX_SCHEDULER_INTERVAL_SECONDS,
   MATRIX_MAX_CONCURRENT_ROOMS: process.env.MATRIX_MAX_CONCURRENT_ROOMS,

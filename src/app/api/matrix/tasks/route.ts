@@ -8,7 +8,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
 import { isConfigured } from "@/lib/matrix/client";
 import {
   createTask,
@@ -28,8 +28,8 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
   if (!isConfigured()) return NextResponse.json({ error: "Matrix not configured" }, { status: 503 });
 
   const parsed = createSchema.safeParse(await request.json().catch(() => null));

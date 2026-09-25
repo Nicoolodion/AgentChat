@@ -5,6 +5,7 @@
  * Posts results to the Matrix room (if configured) and persists to the Chat.
  */
 import { env } from "@/lib/env";
+import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { normalizeDefaultModel } from "@/lib/providers";
 import {
   appendMessageToChat,
@@ -42,7 +43,8 @@ export async function runPersonaMessage(
   opts: { postToMatrix?: boolean; skipPersistence?: boolean } = {},
 ): Promise<PersonaRunResult> {
   const owner = await resolveOwner();
-  const model = normalizeDefaultModel(persona.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  await reloadAppSettings();
+  const model = normalizeDefaultModel(persona.model || effectiveMatrixModel());
   const customAgentInstructions = await buildPersonaInstructions(persona);
 
   const claim = await claimAgentSessionForRun(persona.agentSessionId);

@@ -1,7 +1,7 @@
 /** GET /api/matrix/personas/[id]/session — load the persona's chat + messages. */
 import { NextResponse } from "next/server";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
 import { getPersona, readPersonaPersonality } from "@/lib/matrix/personas";
 import { getChatDetailForUser } from "@/lib/chat-store";
 import { resolveOwner } from "@/lib/matrix/modes";
@@ -11,8 +11,9 @@ export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
+  const auth = guard.auth;
 
   const { id } = await params;
   const persona = await getPersona(auth.userId, id);

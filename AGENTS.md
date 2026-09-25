@@ -45,8 +45,9 @@ profile `["full"]`). Config at `deploy/ntfy.yml`, persisted at
 
 New env (all optional — app degrades gracefully when unset):
 `MAIL_*` (SMTP out), `MAIL_INBOX_*` (IMAP in), `NTFY_BASE_URL` /
-`NTFY_DEFAULT_AUTH` (push), `MOBILE_TOKEN_TTL_HOURS`, `PUBLIC_BASE_URL`,
-`TASK_TITLE_MODEL`. Documented in `.env.example`. The IMAP poller is
+`NTFY_DEFAULT_AUTH` (push), `MOBILE_TOKEN_TTL_HOURS`, `PUBLIC_BASE_URL`.
+`TASK_TITLE_MODEL` moved to the admin model settings. Documented in
+`.env.example`. The IMAP poller is
 self-gating (`MAIL_INBOUND_ENABLED=false` → idle). Both the notify
 dispatcher and the IMAP poller start in `src/instrumentation.ts`.
 
@@ -65,9 +66,11 @@ the app/sandbox/webhook matrix build).
 Models are served by a **generic multi-provider registry**
 (`src/lib/providers/`) over OpenAI-compatible endpoints. Providers are
 configured in **`data/providers.json`** (gitignored, hot-reloadable — no
-restart needed) and/or seeded from legacy env vars
-(`NANOGPT_*`, `NEURALWATT_*`, `COMMANDCODE_*`). A config-file entry with the
-same id overrides its env seed.
+restart needed) and are managed from the **admin panel** at `/settings`
+(Providers tab). There are no provider env seeds anymore — `NANOGPT_*`,
+`NEURALWATT_*`, `COMMANDCODE_*` were removed and must be migrated into the
+provider list (the provider entries support `apiKeyEnv` when a key must stay
+in the environment).
 
 ```json
 {
@@ -114,12 +117,32 @@ same id overrides its env seed.
   personas, custom agents) and again at request time (completion layer,
   orchestrator, vision candidates). Stored model ids keep routing because
   prefix stripping matches *configured* providers even when inactive.
-- Env seeds reproduce the legacy two-provider behavior exactly:
-  `NANOGPT_API_KEY` → provider `nanogpt` (no prefix, type `nanogpt`),
-  `NEURALWATT_API_KEY` → provider `neuralwatt` (prefix `neuralwatt:`, type
-  `neuralwatt`), `COMMANDCODE_API_KEY` → provider `commandcode` (prefix
-  `cmd:`). `PROVIDERS_CONFIG_PATH` overrides the config file location
-  (default `<DATA_DIR>/providers.json`).
+- Env seeds were removed. On first boot after upgrading, `data/providers.json`
+  must list every provider (the admin UI writes it atomically and reloads the
+  in-memory snapshot without a restart). `PROVIDERS_CONFIG_PATH` still
+  overrides the config file location (default `<DATA_DIR>/providers.json`).
+
+## Admin area (/settings + /admin)
+
+- **Identity:** `ADMIN_USERNAME` (must match an existing account) +
+  `ADMIN_PASSWORD_HASH` (Argon2id, generated with `npm run admin:hash`). Both
+  are required; when unset the admin area fails closed (404 for everyone).
+- **Unlock:** `/settings` requires the admin password again for every visit.
+  A signed, HttpOnly cookie (`<COOKIE_NAME>_admin`, HMAC bound to the admin
+  userId, derived from `SESSION_ENCRYPTION_KEY`) keeps it unlocked for 30
+  minutes; `/api/admin/unlock` is rate-limited per IP.
+- **Surfaces:** `/settings` manages providers (`data/providers.json`), models
+  (DEFAULT_MODEL, TITLE_MODEL, TASK_TITLE_MODEL, AGENT_VISION_MODEL,
+  AGENT_VISION_FALLBACK_MODEL, MATRIX_MODEL → `data/settings.json`,
+  hot-reloadable), the registration toggle, and user accounts (paged list +
+  full cascade delete incl. on-disk workspaces/uploads). `/admin` (Matrix
+  personas/tasks/logs) is admin-identity-gated; all `/api/matrix/*` routes and
+  `/api/admin/*` require the admin account (mutations also require the CSRF
+  header). Non-admins get 404, never a redirect hint.
+- **Model settings:** `src/lib/app-settings.ts` is the single source (mtime
+  cached snapshot). Legacy env vars are still honored as a fallback only when
+  the JSON field is absent, so existing `.env` files keep working until the
+  first save from the UI.
 
 ## Matrix / Conduit integration (new, optional)
 
@@ -154,8 +177,9 @@ Matrix deploys). Spec: `Agent_matrix_implementation_spec.md`.
   `MATRIX_OWNER_USERNAME` (existing chatinterface user the bot acts on behalf
   of — its `userKey` is resolved the same way as the headless task launcher),
   `MATRIX_ROOM_MAP` (`roomId:role,…` roles `general|control|thoughts`),
-  `MATRIX_DEFAULT_MODE`, `MATRIX_MODEL`, `MATRIX_DATA_DIR`,
-  `MATRIX_SCHEDULER_INTERVAL_SECONDS`.
+  `MATRIX_DEFAULT_MODE`, `MATRIX_DATA_DIR`,
+  `MATRIX_SCHEDULER_INTERVAL_SECONDS` (`MATRIX_MODEL` now lives in the admin
+  model settings).
 - **State** (files under `MATRIX_DATA_DIR`): `personality.md`, `projects.md`,
   `facts.md`, `mode_status.json`, `conversation_index.json`, `tasks.json`,
   `rooms.json`, `logs/<date>.log`, `token.json`. Memory is never dumped whole

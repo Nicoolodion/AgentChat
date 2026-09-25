@@ -4,7 +4,6 @@ import {
   applyWebSearchSuffix,
   buildResolvedProviders,
   defaultNamespaceProviderFor,
-  envSeedProviders,
   fetchProviderModels,
   getOpenAIClientForModel,
   getProviderBehaviors,
@@ -16,6 +15,7 @@ import {
   resolveApiModelIdFor,
   resolveProviderWith,
   setProvidersForTests,
+  validateProviderEntries,
 } from "@/lib/providers";
 import type { ProviderConfig, ResolvedProvider } from "@/lib/providers";
 
@@ -70,7 +70,7 @@ const commandcodeViaEnvSeed = (): ProviderConfig => ({
 });
 
 describe("buildResolvedProviders", () => {
-  it("appends env seeds whose id is not in the file", () => {
+  it("resolves extra seed entries passed alongside file entries", () => {
     const resolved = buildResolvedProviders([], [nanogptSeed()]);
     expect(resolved.map((p) => p.config.id)).toEqual(["nanogpt"]);
     expect(resolved[0].active).toBe(true);
@@ -357,13 +357,51 @@ describe("isZdrNoProvidersError", () => {
   });
 });
 
-describe("envSeedProviders", () => {
-  it("seeds an active CommandCode provider with the ZDR header by default", () => {
-    const cmd = envSeedProviders().find((p) => p.id === "commandcode");
-    if (cmd) {
-      expect(cmd.prefix).toBe("cmd:");
-      expect(cmd.headers?.["x-cmd-zdr"]).toBe("1");
-    }
+describe("validateProviderEntries (admin save path)", () => {
+  const base = {
+    id: "cmd",
+    displayName: " CommandCode ",
+    baseUrl: "https://api.commandcode.test/v1/",
+    prefix: "cmd",
+    apiKey: "k",
+  };
+
+  it("normalizes a valid list", () => {
+    const result = validateProviderEntries([base]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.entries[0].displayName).toBe("CommandCode");
+    expect(result.entries[0].baseUrl).toBe("https://api.commandcode.test/v1");
+    expect(result.entries[0].prefix).toBe("cmd:");
+  });
+
+  it("rejects duplicate ids", () => {
+    const result = validateProviderEntries([base, { ...base, prefix: "other:" }]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/duplicate provider id/i);
+  });
+
+  it("rejects duplicate prefixes", () => {
+    const result = validateProviderEntries([base, { ...base, id: "other" }]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/duplicate model prefix/i);
+  });
+
+  it("rejects a second prefix-less provider", () => {
+    const first = { ...base, prefix: undefined };
+    const second = { ...base, id: "second", prefix: undefined };
+    const result = validateProviderEntries([first, second]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/only one provider may omit a prefix/i);
+  });
+
+  it("rejects the unsupported anthropic format and bad ids", () => {
+    expect(validateProviderEntries([{ ...base, format: "anthropic" }]).ok).toBe(false);
+    expect(validateProviderEntries([{ ...base, id: "bad id!" }]).ok).toBe(false);
+    expect(validateProviderEntries("nope").ok).toBe(false);
   });
 });
 

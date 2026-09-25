@@ -4,7 +4,8 @@
  */
 import { NextResponse } from "next/server";
 
-import { resolveAuthContext } from "@/lib/auth";
+import { requireAdminIdentity } from "@/lib/admin";
+import { effectiveMatrixModel, getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { isBotRunning } from "@/lib/matrix/bot";
 import { isConfigured, botUserId } from "@/lib/matrix/client";
@@ -13,9 +14,11 @@ import { isSchedulerRunning } from "@/lib/matrix/scheduler";
 import { listTasks } from "@/lib/matrix/tasks";
 
 export async function GET(request: Request) {
-  const auth = await resolveAuthContext(request);
-  if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const guard = await requireAdminIdentity(request);
+  if (!guard.ok) return guard.response;
+  const auth = guard.auth;
 
+  await reloadAppSettings();
   const configured = isConfigured();
   const personas = configured ? await listPersonas(auth.userId) : [];
   const tasks = configured ? await listTasks() : [];
@@ -26,7 +29,7 @@ export async function GET(request: Request) {
     schedulerRunning: configured ? isSchedulerRunning() : false,
     serverName: env.MATRIX_SERVER_NAME ?? null,
     homeserverUrl: env.MATRIX_HOMESERVER_URL ?? null,
-    model: env.MATRIX_MODEL ?? null,
+    model: getAppSettings().models.matrix || effectiveMatrixModel(),
     botUserId: configured ? await botUserId().catch(() => null) : null,
     personas,
     tasks,

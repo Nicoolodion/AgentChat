@@ -19,6 +19,7 @@
  */
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
+import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { normalizeDefaultModel, runModelCompletion } from "@/lib/providers";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
 import {
@@ -113,8 +114,9 @@ async function resolveUserKeyFor(userId: string, username: string): Promise<Buff
   );
 }
 
-function matrixModel(): string {
-  return normalizeDefaultModel(env.MATRIX_MODEL || env.DEFAULT_MODEL);
+async function matrixModel(): Promise<string> {
+  await reloadAppSettings();
+  return normalizeDefaultModel(effectiveMatrixModel());
 }
 
 // ── Per-room chat/session mapping ─────────────────────────────────────────
@@ -144,7 +146,7 @@ async function ensureRoomSession(
   return withLock(ROOM_MAP_FILE, async () => {
     const fresh = await loadRoomMap();
     if (fresh[roomId]) return fresh[roomId];
-    const model = matrixModel();
+    const model = await matrixModel();
     const chat = await createChatForUser({
       userId: owner.userId,
       userKey: owner.userKey,
@@ -198,7 +200,7 @@ async function runChatMode(input: InboundMessage, out: MatrixOutput): Promise<Ro
   });
 
   const result = await runModelCompletion({
-    model: matrixModel(),
+    model: await matrixModel(),
     webSearchEnabled: false,
     messages: [
       { role: "system", content: system },
@@ -315,7 +317,7 @@ async function runAgentMode(
       sessionId: agentSessionId,
       userMessage: input.body,
       priorConversation,
-      model: matrixModel(),
+      model: await matrixModel(),
       sendEvent,
       signal: ac.signal,
       customAgentInstructions,

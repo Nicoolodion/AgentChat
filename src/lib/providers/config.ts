@@ -1,19 +1,15 @@
 /**
  * Multi-provider configuration.
  *
- * Sources, in order of precedence per provider id:
- *   1. data/providers.json (or PROVIDERS_CONFIG_PATH) — hot-reloadable
- *   2. Legacy env vars (NANOGPT_*, NEURALWATT_*, COMMANDCODE_*) which seed
- *      defaults so existing deployments keep working without a config file.
- *
- * The parsed provider list is cached in memory and refreshed whenever the
- * config file's mtime changes, so operators can add/remove providers without
- * a restart. Sync consumers (normalizeDefaultModel & co) read the latest
- * snapshot (boot-initialized from env seeds); async entry points call
- * reloadProviders() first.
+ * Providers live in data/providers.json (or PROVIDERS_CONFIG_PATH) and are
+ * managed from the admin settings UI. The file is hot-reloadable: the parsed
+ * provider list is cached in memory and refreshed whenever the file's mtime
+ * changes, so edits apply without a restart. Sync consumers
+ * (normalizeDefaultModel & co) read the latest snapshot; async entry points
+ * call reloadProviders() first.
  */
-import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { z } from "zod";
 
@@ -39,47 +35,6 @@ function normalizePrefix(prefix: string): string {
   return prefix.endsWith(":") ? prefix : `${prefix}:`;
 }
 
-/**
- * Env-derived seed providers (legacy .env-only deployments). Mirrors the old
- * hardcoded routing exactly: NanoGPT owns bare ids, Neuralwatt models are
- * `neuralwatt:`-prefixed, CommandCode models are `cmd:`-prefixed.
- */
-export function envSeedProviders(): ProviderConfig[] {
-  const seeds: ProviderConfig[] = [];
-  if (env.NANOGPT_API_KEY) {
-    seeds.push({
-      id: "nanogpt",
-      displayName: "NanoGPT",
-      baseUrl: env.NANOGPT_BASE_URL,
-      apiKey: env.NANOGPT_API_KEY,
-      type: "nanogpt",
-    });
-  }
-  if (env.NEURALWATT_API_KEY) {
-    seeds.push({
-      id: "neuralwatt",
-      displayName: "Neuralwatt",
-      baseUrl: env.NEURALWATT_BASE_URL,
-      apiKey: env.NEURALWATT_API_KEY,
-      prefix: "neuralwatt:",
-      type: "neuralwatt",
-    });
-  }
-  if (env.COMMANDCODE_API_KEY) {
-    seeds.push({
-      id: "commandcode",
-      displayName: "CommandCode",
-      baseUrl: env.COMMANDCODE_BASE_URL,
-      apiKey: env.COMMANDCODE_API_KEY,
-      prefix: "cmd:",
-      // Prefer ZDR-capable upstreams; completion.ts automatically retries
-      // without the header when a model has none (422 cmd_zdr_no_providers).
-      headers: { "x-cmd-zdr": "1" },
-    });
-  }
-  return seeds;
-}
-
 export function providersConfigPath(): string {
   return env.PROVIDERS_CONFIG_PATH || join(env.DATA_DIR, "providers.json");
 }
@@ -90,14 +45,14 @@ function resolveApiKey(config: ProviderConfig): string {
 }
 
 /**
- * Merge file entries (win by id) with env seeds and validate: unique ids,
- * unique prefixes, at most one prefix-less provider, no Anthropic-format
+ * Merge file entries with extra seed entries (win by id) and validate: unique
+ * ids, unique prefixes, at most one prefix-less provider, no Anthropic-format
  * entries yet. Broken entries are skipped with a warning instead of taking
  * the whole app down. Pure — exported for tests.
  */
 export function buildResolvedProviders(
   fileEntries: ProviderConfig[],
-  seeds: ProviderConfig[],
+  seeds: ProviderConfig[] = [],
 ): ResolvedProvider[] {
   const fileIds = new Set(fileEntries.map((e) => e.id));
   const all = [...fileEntries, ...seeds.filter((s) => !fileIds.has(s.id))];
@@ -148,12 +103,12 @@ async function readProviderEntries(file: string): Promise<ProviderConfig[]> {
   try {
     raw = JSON.parse(await readFile(file, "utf8"));
   } catch (err) {
-    console.error(`[Providers] Could not read/parse ${file}, using env-only config:`, err);
+    console.error(`[Providers] Could not read/parse ${file}, using empty config:`, err);
     return [];
   }
   const candidates = (raw as { providers?: unknown } | null)?.providers;
   if (!Array.isArray(candidates)) {
-    console.error(`[Providers] ${file} must contain {"providers": [...]}, using env-only config.`);
+    console.error(`[Providers] ${file} must contain {"providers": [...]}, using empty config.`);
     return [];
   }
 
@@ -180,10 +135,112 @@ async function readProviderEntries(file: string): Promise<ProviderConfig[]> {
   return entries;
 }
 
-// Boot-initialized from env seeds so sync consumers (task creation, chat
-// creation, ...) have a valid snapshot from the first tick; reloadProviders()
-// layers the config file on top as soon as the first async entry point runs.
-let snapshot: ResolvedProvider[] = buildResolvedProviders([], envSeedProviders());
+/** Read the raw provider file entries (empty when the file is absent/invalid). */
+export async function readProviderConfigFile(): Promise<ProviderConfig[]> {
+  return readProviderEntries(providersConfigPath());
+}
+
+export type ProviderValidationResult =
+  | { ok: true; entries: ProviderConfig[] }
+  | { ok: false; error: string };
+
+/**
+ * Validate a provider list coming from the admin UI. Stricter than the
+ * tolerant file reader: rejects the whole payload with a human-readable error
+ * instead of silently dropping entries.
+ */
+export function validateProviderEntries(raw: unknown): ProviderValidationResult {
+  if (!Array.isArray(raw)) return { ok: false, error: "providers must be an array." };
+
+  const entries: ProviderConfig[] = [];
+  const ids = new Set<string>();
+  const prefixes = new Set<string>();
+  let prefixLess: string | null = null;
+
+  for (const [index, candidate] of raw.entries()) {
+    const parsed = providerSchema.safeParse(candidate);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      return { ok: false, error: `Provider #${index + 1}: ${issue?.message ?? "invalid entry"}` };
+    }
+    const e = parsed.data;
+    const id = e.id.trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)) {
+      return { ok: false, error: `Provider #${index + 1}: id may only contain letters, numbers, "-" and "_".` };
+    }
+    if (ids.has(id)) return { ok: false, error: `Duplicate provider id "${id}".` };
+    ids.add(id);
+
+    if (e.format === "anthropic") {
+      return { ok: false, error: `Provider "${id}": the Anthropic wire format is not supported yet.` };
+    }
+
+    const prefix = e.prefix?.trim() ? normalizePrefix(e.prefix.trim()) : undefined;
+    if (prefix) {
+      if (prefixes.has(prefix)) return { ok: false, error: `Duplicate model prefix "${prefix}".` };
+      prefixes.add(prefix);
+    } else if (prefixLess) {
+      return {
+        ok: false,
+        error: `Only one provider may omit a prefix (bare model ids). "${prefixLess}" already owns them.`,
+      };
+    } else {
+      prefixLess = id;
+    }
+
+    for (const [key, value] of Object.entries(e.headers ?? {})) {
+      if (!key.trim()) return { ok: false, error: `Provider "${id}": header names must not be empty.` };
+      if (typeof value !== "string") return { ok: false, error: `Provider "${id}": header "${key}" must be a string.` };
+    }
+
+    entries.push({
+      id,
+      displayName: e.displayName?.trim() || id,
+      baseUrl: e.baseUrl.replace(/\/+$/, ""),
+      apiKey: e.apiKey ?? "",
+      apiKeyEnv: e.apiKeyEnv?.trim() || undefined,
+      prefix,
+      type: e.type?.trim() || undefined,
+      headers: e.headers && Object.keys(e.headers).length > 0 ? e.headers : undefined,
+      format: "openai",
+    });
+  }
+
+  return { ok: true, entries };
+}
+
+/**
+ * Atomically persist the provider list and refresh the in-memory snapshot.
+ * Callers must run validateProviderEntries() first.
+ */
+export async function saveProviderConfigFile(entries: ProviderConfig[]): Promise<void> {
+  const file = providersConfigPath();
+  await mkdir(dirname(file), { recursive: true });
+
+  const payload = {
+    providers: entries.map((entry) => ({
+      id: entry.id,
+      displayName: entry.displayName,
+      baseUrl: entry.baseUrl,
+      ...(entry.apiKey ? { apiKey: entry.apiKey } : {}),
+      ...(entry.apiKeyEnv ? { apiKeyEnv: entry.apiKeyEnv } : {}),
+      ...(entry.prefix ? { prefix: entry.prefix } : {}),
+      ...(entry.type ? { type: entry.type } : {}),
+      ...(entry.headers && Object.keys(entry.headers).length > 0 ? { headers: entry.headers } : {}),
+    })),
+  };
+
+  const tmp = `${file}.tmp-${process.pid}`;
+  await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  await rename(tmp, file);
+
+  cachedMtime = undefined;
+  await reloadProviders();
+}
+
+// Boot-initialized empty (the config file is loaded as soon as the first async
+// entry point calls reloadProviders()); sync consumers always get a valid list.
+let snapshot: ResolvedProvider[] = buildResolvedProviders([]);
 let cachedMtime: number | null | undefined; // undefined = never checked
 
 /** Latest parsed provider list (safe to call synchronously). */
@@ -208,11 +265,11 @@ export async function reloadProviders(): Promise<void> {
   if (mtime === null) {
     if (cachedMtime === null) return;
     cachedMtime = null;
-    snapshot = buildResolvedProviders([], envSeedProviders());
+    snapshot = buildResolvedProviders([]);
     return;
   }
   if (cachedMtime === mtime) return;
-  snapshot = buildResolvedProviders(await readProviderEntries(file), envSeedProviders());
+  snapshot = buildResolvedProviders(await readProviderEntries(file));
   cachedMtime = mtime;
 }
 

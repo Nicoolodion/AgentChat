@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { registerUser, validateUsername } from "@/lib/auth";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { jsonError, requestIp } from "@/lib/http";
 import { validatePasswordStrength } from "@/lib/password";
@@ -17,7 +18,8 @@ export async function POST(request: Request) {
   const csrfError = requireCsrfHeader(request);
   if (csrfError) return csrfError;
 
-  if (!env.REGISTRATION_ENABLED) {
+  await reloadAppSettings();
+  if (!getAppSettings().registrationEnabled) {
     return jsonError("Registration is disabled by configuration.", 403);
   }
 

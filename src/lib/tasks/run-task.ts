@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
+import { effectiveTaskTitleModel, getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
 import { decryptString, encryptString } from "@/lib/crypto";
 import {
@@ -59,6 +60,7 @@ const noopSendEvent = (_event: AgentSseEvent): void => {
  *   - else → notifyDispatcher (email + ntfy push) if registered.
  */
 export async function runTask(taskId: string): Promise<void> {
+  await reloadAppSettings();
   const task = await prisma.mobileTask.findUnique({
     where: { id: taskId },
     include: { agentSession: true },
@@ -142,7 +144,7 @@ export async function runTask(taskId: string): Promise<void> {
       sessionId: session.id,
       userMessage: prompt,
       priorConversation,
-      model: task.model ?? env.DEFAULT_MODEL,
+      model: task.model ?? getAppSettings().models.default,
       sendEvent: noopSendEvent,
       signal: ac.signal,
       taskSource: task.source as TaskSource,
@@ -172,7 +174,7 @@ export async function runTask(taskId: string): Promise<void> {
       void generateChatTitle({
         userMessage: prompt,
         assistantMessage: completion.content,
-        model: env.TASK_TITLE_MODEL,
+        model: effectiveTaskTitleModel(),
       })
         .then((title) =>
           prisma.chat.update({

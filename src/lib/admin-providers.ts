@@ -1,0 +1,38 @@
+/**
+ * Admin-facing provider views. API keys are never sent to the browser — only
+ * a boolean telling the UI whether a usable key is configured.
+ */
+import { getProvidersSnapshot, readProviderConfigFile, reloadProviders } from "@/lib/providers";
+
+export type AdminProviderView = {
+  id: string;
+  displayName: string;
+  baseUrl: string;
+  prefix: string;
+  type: string;
+  apiKeyEnv: string;
+  headers: Record<string, string>;
+  hasApiKey: boolean;
+  active: boolean;
+};
+
+export async function listProvidersForAdmin(): Promise<AdminProviderView[]> {
+  await reloadProviders();
+  const entries = await readProviderConfigFile();
+  const activeById = new Map(getProvidersSnapshot().map((p) => [p.config.id, p.active]));
+
+  return entries.map((entry) => {
+    const key = entry.apiKeyEnv ? process.env[entry.apiKeyEnv] ?? "" : entry.apiKey ?? "";
+    return {
+      id: entry.id,
+      displayName: entry.displayName,
+      baseUrl: entry.baseUrl,
+      prefix: entry.prefix ?? "",
+      type: entry.type ?? "",
+      apiKeyEnv: entry.apiKeyEnv ?? "",
+      headers: entry.headers ?? {},
+      hasApiKey: Boolean(key),
+      active: activeById.get(entry.id) ?? false,
+    };
+  });
+}

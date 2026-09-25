@@ -69,6 +69,11 @@ function parseCookie(headerValue: string | null, key: string): string | null {
   return null;
 }
 
+/** Read one cookie from a raw Request (route handlers / server code). */
+export function readCookieFromRequest(request: Request, key: string): string | null {
+  return parseCookie(request.headers.get("cookie"), key);
+}
+
 async function loadSessionByToken(token: string): Promise<AuthContext | null> {
   const tokenHash = hashToken(token);
   const session = await prisma.session.findUnique({

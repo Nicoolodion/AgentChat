@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 
 import { env } from "@/lib/env";
+import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { prisma } from "@/lib/prisma";
 import { normalizeDefaultModel } from "@/lib/providers";
 import {
@@ -218,7 +219,8 @@ export async function createPersona(input: CreatePersonaInput): Promise<Persona>
   const personality = input.personality.trim() || DEFAULT_PERSONALITY;
   const id = `persona-${randomBytes(6).toString("hex")}`;
   const now = new Date().toISOString();
-  const model = normalizeDefaultModel(input.model || env.MATRIX_MODEL || env.DEFAULT_MODEL);
+  await reloadAppSettings();
+  const model = normalizeDefaultModel(input.model || effectiveMatrixModel());
   const ownerUserId = input.userId || owner.userId;
 
   // Ensure unique normalized name.

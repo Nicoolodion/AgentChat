@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 
+import { isAdminIdentity } from "@/lib/admin";
+import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { resolveAuthContext } from "@/lib/auth";
 import { sandboxHealthCheck } from "@/lib/agent/sandbox";
@@ -9,6 +11,7 @@ const SANDBOX_HEALTH_TTL_MS = 30_000;
 
 export async function GET(request: Request) {
   const auth = await resolveAuthContext(request);
+  await reloadAppSettings();
 
   let sandboxOnline = false;
   if (auth && env.AGENT_ENABLED) {
@@ -24,9 +27,10 @@ export async function GET(request: Request) {
   return NextResponse.json({
     authenticated: Boolean(auth),
     authRequired: env.AUTH_REQUIRED,
-    registrationEnabled: env.REGISTRATION_ENABLED,
+    registrationEnabled: getAppSettings().registrationEnabled,
     agentEnabled: env.AGENT_ENABLED,
     sandboxOnline,
+    isAdmin: isAdminIdentity(auth),
     user: auth
       ? {
           id: auth.userId,

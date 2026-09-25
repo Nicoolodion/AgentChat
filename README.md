@@ -8,6 +8,7 @@ multi-step tasks.
 ## Features
 
 - Username/password accounts (Argon2id) with optional guest/local mode
+- **Admin panel** (`/settings`, password-gated) for providers, models, registration, and user management
 - Encrypted at rest: chat content, reasoning, tool payloads and titles
 - Secure attachment uploads (images, PDF, DOCX/ODT/ODP/PPTX, text files)
 - PDF analysis with page-image + text context for multimodal models
@@ -34,13 +35,30 @@ multi-step tasks.
 ```bash
 npm install
 cp .env.example .env
-# Edit .env and set a provider API key (e.g. NANOGPT_API_KEY) + the two encryption keys
+# Edit .env: set the two encryption keys (providers/models are configured in
+# the admin panel after the first login — see below)
 npm run prisma:generate
 npm run prisma:push
 npm run dev
 ```
 
 Open <http://localhost:3000>.
+
+### Admin panel (optional)
+
+Register your own account first, then generate the admin password hash and add
+the two env vars:
+
+```bash
+npm run admin:hash
+# → ADMIN_USERNAME=your-username
+#   ADMIN_PASSWORD_HASH='$argon2id$...'
+```
+
+The account whose username matches `ADMIN_USERNAME` gets a **Settings** link in
+the chat header. `/settings` asks for the admin password again (30-minute
+unlock), and from there you manage providers (`data/providers.json`), models
+and registration (`data/settings.json`), and user accounts (view/delete).
 
 ### Generate strong keys
 
@@ -66,7 +84,8 @@ SSH to your server).
    git clone https://github.com/Nicoolodion/AgentChat.git /mnt/user/appdata/AgentChat
    cd /mnt/user/appdata/AgentChat
    cp .env.example .env
-   # Edit .env: set NANOGPT_API_KEY + the two encryption keys + DATABASE_URL,
+   # Edit .env: set the two encryption keys + DATABASE_URL + ADMIN_USERNAME /
+   #   ADMIN_PASSWORD_HASH (generate with `npm run admin:hash`),
    #   plus HOST_DEPLOY_PATH (the absolute path above) and WEBHOOK_SECRET.
    ```
 
@@ -133,7 +152,11 @@ in both the GitHub secret and Unraid's `.env`.
   (AES-256-GCM) using a per-user key derived from the password.
 - Uploaded attachments are encrypted at rest per user; auto-expire after 30 days.
 - Session cookies are HttpOnly + SameSite=lax + Secure (in production).
-- Registration can be toggled via `REGISTRATION_ENABLED`.
+- Registration can be toggled from the admin panel (`/settings`).
+- The admin panel requires both the configured admin account (`ADMIN_USERNAME`)
+  and a fresh admin password entry (`ADMIN_PASSWORD_HASH`, Argon2id) that
+  expires after 30 minutes; every admin API also re-verifies the session and
+  the unlock cookie server-side.
 - Rate limiting on auth endpoints (per-IP).
 
 ## Architecture

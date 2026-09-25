@@ -23,6 +23,7 @@ import {
   Paperclip,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -72,6 +73,7 @@ type MePayload = {
   authenticated: boolean;
   authRequired: boolean;
   registrationEnabled: boolean;
+  isAdmin: boolean;
   user: {
     id: string;
     username: string;
@@ -2380,14 +2382,26 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               >
                 <Download className="mt-px h-3.5 w-3.5" />
               </button>
-              <a
-                href="/admin"
-                className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
-                title="Persona dashboard"
-              >
-                <Sparkles className="mt-px h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Personas</span>
-              </a>
+              {me?.isAdmin && (
+                <>
+                  <a
+                    href="/admin"
+                    className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
+                    title="Persona dashboard"
+                  >
+                    <Sparkles className="mt-px h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Personas</span>
+                  </a>
+                  <a
+                    href="/settings"
+                    className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
+                    title="Admin settings"
+                  >
+                    <SlidersHorizontal className="mt-px h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Settings</span>
+                  </a>
+                </>
+              )}
               <button
                 onClick={() => void logout()}
                 className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-400 transition hover:border-danger/50 hover:text-danger"
