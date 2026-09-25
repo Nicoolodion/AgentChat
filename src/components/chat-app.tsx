@@ -14,10 +14,8 @@ import {
   File,
   FileImage,
   FileText,
-  Globe,
   KeyRound,
   Loader2,
-  Lock,
   LogOut,
   MessageSquarePlus,
   Paperclip,
@@ -1040,12 +1038,6 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   const agent = useAgent(activeChat?.id);
 
-  // A new chat is always shown with web search on when the agent is enabled —
-  // the agent already has web_search / web_fetch as tools, so the toggle is
-  // redundant in agent mode. `webSearchEnabled` stays false on the DB until the
-  // chat is actually persisted.
-  const webSearchActive = agent.isAgentMode ? true : (activeChat?.webSearchEnabled ?? false);
-
   // Stream hook
   const stream = useChatStream({
     chat: activeChat ?? { id: "", messages: [] } as unknown as ChatDetail,
@@ -1378,19 +1370,6 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChat, models, defaultModelId]);
 
-  // Keep web search in sync with the agent toggle: enabling the agent forces
-  // web search on (the agent already has web tools). Only persisted for chats
-  // that aren't mode-locked yet (i.e. before the first message) to avoid a
-  // write on every loaded agent chat.
-  useEffect(() => {
-    if (!activeChat) return;
-    if (!agent.isAgentMode) return;
-    if (activeChat.webSearchEnabled) return;
-    if (activeChat.agentModeLocked !== null && activeChat.id !== NEW_CHAT_ID) return;
-    void updateChat({ webSearchEnabled: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent.isAgentMode, activeChat?.id, activeChat?.webSearchEnabled, activeChat?.agentModeLocked]);
-
   const displayModels = useMemo(
     () => filterModelsByQuery(models, modelSearch),
     [modelSearch, models],
@@ -1617,10 +1596,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       try {
         const created = await createChatNow({
           model: activeChat.model || defaultModelId || models[0]?.id,
-          // Agent mode always implies web search on (the agent ships web
-          // tools). For normal mode, honour the user's toggle from the
-          // transient chat.
-          webSearchEnabled: usingAgent ? true : (activeChat.webSearchEnabled ?? false),
+          // Web search is agent-only now (via the web_search/web_fetch tools);
+          // the legacy field is kept false for plain chats.
+          webSearchEnabled: false,
           agentEnabled: usingAgent,
           customAgentId: activeChat.customAgentId ?? null,
         });
@@ -1658,7 +1636,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 ...c,
                 id: created.id,
                 agentModeLocked: usingAgent ? true : c.agentModeLocked,
-                webSearchEnabled: usingAgent ? true : (c.webSearchEnabled ?? false),
+                webSearchEnabled: false,
               }
             : c,
         );
@@ -2301,30 +2279,6 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 )}
               </div>
 
-              <button
-                onClick={() => {
-                  // Web search is forced on while the agent is enabled (the
-                  // agent already has web_search/web_fetch tools), so it can't
-                  // be toggled off in agent mode.
-                  if (agent.isAgentMode) return;
-                  void updateChat({ webSearchEnabled: !(activeChat?.webSearchEnabled ?? false) });
-                }}
-                disabled={agent.isAgentMode}
-                title={agent.isAgentMode ? "Web search is always available to the agent" : "Toggle web search"}
-                aria-pressed={webSearchActive}
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 border px-2.5 text-xs transition",
-                  webSearchActive
-                    ? "border-ok/40 bg-ok/10 text-ok"
-                    : "border-line bg-surface text-slate-400 hover:border-line-strong hover:text-slate-200",
-                  agent.isAgentMode && "cursor-not-allowed opacity-60",
-                )}
-              >
-                {webSearchActive ? <Globe className="mt-px h-3.5 w-3.5" /> : <Search className="mt-px h-3.5 w-3.5" />}
-                <span className="hidden sm:inline">Web Search</span>
-                {agent.isAgentMode && <Lock className="mt-px h-3 w-3 opacity-70" />}
-              </button>
-
               {activeModelInfo?.supportsReasoningEffort && (
                 <label className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300" title="Reasoning effort (optional — leave on Auto for the provider's default)">
                   <Brain className="mt-px h-3.5 w-3.5 text-slate-500" />
@@ -2652,8 +2606,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     Grow
                   </button>
                   <span className="hidden sm:inline">
-                    {agent.isAgentMode ? "agent mode" : "tools enabled"} · 30-day encrypted files ·{" "}
-                    {webSearchActive ? "web search on" : "web search off"}
+                    {agent.isAgentMode ? "agent mode" : "tools enabled"} · 30-day encrypted files
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">

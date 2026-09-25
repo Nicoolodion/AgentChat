@@ -201,7 +201,6 @@ async function runChatMode(input: InboundMessage, out: MatrixOutput): Promise<Ro
 
   const result = await runModelCompletion({
     model: await matrixModel(),
-    webSearchEnabled: false,
     messages: [
       { role: "system", content: system },
       { role: "user", content: input.body },

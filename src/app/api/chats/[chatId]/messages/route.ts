@@ -24,7 +24,7 @@ import {
 } from "@/lib/chat-store";
 import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
-import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength } from "@/lib/providers";
+import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength, describeCompletionError } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
@@ -170,10 +170,15 @@ export async function POST(
     // prepare pipeline) so they are always in context without the user having
     // to re-attach them.
     let customAgentSystemPrompt: string | undefined;
+    // When bound to a Custom Agent its model wins over the stored chat model
+    // (matching agent mode) so editing an agent's model takes effect on chats
+    // already bound to it, without having to rebind the chat.
+    let effectiveModel = chat.model;
     if (chat.customAgentId) {
       const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
       if (agent) {
         customAgentSystemPrompt = agent.systemPrompt;
+        effectiveModel = agent.model || chat.model;
         if (agent.defaultAttachmentIds.length > 0) {
           const defaultAtts = await prepareAttachmentsTolerant({
             userId: auth.userId,
@@ -225,8 +230,7 @@ export async function POST(
         try {
           completion = await streamCompletionWithCallbacks(
             {
-              model: chat.model,
-              webSearchEnabled: chat.webSearchEnabled,
+              model: effectiveModel,
               messages: [
                 {
                   role: "system",
@@ -256,24 +260,8 @@ export async function POST(
             name: err?.name,
           });
 
-          const statusCode = err?.status ?? err?.response?.status ?? 500;
-          const isAuthError = statusCode === 401 || statusCode === 403 || 
-                              err?.message?.toLowerCase().includes("auth") ||
-                              err?.message?.toLowerCase().includes("api key");
-          const isRateLimit = statusCode === 429;
-          const isNotFound = statusCode === 404;
-          
-          let message: string;
-          if (isNotFound) {
-            message = "Model not found - check if the model ID and API base URL are correct";
-          } else if (isAuthError) {
-            message = "AI authentication failed - verify your API key is correct";
-          } else if (isRateLimit) {
-            message = "AI service rate limit reached, please try again in a moment";
-          } else {
-            message = "AI service error";
-          }
-          
+          const message = describeCompletionError(error);
+
           sendSseEvent(controller, "error", { message });
           controller.close();
           return;
@@ -334,7 +322,7 @@ export async function POST(
           assistantMessage,
           title: generatedTitle,
           meta: {
-            selectedModel: chat.model,
+            selectedModel: effectiveModel,
             webSearchEnabled: chat.webSearchEnabled,
             providerModel: completion.providerModel,
             usagePromptTokens: completion.usagePromptTokens,

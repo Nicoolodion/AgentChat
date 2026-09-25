@@ -1,13 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  applyWebSearchSuffix,
   buildResolvedProviders,
   defaultNamespaceProviderFor,
+  describeCompletionError,
   fetchProviderModels,
   getOpenAIClientForModel,
   getProviderBehaviors,
   hasModelBehaviorWith,
+  isAuthError,
   isZdrNoProvidersError,
   listProviders,
   normalizeDefaultModel,
@@ -74,7 +75,7 @@ describe("buildResolvedProviders", () => {
     const resolved = buildResolvedProviders([], [nanogptSeed()]);
     expect(resolved.map((p) => p.config.id)).toEqual(["nanogpt"]);
     expect(resolved[0].active).toBe(true);
-    expect(resolved[0].behaviors.webSearchSuffix).toBe(true);
+    expect(resolved[0].behaviors.detailedCatalog).toBe(true);
   });
 
   it("lets a file entry override the seed with the same id", () => {
@@ -82,7 +83,7 @@ describe("buildResolvedProviders", () => {
     const resolved = buildResolvedProviders([override], [nanogptSeed(), neuralwattSeed()]);
     expect(resolved.map((p) => p.config.id)).toEqual(["nanogpt", "neuralwatt"]);
     expect(resolved[0].config.baseUrl).toBe("https://proxy.test/v1");
-    expect(resolved[0].behaviors.webSearchSuffix).toBeFalsy();
+    expect(resolved[0].behaviors.detailedCatalog).toBeFalsy();
   });
 
   it("skips entries with a duplicate prefix", () => {
@@ -218,49 +219,15 @@ describe("hasModelBehaviorWith", () => {
   ];
 
   it("maps type behaviors", () => {
-    expect(hasModelBehaviorWith(providers, "gpt-4o", "webSearchSuffix")).toBe(true);
+    expect(hasModelBehaviorWith(providers, "gpt-4o", "detailedCatalog")).toBe(true);
     expect(hasModelBehaviorWith(providers, "neuralwatt:kimi", "sentinelReasoningSplitter")).toBe(true);
     expect(hasModelBehaviorWith(providers, "neuralwatt:kimi", "energyMetrics")).toBe(true);
     expect(hasModelBehaviorWith(providers, "cmd:deepseek/deepseek-v4-flash", "energyMetrics")).toBe(false);
-    expect(hasModelBehaviorWith(providers, "cmd:deepseek/deepseek-v4-flash", "webSearchSuffix")).toBe(false);
+    expect(hasModelBehaviorWith(providers, "cmd:deepseek/deepseek-v4-flash", "detailedCatalog")).toBe(false);
   });
 
   it("applies the default-namespace provider's behaviors to bare ids", () => {
-    expect(hasModelBehaviorWith(providers, "some-bare-model", "webSearchSuffix")).toBe(true);
-  });
-});
-
-describe("applyWebSearchSuffix", () => {
-  beforeEach(() => {
-    setProvidersForTests([makeProvider(nanogptSeed())]);
-  });
-
-  afterEach(() => {
-    setProvidersForTests([]);
-  });
-
-  it("adds online suffix when enabled", () => {
-    expect(applyWebSearchSuffix("gpt-4o-mini", true)).toBe("gpt-4o-mini:online");
-  });
-
-  it("removes online suffix when disabled", () => {
-    expect(applyWebSearchSuffix("gpt-4o-mini:online", false)).toBe("gpt-4o-mini");
-  });
-
-  it("keeps non-search suffixes", () => {
-    expect(applyWebSearchSuffix("gpt-4o-mini:memory-30", true)).toBe("gpt-4o-mini:online:memory-30");
-  });
-
-  it("strips provider prefixes and never adds the suffix to other providers", () => {
-    setProvidersForTests([
-      makeProvider(nanogptSeed()),
-      makeProvider(neuralwattSeed()),
-      makeProvider(commandcodeSeed()),
-    ]);
-    expect(applyWebSearchSuffix("neuralwatt:kimi-k2.7-code-flex", true)).toBe("kimi-k2.7-code-flex");
-    expect(applyWebSearchSuffix("cmd:deepseek/deepseek-v4-flash", true)).toBe(
-      "deepseek/deepseek-v4-flash",
-    );
+    expect(hasModelBehaviorWith(providers, "some-bare-model", "detailedCatalog")).toBe(true);
   });
 });
 
@@ -413,5 +380,40 @@ describe("normalizeDefaultModel (snapshot-backed wrapper)", () => {
   it("auto-prefixes with the single active provider's prefix", () => {
     setProvidersForTests([makeProvider(neuralwattSeed())]);
     expect(normalizeDefaultModel("kimi-k2.7-code-flex")).toBe("neuralwatt:kimi-k2.7-code-flex");
+  });
+});
+
+describe("isAuthError", () => {
+  it("treats 401 and invalid-key codes as auth failures", () => {
+    expect(isAuthError({ status: 401 })).toBe(true);
+    expect(isAuthError({ status: 403, code: "invalid_api_key" })).toBe(true);
+    expect(isAuthError({ status: 400, message: "Incorrect API key provided" })).toBe(true);
+  });
+
+  it("does not treat entitlement 403s as auth failures", () => {
+    expect(
+      isAuthError({ status: 403, code: "feature_disabled", message: "this add-on is disabled on your plan" }),
+    ).toBe(false);
+  });
+});
+
+describe("describeCompletionError", () => {
+  it("surfaces the provider's message for entitlement 403s", () => {
+    const message = describeCompletionError({
+      status: 403,
+      code: "feature_disabled",
+      message: "This add-on is disabled for your subscription.",
+    });
+    expect(message).toMatch(/disabled for your subscription/i);
+  });
+
+  it("still reports genuine auth failures as such", () => {
+    expect(describeCompletionError({ status: 401 })).toMatch(/authentication failed/i);
+    expect(describeCompletionError({ status: 403, message: "Forbidden" })).toMatch(/authentication failed/i);
+  });
+
+  it("maps 404 and 429 to their fixed messages", () => {
+    expect(describeCompletionError({ status: 404 })).toMatch(/model not found/i);
+    expect(describeCompletionError({ status: 429 })).toMatch(/rate limit/i);
   });
 });

@@ -1,8 +1,8 @@
 /**
  * Completion engine — streams chat completions from whichever provider the
- * model id routes to (see registry.ts). Provider-specific quirks (the NanoGPT
- * `:online` web-search suffix, Neuralwatt energy metrics) are behavior flags
- * on the provider config, not hardcoded switches.
+ * model id routes to (see registry.ts). Provider-specific quirks (e.g.
+ * Neuralwatt energy metrics) are behavior flags on the provider config, not
+ * hardcoded switches.
  */
 import OpenAI from "openai";
 import type {
@@ -20,12 +20,10 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import {
   resolveReasoningEffort,
 } from "./catalog";
-import { getProvidersSnapshot, reloadProviders } from "./config";
+import { reloadProviders } from "./config";
 import {
-  defaultNamespaceProviderFor,
   getClientFor,
   resolveProviderForModel,
-  resolveProviderWith,
   normalizeDefaultModel,
 } from "./registry";
 import type { ResolvedProvider } from "./types";
@@ -47,6 +45,76 @@ export function isZdrNoProvidersError(error: unknown): boolean {
   const code = err.error?.code ?? err.error?.error?.code;
   if (typeof code === "string" && code.includes("cmd_zdr_no_providers")) return true;
   return typeof err.message === "string" && err.message.includes("cmd_zdr_no_providers");
+}
+
+/**
+ * Whether a completion failure is an API-key/authentication problem, as opposed
+ * to an entitlement/quota/policy rejection that also answers 403.
+ */
+export function isAuthError(error: unknown): boolean {
+  const err = error as {
+    status?: number;
+    code?: string;
+    message?: string;
+    response?: { status?: number };
+    error?: { code?: string; message?: string } | null;
+  } | null;
+  if (!err) return false;
+  const status = err.status ?? err.response?.status;
+  const code = `${err.code ?? ""} ${err.error?.code ?? ""}`.toLowerCase();
+  const message = `${err.message ?? ""} ${err.error?.message ?? ""}`.toLowerCase();
+  if (code.includes("invalid_api_key") || code.includes("authentication") || code.includes("unauthorized")) {
+    return true;
+  }
+  if (
+    message.includes("invalid api key") ||
+    message.includes("incorrect api key") ||
+    message.includes("authentication")
+  ) {
+    return true;
+  }
+  // A bare 401 is authentication; a 403 is only treated as auth when the
+  // provider gave nothing more specific (it is often an entitlement error).
+  if (status === 401) return true;
+  if (status === 403 && !message && !code) return true;
+  return false;
+}
+
+/**
+ * Human-readable message for a failed completion. Prefers the provider's own
+ * message for entitlement/quota/policy rejections (e.g. a 403 saying web search
+ * is a paid add-on) instead of reporting every 403 as a bad API key.
+ */
+export function describeCompletionError(error: unknown): string {
+  const err = error as {
+    status?: number;
+    message?: string;
+    response?: { status?: number; data?: { error?: { message?: string } } };
+    error?: { message?: string } | null;
+  } | null;
+  const status = err?.status ?? err?.response?.status;
+  const upstream = (
+    err?.error?.message ??
+    err?.response?.data?.error?.message ??
+    (typeof err?.message === "string" ? err.message : "")
+  ).trim();
+
+  if (isAuthError(error)) {
+    return "AI authentication failed - verify your API key is correct";
+  }
+  if (status === 404) {
+    return "Model not found - check if the model ID and API base URL are correct";
+  }
+  if (status === 429) {
+    return "AI service rate limit reached, please try again in a moment";
+  }
+  if (upstream && upstream.toLowerCase() !== "forbidden" && upstream !== "AI service error") {
+    return upstream;
+  }
+  if (status === 403) {
+    return "AI authentication failed - verify your API key is correct";
+  }
+  return "AI service error";
 }
 
 /**
@@ -74,30 +142,6 @@ export async function createWithZdrFallback<T>(
       zdrFallback: true,
     };
   }
-}
-
-/**
- * Apply (or remove) the `:online` web-search suffix on the model id sent to
- * the API. Only providers whose type advertises `webSearchSuffix` (NanoGPT)
- * support the suffix; for everyone else the prefix-stripped id passes through
- * untouched.
- */
-export function applyWebSearchSuffix(modelId: string, webSearchEnabled: boolean): string {
-  const providers = getProvidersSnapshot();
-  const route = resolveProviderWith(providers, modelId);
-  const apiId = route ? route.apiModelId : modelId;
-  const provider = route?.provider ?? defaultNamespaceProviderFor(providers);
-  if (!provider?.behaviors.webSearchSuffix) return apiId;
-
-  const segments = apiId.split(":");
-  const base = segments[0];
-  const suffixes = segments.slice(1).filter((suffix) => !suffix.startsWith("online"));
-
-  if (webSearchEnabled) {
-    suffixes.unshift("online");
-  }
-
-  return [base, ...suffixes].join(":");
 }
 
 type MessageInput = {
@@ -170,7 +214,6 @@ export type CompletionResult = {
 
 export async function runModelCompletion(input: {
   model: string;
-  webSearchEnabled: boolean;
   messages: MessageInput[];
   attachments?: PreparedAttachment[];
   latestUserPrompt?: string;
@@ -195,7 +238,6 @@ type StreamCompletionResult = CompletionResult & { ttftMs: number };
 export async function streamCompletionWithCallbacks(
   input: {
     model: string;
-    webSearchEnabled: boolean;
     messages: MessageInput[];
     attachments?: PreparedAttachment[];
     latestUserPrompt?: string;
@@ -216,7 +258,7 @@ export async function streamCompletionWithCallbacks(
   }
 
   const startTime = Date.now();
-  const model = applyWebSearchSuffix(resolvedModel, input.webSearchEnabled);
+  const model = route.apiModelId;
   const attachments = input.attachments ?? [];
 
   const effectiveReasoningEffort = await resolveReasoningEffort(resolvedModel, input.reasoningEffort);
@@ -307,16 +349,24 @@ export async function streamCompletionWithCallbacks(
     }
   };
 
-  try {
-    createOptions.messages = conversation;
-    const { result: response, zdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
+  const createStream = async (
+    modelId: string,
+  ): Promise<{ result: AsyncIterable<StreamChunk>; zdrFallback: boolean }> => {
+    createOptions.model = modelId;
+    const { result, zdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
       route.provider,
       (client) =>
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         client.chat.completions.create(createOptions as any) as any,
     );
-    await drain(response);
-    streamZdrFallback = zdrFallback;
+    return { result, zdrFallback };
+  };
+
+  try {
+    createOptions.messages = conversation;
+    const attempt = await createStream(model);
+    await drain(attempt.result);
+    streamZdrFallback = attempt.zdrFallback;
   } catch (error) {
     if (!usingCompressedAttachments && attachments.length > 0 && isOversizeModelError(error)) {
       usingCompressedAttachments = true;
@@ -333,14 +383,9 @@ export async function streamCompletionWithCallbacks(
       });
 
       createOptions.messages = conversation;
-      const { result: retryResponse, zdrFallback: retryZdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
-        route.provider,
-        (client) =>
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          client.chat.completions.create(createOptions as any) as any,
-      );
-      await drain(retryResponse);
-      streamZdrFallback = retryZdrFallback;
+      const attempt = await createStream((createOptions.model as string) ?? model);
+      await drain(attempt.result);
+      streamZdrFallback = attempt.zdrFallback;
     } else {
       throw error;
     }

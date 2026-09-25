@@ -27,7 +27,7 @@ export type ProviderConfig = {
   /**
    * Optional behavior tag. Unknown/omitted = plain OpenAI-compatible. Known
    * types (see TYPE_BEHAVIORS) opt into provider-specific quirks like energy
-   * metrics or the `:online` web-search suffix.
+   * metrics.
    */
   type?: string;
   /** Extra HTTP headers sent with every request (e.g. x-cmd-zdr for CommandCode). */
@@ -38,8 +38,6 @@ export type ProviderConfig = {
 
 /** Per-type behavior flags a provider opts into via `type`. */
 export type ProviderTypeBehaviors = {
-  /** Supports the NanoGPT `:online` model-id suffix for web search. */
-  webSearchSuffix?: boolean;
   /** Fetch /models?detailed=true (NanoGPT-style rich catalog). */
   detailedCatalog?: boolean;
   /** Stream chunks carry an `energy` usage object (Neuralwatt). */
@@ -51,7 +49,7 @@ export type ProviderTypeBehaviors = {
 };
 
 const TYPE_BEHAVIORS: Record<string, ProviderTypeBehaviors> = {
-  nanogpt: { webSearchSuffix: true, detailedCatalog: true },
+  nanogpt: { detailedCatalog: true },
   neuralwatt: {
     energyMetrics: true,
     sentinelReasoningSplitter: true,

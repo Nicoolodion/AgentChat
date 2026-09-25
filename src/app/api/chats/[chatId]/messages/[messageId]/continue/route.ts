@@ -95,7 +95,6 @@ export async function POST(
           completion = await streamCompletionWithCallbacks(
             {
               model: chat.model,
-              webSearchEnabled: chat.webSearchEnabled,
               messages: [
                 {
                   role: "system",
