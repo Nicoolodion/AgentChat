@@ -64,6 +64,7 @@ import type {
   UploadedAttachment,
 } from "@/lib/chat-types";
 import { NEW_CHAT_ID, decodeUserAttachmentsPayload } from "@/lib/chat-types";
+import { filterModelsByQuery } from "@/lib/model-search";
 import { cn } from "@/lib/ui";
 import { useChatStream } from "./chat/useChatStream";
 import { formatTokensPerSecond, formatTTFT, MessageTimeline } from "./chat/MessageTimeline";
@@ -1390,13 +1391,10 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent.isAgentMode, activeChat?.id, activeChat?.webSearchEnabled, activeChat?.agentModeLocked]);
 
-  const displayModels = useMemo(() => {
-    const q = modelSearch.trim().toLowerCase();
-    if (!q) return models;
-    return models.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.displayName.toLowerCase().includes(q),
-    );
-  }, [modelSearch, models]);
+  const displayModels = useMemo(
+    () => filterModelsByQuery(models, modelSearch),
+    [modelSearch, models],
+  );
 
   // Group models into provider sections, ordered by the server's provider
   // config (labels from the config, "(default)" on the default-namespace

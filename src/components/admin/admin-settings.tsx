@@ -34,6 +34,7 @@ import {
   setAdminLockedHandler,
 } from "./admin-ui";
 import { ModelsPanel } from "./models-panel";
+import { invalidateModelSelectCache } from "./model-select";
 import { ProvidersPanel } from "./providers-panel";
 import { UsersPanel } from "./users-panel";
 
@@ -419,7 +420,12 @@ export function AdminSettingsPanel({
       {data && tab === "providers" && (
         <ProvidersPanel
           providers={data.providers}
-          onSaved={(providers) => setData((current) => (current ? { ...current, providers } : current))}
+          onSaved={(providers) => {
+            // New/removed providers change the catalog — drop the client cache
+            // so the Models tab refetches instead of serving the old list.
+            invalidateModelSelectCache();
+            setData((current) => (current ? { ...current, providers } : current));
+          }}
         />
       )}
 

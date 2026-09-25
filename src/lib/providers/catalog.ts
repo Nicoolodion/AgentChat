@@ -6,16 +6,21 @@
  *  - everything else (NanoGPT detailed, CommandCode, generic OpenAI-ish):
  *    plain { data: [{ id, ... }] } rows normalized generically
  *
- * The combined catalog feeds the model picker (/api/models, uncached per
- * request so search filtering is live) and the capability lookups below
- * (60s TTL cache, shared with the agent orchestrator's hot loop).
+ * The combined catalog feeds the model picker (/api/models) and the capability
+ * lookups below. It is cached for a short TTL keyed to the provider snapshot,
+ * so repeated/filtered searches do not refetch every provider on every call;
+ * a provider-config change invalidates the cache immediately.
  */
 import type { ModelInfo, ReasoningEffort } from "@/lib/chat-types";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
+import { filterModelsByQuery } from "@/lib/model-search";
 
 import { getProvidersSnapshot, reloadProviders } from "./config";
 import { normalizeDefaultModel } from "./registry";
 import type { ResolvedProvider } from "./types";
+
+/** Hard cap on a single provider's /models request so one hung endpoint cannot stall the picker. */
+const PROVIDER_FETCH_TIMEOUT_MS = 15_000;
 
 // ── Row shapes ───────────────────────────────────────────────────────────────
 
@@ -130,14 +135,6 @@ function normalizeNeuralwattRow(row: NeuralwattModelRow, provider: ResolvedProvi
   };
 }
 
-function matchesSearch(m: ModelInfo, search: string): boolean {
-  return (
-    m.id.toLowerCase().includes(search) ||
-    m.displayName.toLowerCase().includes(search) ||
-    (m.provider ?? "").toLowerCase().includes(search)
-  );
-}
-
 // ── Fetching ─────────────────────────────────────────────────────────────────
 
 /** Fetch one provider's /models list, normalized to ModelInfo. */
@@ -158,6 +155,7 @@ export async function fetchProviderModels(
       ...(provider.config.headers ?? {}),
     },
     cache: "no-store",
+    signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -174,19 +172,14 @@ export async function fetchProviderModels(
         .filter((m) => !m.deprecated)
     : rows.map((row) => normalizeGenericRow(row as OpenAIModelRow, provider));
 
-  return search ? models.filter((m) => matchesSearch(m, search)) : models;
+  return filterModelsByQuery(models, search);
 }
 
 /**
- * Fetch every active provider's catalog in parallel, dedupe by id and return
- * the combined list. When nothing is fetchable, surface the configured
- * DEFAULT_MODEL (normalized to its provider prefix) so the picker and the
- * frontend's "first model" fallback stay meaningful.
+ * Fetch every active provider's catalog in parallel and dedupe by id. No
+ * caching — callers go through fetchModelCatalog() for the cached list.
  */
-export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
-  await reloadProviders();
-  await reloadAppSettings();
-  const search = (filter ?? "").trim().toLowerCase();
+async function fetchCombinedCatalogUncached(): Promise<ModelInfo[]> {
   const providers = getProvidersSnapshot().filter((p) => p.active);
 
   const lists = await Promise.all(
@@ -199,35 +192,69 @@ export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
       if (!byId.has(m.id)) byId.set(m.id, m);
     }
   }
-  const models = [...byId.values()];
-  if (models.length > 0) return models;
+  return [...byId.values()];
+}
 
-  const placeholder = normalizeDefaultModel(getAppSettings().models.default);
-  if (search && !placeholder.toLowerCase().includes(search)) return [];
-  return [{ id: placeholder, name: placeholder, displayName: placeholder }];
+/**
+ * Combined catalog for the model picker, optionally filtered. Served from the
+ * short-TTL cache (see fetchModelCatalog) so searches — including one request
+ * per keystroke — never refetch every provider. When nothing is fetchable,
+ * surface the configured default model (normalized to its provider prefix) so
+ * the picker and the frontend's "first model" fallback stay meaningful.
+ */
+export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
+  await reloadProviders();
+  await reloadAppSettings();
+
+  const catalog = await fetchModelCatalog();
+  if (catalog.length === 0) {
+    const placeholder = normalizeDefaultModel(getAppSettings().models.default);
+    if (filterModelsByQuery([{ id: placeholder, displayName: placeholder }], filter ?? "").length === 0) {
+      return [];
+    }
+    return [{ id: placeholder, name: placeholder, displayName: placeholder }];
+  }
+
+  return filterModelsByQuery(catalog, filter ?? "");
 }
 
 // ── Combined catalog cache (server-side, short TTL) ──────────────────────────
 
-let catalogCache: { ts: number; models: ModelInfo[] } | null = null;
+let catalogCache: {
+  ts: number;
+  models: ModelInfo[];
+  /**
+   * Provider snapshot the list was built from. reloadProviders() swaps the
+   * array reference whenever the config file changes, so a provider edit
+   * invalidates the cache immediately instead of waiting out the TTL.
+   */
+  providersRef: ResolvedProvider[];
+} | null = null;
 const CATALOG_TTL_MS = 60_000;
 
-/** Cached combined catalog — used by the capability lookups below. */
+/** Cached combined catalog — used by /api/models and the capability lookups. */
 export async function fetchModelCatalog(): Promise<ModelInfo[]> {
   await reloadProviders();
+  const providersRef = getProvidersSnapshot();
   const now = Date.now();
-  if (catalogCache && now - catalogCache.ts < CATALOG_TTL_MS) {
+  if (
+    catalogCache &&
+    catalogCache.providersRef === providersRef &&
+    now - catalogCache.ts < CATALOG_TTL_MS
+  ) {
     return catalogCache.models;
   }
 
-  const models = await fetchAllModels();
+  const models = await fetchCombinedCatalogUncached();
   // Only cache non-empty results; an all-providers-down blip keeps serving
-  // the stale list instead of wiping capability metadata.
+  // the stale list instead of wiping capability metadata. Re-binding it to the
+  // current snapshot keeps that behavior from refetching on every call.
   if (models.length > 0) {
-    catalogCache = { ts: now, models };
+    catalogCache = { ts: now, models, providersRef };
     return models;
   }
   if (catalogCache) {
+    catalogCache = { ...catalogCache, providersRef };
     return catalogCache.models;
   }
   return models;
