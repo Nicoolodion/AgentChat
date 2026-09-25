@@ -10,26 +10,45 @@ Production images are built by GitHub Actions and published to GHCR; the
 production `docker-compose.yml` references prebuilt images only (no `build:`
 keys). When changing container-related files, keep this in sync:
 
-- `Dockerfile` (app), `docker-sandbox/Dockerfile` (sandbox), `deploy/Dockerfile`
-  (webhook receiver) are the build inputs. CI builds all three for `linux/amd64`
-  and tags `latest` plus the commit SHA.
-- Image names: `ghcr.io/nicoolodion/agentchat`, `…-agent`, `…-webhook`. If you
-  rename a service/image, update `.github/workflows/build-and-deploy.yml` AND
-  the `image:` fields in `docker-compose.yml` together.
+- Build inputs: `Dockerfile` (app), `docker-sandbox/Dockerfile.base` (sandbox
+  base: apt/pip/Playwright/.NET installs + baked OCR/Whisper model caches + the
+  LFS PP-OCRv6 safetensors), `docker-sandbox/Dockerfile` (thin sandbox: `FROM`
+  the base, then `app/lib` + `app/scripts` + entrypoint), `deploy/Dockerfile`
+  (webhook receiver). CI builds `linux/amd64` and tags `latest` plus the commit
+  SHA.
+- Image names: `ghcr.io/nicoolodion/agentchat`, `…-agent`, `…-agent-base`
+  (sandbox dependency), `…-webhook`. If you rename a service/image, update
+  `.github/workflows/build-and-deploy.yml` AND the `image:` fields in
+  `docker-compose.yml` together.
+- CI only builds what changed (job `changes`): `app` = anything outside
+  `docker-sandbox/` + `deploy/` + `.github/`; `sandbox-base` =
+  `docker-sandbox/Dockerfile.base` or `docker-sandbox/app/models/**`; `sandbox` =
+  `docker-sandbox/**` (and always when the base was rebuilt, so the new base
+  ships); `webhook` = `deploy/**`. `workflow_dispatch` has a `force_build_all`
+  input. Keep those path prefixes in sync when adding sandbox inputs.
+- Cache: per-image `type=gha` scopes for app/sandbox/webhook; the multi-GB base
+  uses a GHCR registry cache (`…-agent-base:buildcache`, no 10 GB/repo cap —
+  sharing one GHA cache is what made the base rebuild cold every run).
+  `provenance: false` everywhere so an unchanged rebuild stays digest-stable
+  (deploy.sh depends on that to detect "no update").
 - Do NOT re-add `build:` to `docker-compose.yml` for production. Local
   building is still available via dev compose files / `npm run dev`.
 - The deploy step is a POST to the `deploy-webhook` container through the user's
-  reverse proxy (no inbound SSH). `deploy/deploy.sh` updates app + sandbox ONLY
-  (never itself — avoids killing its own HTTP response). Webhook image updates
-  are manual:
+  reverse proxy (no inbound SSH). `deploy/deploy.sh` runs
+  `docker compose up -d --no-deps app agent-sandbox`, so compose pulls per
+  `pull_policy: always` and recreates ONLY services whose image or compose config
+  actually changed (an app-only commit no longer re-pulls/restarts the sandbox
+  and its running agent sessions). It health-checks only recreated services and
+  rolls back by re-tagging the previous image. It never recreates itself — that
+  would kill its own HTTP response. Webhook image updates are manual:
     docker compose --profile full pull deploy-webhook
     docker compose --profile full up -d --no-deps --force-recreate deploy-webhook
 - `.env` is gitignored and never overwritten by deploys; env changes are still
   applied by hand on the host. `HOST_DEPLOY_PATH` and `WEBHOOK_SECRET` must be
   set in `.env` (matched by the `WEBHOOK_SECRET` GitHub secret).
 
-Workflow: `.github/workflows/build-and-deploy.yml` (build -> push -> POST to
-webhook on push to `master` or manual dispatch).
+Workflow: `.github/workflows/build-and-deploy.yml` (change detection -> build +
+push what changed -> POST to webhook on push to `master` or manual dispatch).
 
 ## Mobile Task Launcher / Email-reply (new)
 

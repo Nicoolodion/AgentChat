@@ -1,18 +1,35 @@
 name: Build, publish and deploy
 
-# Builds the app + agent-sandbox + deploy-webhook images, pushes them to GHCR,
+# Builds only the images whose inputs actually changed, pushes them to GHCR,
 # then POSTs to the deploy-webhook receiver to roll the stack on Unraid. After
 # this is set up, `git push` (or the "Run workflow" button) fully deploys — no
 # manual SSH/git-pull/web-UI steps required.
+#
+# Change detection (job `changes`; a push that touches only ignored paths, e.g.
+# markdown, does not start the workflow at all):
+#   app           any file outside docker-sandbox/ and deploy/ (and .github/)
+#   sandbox-base  docker-sandbox/Dockerfile.base or docker-sandbox/app/models/**
+#   sandbox       docker-sandbox server code, or whenever the base was rebuilt
+#   webhook       deploy/**
+#
+# `workflow_dispatch` accepts `force_build_all: true` to ignore change detection
+# and rebuild + redeploy everything (the old "Run workflow" behaviour).
+#
+# Cache strategy: the small app/sandbox/webhook images use per-image `type=gha`
+# scopes (unique scopes are required — the matrix used to share one cache and
+# thrash the 10 GB/repo GHA limit). The multi-GB sandbox BASE uses a GHCR
+# registry cache, which has no such limit. `provenance: false` keeps a rebuild
+# with unchanged inputs digest-stable, so the host can skip recreating it.
 #
 # Required GitHub repository secrets (Settings -> Secrets and variables -> Actions):
 #   WEBHOOK_URL        e.g. https://deploy.nicoolodion.com/deploy
 #   WEBHOOK_SECRET     random string (same value as WEBHOOK_SECRET on Unraid)
 #
 # The packages are published to:
-#   ghcr.io/nicoolodion/agentchat           (app)
-#   ghcr.io/nicoolodion/agentchat-agent      (sandbox)
-#   ghcr.io/nicoolodion/agentchat-webhook    (deploy receiver)
+#   ghcr.io/nicoolodion/agentchat              (app)
+#   ghcr.io/nicoolodion/agentchat-agent        (sandbox)
+#   ghcr.io/nicoolodion/agentchat-agent-base   (sandbox base dependency)
+#   ghcr.io/nicoolodion/agentchat-webhook      (deploy receiver)
 
 on:
   push:
@@ -20,7 +37,12 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force_build_all:
+        description: Rebuild and redeploy every image even if its inputs did not change
+        type: boolean
+        default: false
 
 # Cancel any in-progress run for the same branch when a new commit lands.
 # The newer run will build + deploy the latest commit, so the superseded one
@@ -32,41 +54,117 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # Parsed groups; image names live inline in the matrix below so GHCR's
-  # lowercase requirement is visible next to each build definition.
+  APP_IMAGE: ghcr.io/nicoolodion/agentchat
+  SANDBOX_IMAGE: ghcr.io/nicoolodion/agentchat-agent
+  SANDBOX_BASE_IMAGE: ghcr.io/nicoolodion/agentchat-agent-base
+  WEBHOOK_IMAGE: ghcr.io/nicoolodion/agentchat-webhook
 
 jobs:
-  build:
-    name: Build & push ${{ matrix.image }}
+  # ── Change detection ────────────────────────────────────────────────────────
+  changes:
+    name: Detect changed inputs
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # context is the build root; the Dockerfile is resolved as
-          # {context}/Dockerfile for each (docker-sandbox has its own Dockerfile).
-          - image: app
-            context: .
-            target: ghcr.io/nicoolodion/agentchat
-          - image: sandbox
-            context: docker-sandbox
-            target: ghcr.io/nicoolodion/agentchat-agent
-          - image: webhook
-            context: deploy
-            target: ghcr.io/nicoolodion/agentchat-webhook
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+      sandbox_base: ${{ steps.filter.outputs.sandbox_base }}
+      sandbox: ${{ steps.filter.outputs.sandbox }}
+      webhook: ${{ steps.filter.outputs.webhook }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # The docker-sandbox image bakes in PP-OCRv6 safetensors weights that
-          # are tracked via Git LFS (.gitattributes → *.safetensors). Without
-          # this the COPY layer would ship LFS pointer files instead of the
-          # real model weights. Only the sandbox actually needs LFS objects,
-          # so skip the (slow) LFS fetch for the app + webhook images.
-          lfs: ${{ matrix.image == 'sandbox' }}
+          fetch-depth: 0
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          # String "true"/"false" (or "false" for non-dispatch events).
+          FORCE_ALL: ${{ github.event.inputs.force_build_all || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE_ALL}" = "true" ]; then
+            echo "force_build_all requested: treating every image as changed"
+            git ls-files > /tmp/changed.txt
+          else
+            base="${BEFORE}"
+            # No usable base (branch creation, force push, shallow clone) ->
+            # fall back to the previous commit; if there is none, treat every
+            # image as changed. Rebuilding too much is safe; too little is not.
+            if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ] \
+               || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              if git rev-parse --verify -q HEAD~1 >/dev/null; then
+                base="$(git rev-parse HEAD~1)"
+              else
+                base=""
+              fi
+            fi
+            if [ -z "${base}" ]; then
+              echo "no usable diff base: treating every image as changed"
+              git ls-files > /tmp/changed.txt
+            else
+              echo "changed files since ${base}:"
+              git diff --name-only "${base}" HEAD | tee /tmp/changed.txt
+            fi
+          fi
+
+          matches() { grep -Eq "$1" /tmp/changed.txt; }
+
+          # The app image is built from the repo root (context .) and only
+          # docker-sandbox/ and deploy/ + CI files are irrelevant to it. Any
+          # other file may change the app image, so build it.
+          if [ -n "$(grep -Ev '^(docker-sandbox/|deploy/|\.github/)' /tmp/changed.txt || true)" ]; then
+            app=true
+          else
+            app=false
+          fi
+
+          # The base image contains the apt/pip/Playwright installs and the baked
+          # OCR/Whisper model weights. It changes rarely.
+          if matches '^docker-sandbox/Dockerfile\.base$' || matches '^docker-sandbox/app/models/'; then
+            sandbox_base=true
+          else
+            sandbox_base=false
+          fi
+
+          # The thin sandbox image is rebuilt on sandbox code changes, and always
+          # when its base was rebuilt (so the new base actually ships).
+          if [ "$sandbox_base" = "true" ] \
+             || matches '^docker-sandbox/Dockerfile$' \
+             || matches '^docker-sandbox/entrypoint\.sh$' \
+             || matches '^docker-sandbox/supervisord\.conf$' \
+             || matches '^docker-sandbox/app/(lib|scripts)/'; then
+            sandbox=true
+          else
+            sandbox=false
+          fi
+
+          if matches '^deploy/'; then
+            webhook=true
+          else
+            webhook=false
+          fi
+
+          echo "app=${app} sandbox_base=${sandbox_base} sandbox=${sandbox} webhook=${webhook}"
+          {
+            echo "app=${app}"
+            echo "sandbox_base=${sandbox_base}"
+            echo "sandbox=${sandbox}"
+            echo "webhook=${webhook}"
+          } >> "$GITHUB_OUTPUT"
+
+  # ── App image ───────────────────────────────────────────────────────────────
+  build-app:
+    name: Build & push app
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -84,7 +182,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ matrix.target }}
+          images: ${{ env.APP_IMAGE }}
           tags: |
             type=raw,value=latest
             type=sha,format=short
@@ -92,16 +190,183 @@ jobs:
       - name: Build & push
         uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.context }}
+          context: .
+          file: Dockerfile
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No attestation manifest: keeps the digest identical when nothing
+          # changed, so the host can detect "no update" without guessing.
+          provenance: false
+          # Per-image scope: sharing one GHA cache across images evicts it.
+          cache-from: type=gha,scope=agentchat-app
+          cache-to: type=gha,scope=agentchat-app,mode=max
 
+  # ── Sandbox base image (heavy; rebuilt only when its inputs change) ──────────
+  build-sandbox-base:
+    name: Build & push sandbox base
+    needs: changes
+    if: needs.changes.outputs.sandbox_base == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The base image bakes in PP-OCRv6 safetensors weights tracked via
+          # Git LFS (.gitattributes -> *.safetensors). Without this the COPY
+          # layer would ship LFS pointer files instead of real model weights.
+          # Only the base needs LFS objects, so the other jobs skip the fetch.
+          lfs: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Short SHA tag
+        id: tag
+        run: echo "sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.SANDBOX_BASE_IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-sandbox
+          file: docker-sandbox/Dockerfile.base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          # Registry cache instead of GHA: this image's intermediate layers are
+          # far larger than the 10 GB/repo Actions cache budget, which is exactly
+          # why it used to be rebuilt (and re-pushed/re-pulled) cold every time.
+          cache-from: type=registry,ref=${{ env.SANDBOX_BASE_IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.SANDBOX_BASE_IMAGE }}:buildcache,mode=max
+
+  # ── Sandbox image (thin layer on top of the base) ────────────────────────────
+  build-sandbox:
+    name: Build & push sandbox
+    needs: [changes, build-sandbox-base]
+    if: needs.changes.outputs.sandbox == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.SANDBOX_IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-sandbox
+          file: docker-sandbox/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Pin to the base built in this run; when the base job was skipped the
+          # existing :latest base is the current one.
+          build-args: |
+            SANDBOX_BASE_IMAGE=${{ env.SANDBOX_BASE_IMAGE }}:${{ needs.build-sandbox-base.outputs.sha || 'latest' }}
+          provenance: false
+          cache-from: type=gha,scope=agentchat-agent
+          cache-to: type=gha,scope=agentchat-agent,mode=max
+
+  # ── Deploy webhook receiver image ───────────────────────────────────────────
+  # Published like the others, but never deployed automatically: deploy.sh does
+  # not recreate the receiver it runs inside (that would kill its own response).
+  # Update it on the host when deploy/ changes:
+  #   docker compose --profile full pull deploy-webhook
+  #   docker compose --profile full up -d --no-deps --force-recreate deploy-webhook
+  build-webhook:
+    name: Build & push deploy webhook
+    needs: changes
+    if: needs.changes.outputs.webhook == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.WEBHOOK_IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha,scope=agentchat-webhook
+          cache-to: type=gha,scope=agentchat-webhook,mode=max
+
+  # ── Quality gate (only meaningful for app changes) ──────────────────────────
   quality:
     name: Lint, typecheck & test
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -132,12 +397,20 @@ jobs:
       - name: Test
         run: npm test
 
+  # ── Deploy ──────────────────────────────────────────────────────────────────
   deploy:
     name: Trigger deploy webhook
     runs-on: ubuntu-latest
-    needs: [build, quality]
-    # Don't auto-deploy from dependabot/PR runs; only the real master branch.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [changes, quality, build-app, build-sandbox-base, build-sandbox, build-webhook]
+    # Run whenever nothing failed and the app or sandbox image may have changed;
+    # skipped builds (unchanged images) are fine. A run that only touched the
+    # webhook or CI config has nothing to deploy.
+    if: >-
+      always()
+      && !cancelled()
+      && !contains(needs.*.result, 'failure')
+      && (needs.changes.outputs.app == 'true' || needs.changes.outputs.sandbox == 'true')
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     steps:
       - name: Trigger deploy-webhook and (if supported) poll status
         env:

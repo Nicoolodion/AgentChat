@@ -21,5 +21,8 @@ prisma/dev.db-journal
 !.env.example
 tests
 docker-sandbox
+deploy
+android-app
+temp
 .bun
 bun.lock

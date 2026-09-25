@@ -68,12 +68,15 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 ## Production deploy (Docker)
 
-The repo ships with a multi-stage `Dockerfile` (app), a `docker-sandbox/Dockerfile`
-(sandbox), a `deploy/Dockerfile` (deploy webhook receiver), and
-`docker-compose.yml`. **Images are built by GitHub Actions and published to GHCR**
-— the host only pulls prebuilt images, so updates are fast and put no build load
-on Unraid. Deploys are triggered over HTTPS via the webhook receiver (no inbound
-SSH to your server).
+The repo ships with a multi-stage `Dockerfile` (app), a
+`docker-sandbox/Dockerfile.base` + `docker-sandbox/Dockerfile` pair (sandbox
+dependency image + thin sandbox layer), a `deploy/Dockerfile` (deploy webhook
+receiver), and `docker-compose.yml`. **Images are built by GitHub Actions and
+published to GHCR** — the host only pulls prebuilt images, so updates are fast
+and put no build load on Unraid. CI builds only the images whose inputs changed,
+and the deploy hook recreates only the services whose image actually changed.
+Deploys are triggered over HTTPS via the webhook receiver (no inbound SSH to
+your server).
 
 ### One-time setup on Unraid
 
