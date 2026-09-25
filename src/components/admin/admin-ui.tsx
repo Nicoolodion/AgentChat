@@ -169,6 +169,7 @@ export function ConfirmModal({
   children,
   confirmLabel,
   confirmDisabled,
+  confirmVariant = "danger",
   busy,
   onConfirm,
   onClose,
@@ -178,6 +179,7 @@ export function ConfirmModal({
   children: ReactNode;
   confirmLabel: string;
   confirmDisabled?: boolean;
+  confirmVariant?: ButtonVariant;
   busy?: boolean;
   onConfirm: () => void;
   onClose: () => void;
@@ -225,7 +227,7 @@ export function ConfirmModal({
           <AdminButton onClick={onClose} disabled={busy}>
             Cancel
           </AdminButton>
-          <AdminButton variant="danger" onClick={onConfirm} disabled={confirmDisabled || busy}>
+          <AdminButton variant={confirmVariant} onClick={onConfirm} disabled={confirmDisabled || busy}>
             {busy ? "Working…" : confirmLabel}
           </AdminButton>
         </footer>

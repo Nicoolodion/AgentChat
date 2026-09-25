@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw, Trash2, UserRound } from "lucide-react";
+import { Mail, RefreshCw, Trash2, UserRound } from "lucide-react";
 
 import { cn } from "@/lib/ui";
 
@@ -13,6 +13,7 @@ type AdminUserRow = {
   isSystem: boolean;
   isAdmin: boolean;
   createdAt: string;
+  email: { address: string; verified: boolean } | null;
   counts: { chats: number; agentSessions: number; mobileTasks: number; sessions: number };
 };
 
@@ -40,6 +41,11 @@ export function UsersPanel() {
   const [confirmInput, setConfirmInput] = useState("");
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const [emailTarget, setEmailTarget] = useState<AdminUserRow | null>(null);
+  const [emailInput, setEmailInput] = useState("");
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailError, setEmailError] = useState<string | null>(null);
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -107,11 +113,56 @@ export function UsersPanel() {
     deleteTarget !== null &&
     confirmInput.trim().toLowerCase() === deleteTarget.username.toLowerCase();
 
+  const openEmailModal = (user: AdminUserRow) => {
+    setEmailTarget(user);
+    setEmailInput(user.email?.address ?? "");
+    setEmailError(null);
+  };
+
+  const saveEmail = async () => {
+    if (!emailTarget) return;
+    setEmailSaving(true);
+    setEmailError(null);
+    try {
+      const data = await adminFetch<{ email: { address: string; verified: boolean } }>(
+        `/api/admin/users/${encodeURIComponent(emailTarget.id)}/email`,
+        { method: "PUT", body: JSON.stringify({ address: emailInput.trim() }) },
+      );
+      const target = emailTarget;
+      setUsers((current) => current.map((u) => (u.id === target.id ? { ...u, email: data.email } : u)));
+      setNotice(`Email ${data.email.address} assigned to “${target.username}”.`);
+      setEmailTarget(null);
+    } catch (err) {
+      setEmailError(err instanceof Error ? err.message : "Could not save email.");
+    } finally {
+      setEmailSaving(false);
+    }
+  };
+
+  const removeEmail = async () => {
+    if (!emailTarget) return;
+    setEmailSaving(true);
+    setEmailError(null);
+    try {
+      await adminFetch(`/api/admin/users/${encodeURIComponent(emailTarget.id)}/email`, {
+        method: "DELETE",
+      });
+      const target = emailTarget;
+      setUsers((current) => current.map((u) => (u.id === target.id ? { ...u, email: null } : u)));
+      setNotice(`Email removed from “${target.username}”.`);
+      setEmailTarget(null);
+    } catch (err) {
+      setEmailError(err instanceof Error ? err.message : "Could not remove email.");
+    } finally {
+      setEmailSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <AdminCard
         title="Users"
-        description="Newest first. Deletion removes the account, its chats, messages, workspaces, uploads, sessions, and tokens."
+        description="Newest first. Assign a verified email per account, or delete the account and all of its data."
         actions={
           <AdminButton onClick={() => void load(null)} disabled={loading}>
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} /> Refresh
@@ -139,12 +190,25 @@ export function UsersPanel() {
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-500">
                   <span>joined {formatDate(user.createdAt)}</span>
+                  <span className={cn("inline-flex items-center gap-1", user.email ? "text-slate-300" : "text-slate-600")}>
+                    <Mail className="h-3 w-3" />
+                    {user.email ? user.email.address : "no email"}
+                    {user.email && !user.email.verified && <span className="text-warn">unverified</span>}
+                  </span>
                   <span>{user.counts.chats} chats</span>
                   <span>{user.counts.agentSessions} agent sessions</span>
                   <span>{user.counts.mobileTasks} tasks</span>
                   <span>{user.counts.sessions} sessions</span>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => openEmailModal(user)}
+                title={`Assign email to ${user.username}`}
+                className="pressable inline-flex h-7 shrink-0 items-center gap-1 border border-line px-2 text-[11px] text-slate-500 transition hover:border-accent/50 hover:text-accent"
+              >
+                <Mail className="h-3.5 w-3.5" /> Email
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -242,6 +306,61 @@ export function UsersPanel() {
               className={adminInputClass}
             />
             {deleteError && <StatusLine tone="error">{deleteError}</StatusLine>}
+          </>
+        )}
+      </ConfirmModal>
+
+      <ConfirmModal
+        open={emailTarget !== null}
+        title="Assign email"
+        confirmLabel="Save email"
+        confirmVariant="primary"
+        confirmDisabled={emailSaving || emailInput.trim().length === 0}
+        busy={emailSaving}
+        onConfirm={() => void saveEmail()}
+        onClose={() => {
+          if (!emailSaving) {
+            setEmailTarget(null);
+            setEmailError(null);
+          }
+        }}
+      >
+        {emailTarget && (
+          <>
+            <p>
+              Only the admin can set this. Assigning an email to{" "}
+              <span className="font-mono text-slate-200">{emailTarget.username}</span> marks it
+              verified immediately, and the agent will use it as the default{" "}
+              <span className="font-mono text-slate-300">send_email</span> recipient.
+            </p>
+            <input
+              value={emailInput}
+              onChange={(event) => setEmailInput(event.target.value)}
+              placeholder="name@example.com"
+              type="email"
+              autoFocus
+              spellCheck={false}
+              className={adminInputClass}
+            />
+            {emailTarget.email && (
+              <p className="text-slate-500">
+                Current:{" "}
+                <span className="font-mono text-slate-300">{emailTarget.email.address}</span>{" "}
+                {emailTarget.email.verified ? "(verified)" : "(unverified)"}
+              </p>
+            )}
+            {emailTarget.email && (
+              <div>
+                <AdminButton
+                  variant="ghost"
+                  disabled={emailSaving}
+                  onClick={() => void removeEmail()}
+                >
+                  Remove email
+                </AdminButton>
+              </div>
+            )}
+            {emailError && <StatusLine tone="error">{emailError}</StatusLine>}
           </>
         )}
       </ConfirmModal>

@@ -20,6 +20,7 @@ export type AdminUserRow = {
   isSystem: boolean;
   isAdmin: boolean;
   createdAt: string;
+  email: { address: string; verified: boolean } | null;
   counts: {
     chats: number;
     agentSessions: number;
@@ -58,6 +59,7 @@ export async function listAdminUsers(
         username: true,
         isSystem: true,
         createdAt: true,
+        emails: { take: 1, select: { address: true, verifiedAt: true } },
         _count: {
           select: { chats: true, agentSessions: true, mobileTasks: true, sessions: true },
         },
@@ -77,6 +79,9 @@ export async function listAdminUsers(
       isSystem: row.isSystem,
       isAdmin: admin !== null && row.username.toLowerCase() === admin,
       createdAt: row.createdAt.toISOString(),
+      email: row.emails[0]
+        ? { address: row.emails[0].address, verified: row.emails[0].verifiedAt !== null }
+        : null,
       counts: {
         chats: row._count.chats,
         agentSessions: row._count.agentSessions,
@@ -148,4 +153,55 @@ export async function deleteUserAccount(targetId: string): Promise<DeleteUserRes
   await prisma.user.delete({ where: { id: targetId } });
 
   return { ok: true, deletedChats: chats.length, deletedWorkspaces };
+}
+
+export type SetUserEmailResult =
+  | { ok: true; address: string }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Admin-only: assign (or replace) a user's email address and mark it verified
+ * immediately. The admin is authoritative, so no verification round-trip is
+ * sent — the row is trusted as soon as it is saved. `UserEmail.address` is
+ * globally unique, so an address already linked to a different account is
+ * refused rather than silently moved.
+ */
+export async function setUserEmail(targetId: string, address: string): Promise<SetUserEmailResult> {
+  const normalized = address.trim().toLowerCase();
+
+  const user = await prisma.user.findUnique({ where: { id: targetId }, select: { id: true } });
+  if (!user) return { ok: false, status: 404, error: "User not found." };
+
+  const owner = await prisma.userEmail.findUnique({
+    where: { address: normalized },
+    select: { userId: true },
+  });
+  if (owner && owner.userId !== targetId) {
+    return { ok: false, status: 409, error: "That email address is already linked to another account." };
+  }
+
+  try {
+    await prisma.userEmail.upsert({
+      where: { userId: targetId },
+      create: { userId: targetId, address: normalized, verifiedAt: new Date() },
+      update: { address: normalized, verifiedAt: new Date(), verifyToken: null },
+    });
+  } catch {
+    // Unique-constraint race: another row claimed the address between the
+    // check above and the write.
+    return { ok: false, status: 409, error: "That email address is already linked to another account." };
+  }
+
+  return { ok: true, address: normalized };
+}
+
+/** Admin-only: unlink a user's email address, if any. */
+export async function clearUserEmail(
+  targetId: string,
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const user = await prisma.user.findUnique({ where: { id: targetId }, select: { id: true } });
+  if (!user) return { ok: false, status: 404, error: "User not found." };
+
+  await prisma.userEmail.deleteMany({ where: { userId: targetId } });
+  return { ok: true };
 }
