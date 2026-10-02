@@ -13,6 +13,7 @@ import mimetypes
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -44,6 +45,8 @@ from isolation import (
 )
 import ocr as ocr_engine
 import audio as audio_engine
+import file_tools
+import shell_session
 
 # Configure logging
 logging.basicConfig(
@@ -66,6 +69,19 @@ MAX_OUTPUT_SIZE = 10 * 1024 * 1024  # 10MB
 # the app's sandbox client must send `Authorization: Bearer <token>` to work.
 SANDBOX_AUTH_TOKEN = os.environ.get("SANDBOX_AUTH_TOKEN", "")
 
+# ── Persistent-shell session state ───────────────────────────────────────────
+# A "shell session" is an on-disk record (cwd + changed env vars), NOT a live
+# process: the API runs under gunicorn sync workers with no session affinity, so
+# a resident shell could not be reached reliably from the next request. State is
+# root-owned under /workspace/.shell_sessions and is swept after the idle TTL,
+# so nothing runs (and nothing lingers) indefinitely.
+SHELL_STATE_DIR = WORKSPACE_ROOT / ".shell_sessions"
+SHELL_SESSION_TTL_SECONDS = int(
+    os.environ.get("SANDBOX_SHELL_SESSION_TTL_SECONDS", "1800")
+)
+# Cap on retained session records; oldest are evicted beyond this.
+SHELL_SESSION_MAX = int(os.environ.get("SANDBOX_SHELL_SESSION_MAX", "200"))
+
 # Per-session UID isolation (see isolation.py). The server runs as root and
 # chowns each session directory to a dedicated uid (mode 0700). User code runs
 # as that uid via a full privilege drop, so one session cannot touch another's
@@ -79,10 +95,16 @@ def _run_as_alloc(
     cwd: str,
     timeout: int,
     on_chunk: Optional[Callable[[str, str], None]] = None,
+    kill_group_on_exit: bool = False,
 ) -> dict:
     """Run ``argv`` as the session's dedicated uid with a process-group timeout.
 
     Returns ``{stdout, stderr, exit_code, timed_out, error}``.
+
+    ``kill_group_on_exit`` makes the whole process group get SIGKILLed after a
+    normal completion too. The persistent-shell route uses it so a command that
+    spawned a background job (``foo &``) cannot leave a process running past the
+    call — the session model is state-on-disk, not a resident daemon.
     """
     proc = subprocess.Popen(
         argv,
@@ -95,6 +117,12 @@ def _run_as_alloc(
         start_new_session=True,
         preexec_fn=drop_to_session(session_id),
     )
+    # Capture the group id while the leader is still alive; after proc.wait()
+    # getpgid would fail (ESRCH) because the leader has been reaped.
+    try:
+        _pgid: Optional[int] = os.getpgid(proc.pid)
+    except OSError:
+        _pgid = None
 
     out_q: "queue.Queue[tuple[str, str]]" = queue.Queue()
 
@@ -191,6 +219,14 @@ def _run_as_alloc(
                 pass
     t_out.join(timeout=2)
     t_err.join(timeout=2)
+
+    # Optional: reap any background children the command left in its group.
+    if kill_group_on_exit and _pgid is not None:
+        try:
+            os.killpg(_pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
     return {
         "stdout": "".join(stdout_buf)[-MAX_OUTPUT_SIZE:],
         "stderr": "".join(stderr_buf)[-MAX_OUTPUT_SIZE:],
@@ -770,6 +806,266 @@ def exec_shell() -> Response:
         })
 
 
+# ── Persistent shell session (state on disk, no resident process) ─────────────
+# See shell_session.py for the design rationale. Each call:
+#   1. loads the session's cwd + persisted env (if not expired),
+#   2. runs the command in a fresh /bin/sh with that state restored,
+#   3. captures the resulting cwd + env and writes the state back,
+#   4. kills any background children so nothing lingers.
+# Idle state is swept by a daemon thread after SHELL_SESSION_TTL_SECONDS.
+
+
+def _shell_state_file(session_id: str) -> Path:
+    return SHELL_STATE_DIR / f"{session_id}.json"
+
+
+def _delete_shell_state(session_id: str) -> None:
+    try:
+        os.remove(_shell_state_file(session_id))
+    except OSError:
+        pass
+
+
+def _write_shell_state(session_id: str, state: dict) -> None:
+    SHELL_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(SHELL_STATE_DIR, 0o700)
+    except OSError:
+        pass
+    path = _shell_state_file(session_id)
+    shell_session.save_state_atomic(str(path), state)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+_shell_reaper_started = False
+_shell_reaper_lock = threading.Lock()
+
+
+def _shell_reaper_loop() -> None:
+    """Sweep expired session state + stray /tmp capture files. Daemon thread.
+
+    The reaper only touches root-owned `.shell_sessions` and `/tmp` (never a
+    session workspace), and on Linux credentials are per-thread, so it does not
+    interfere with the main thread's `as_session_uid` bracketing for file ops.
+    """
+    while True:
+        try:
+            now = time.time()
+            if SHELL_STATE_DIR.is_dir():
+                entries: list[tuple[float, Path]] = []
+                for p in SHELL_STATE_DIR.glob("*.json"):
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if shell_session.is_expired(str(p), SHELL_SESSION_TTL_SECONDS, now=now):
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        entries.append((st.st_mtime, p))
+                if SHELL_SESSION_MAX > 0 and len(entries) > SHELL_SESSION_MAX:
+                    entries.sort(key=lambda t: t[0])
+                    for _, p in entries[: len(entries) - SHELL_SESSION_MAX]:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+            # Outstanding cwd/env capture files (server should have removed
+            # them; clean up after a crash).
+            try:
+                for p in Path("/tmp").glob(".sb_shell_*"):
+                    try:
+                        if now - p.stat().st_mtime > 3600:
+                            p.unlink()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+def _ensure_shell_reaper() -> None:
+    global _shell_reaper_started
+    if _shell_reaper_started:
+        return
+    with _shell_reaper_lock:
+        if _shell_reaper_started:
+            return
+        t = threading.Thread(
+            target=_shell_reaper_loop, daemon=True, name="shell-session-reaper"
+        )
+        t.start()
+        _shell_reaper_started = True
+
+
+@app.route("/shell/session", methods=["POST"])
+def shell_session_exec() -> Response:
+    """Run a command in a persistent per-session shell (cwd + exported env persist)."""
+    _ensure_shell_reaper()
+
+    data = request.get_json(force=True) or {}
+    session_id = data.get("session_id", "default")
+    command = data.get("command", "")
+    if not isinstance(command, str):
+        command = str(command)
+    do_close = bool(data.get("close", False))
+    do_reset = bool(data.get("reset", False))
+    timeout = int(data.get("timeout", DEFAULT_TIMEOUT))
+
+    if do_close:
+        _delete_shell_state(session_id)
+        return make_success({"closed": True, "session_id": session_id})
+
+    if do_reset:
+        _delete_shell_state(session_id)
+
+    if not command:
+        if do_reset:
+            return make_success({
+                "reset": True,
+                "session_id": session_id,
+                "cwd": ".",
+                "env_keys": 0,
+            })
+        return make_error("Missing 'command' field", 400)
+
+    if is_shell_blacklisted(command):
+        return make_error("Command blocked by security policy", 403)
+    if shell_command_has_blocked_egress(command):
+        return make_error(
+            "Command targets a private/LAN address or uses an egress-bypass "
+            "flag (sandbox egress policy). Use web_fetch/web_download for "
+            "fetching external URLs.",
+            403,
+        )
+
+    session_workspace = ensure_session_dirs(session_id)
+
+    state = shell_session.load_state(
+        str(_shell_state_file(session_id)), SHELL_SESSION_TTL_SECONDS
+    ) or {}
+    persisted_env = state.get("env") if isinstance(state.get("env"), dict) else {}
+    persisted_cwd = state.get("cwd") if isinstance(state.get("cwd"), str) else "."
+    started_at = state.get("started_at") if isinstance(state.get("started_at"), (int, float)) else time.time()
+
+    # Resolve the persisted cwd inside the workspace; fall back to the root.
+    try:
+        if persisted_cwd in ("", ".", "/"):
+            cwd_path = session_workspace
+        else:
+            cwd_path = resolve_workspace_path(session_id, persisted_cwd)
+    except ValueError:
+        cwd_path = session_workspace
+    if not cwd_path.exists() or not cwd_path.is_dir():
+        cwd_path = session_workspace
+
+    base_env = _alloc_run_env(session_id, base=os.environ.copy())
+    base_env["WORKSPACE_DIR"] = str(session_workspace)
+    base_env["PATH"] = RESTRICTED_PATH + os.pathsep + base_env.get("PATH", "")
+
+    run_env = dict(base_env)
+    for k, v in persisted_env.items():
+        if isinstance(k, str) and isinstance(v, str):
+            run_env[k] = v
+
+    # Capture files live in /tmp (mode 1777): the dropped alloc uid can create
+    # them, and root can read them back. Unpredictable names avoid collisions.
+    token = uuid.uuid4().hex[:12]
+    cwd_file = f"/tmp/.sb_shell_cwd_{session_id}_{token}"
+    env_file = f"/tmp/.sb_shell_env_{session_id}_{token}"
+    wrapped = (
+        command
+        + "\n__sb_rc=$?\n"
+        + f"pwd > {shlex.quote(cwd_file)} 2>/dev/null\n"
+        + f"env -0 > {shlex.quote(env_file)} 2>/dev/null\n"
+        + "exit $__sb_rc\n"
+    )
+
+    logger.info(f"[shell/session] session={session_id} cmd={command[:80]}")
+    start = time.time()
+    try:
+        jr = _run_as_alloc(
+            session_id,
+            ["/bin/sh", "-c", wrapped],
+            run_env,
+            str(cwd_path),
+            min(timeout, MAX_EXECUTION_TIME),
+            kill_group_on_exit=True,
+        )
+    except Exception as e:
+        logger.exception("[shell/session] exec failed")
+        for f in (cwd_file, env_file):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        return make_error(f"Shell session error: {e}", 500)
+
+    duration_ms = int((time.time() - start) * 1000)
+
+    new_cwd = persisted_cwd
+    new_env = persisted_env
+    if not jr.get("timed_out"):
+        raw_cwd = ""
+        env_blob = b""
+        try:
+            with open(cwd_file, "r", encoding="utf-8", errors="replace") as f:
+                raw_cwd = f.read()
+        except OSError:
+            pass
+        try:
+            with open(env_file, "rb") as f:
+                env_blob = f.read()
+        except OSError:
+            pass
+        if raw_cwd:
+            new_cwd = shell_session.normalize_cwd(raw_cwd, str(session_workspace))
+        if env_blob:
+            captured = shell_session.parse_env_nul(env_blob)
+            new_env = shell_session.compute_env_delta(base_env, captured)
+
+    # Always remove the capture files (even on timeout).
+    for f in (cwd_file, env_file):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+    # Persist the (possibly unchanged) state so the idle TTL tracks last use.
+    try:
+        _write_shell_state(
+            session_id,
+            {
+                "session_id": session_id,
+                "cwd": new_cwd,
+                "env": new_env,
+                "started_at": started_at,
+                "updated_at": time.time(),
+            },
+        )
+    except OSError:
+        pass
+
+    return jsonify({
+        "stdout": jr["stdout"],
+        "stderr": jr["stderr"],
+        "exit_code": jr["exit_code"],
+        "error": jr.get("error"),
+        "duration_ms": duration_ms,
+        "cwd": "/" if new_cwd in ("", ".") else new_cwd,
+        "env_keys": len(new_env) if isinstance(new_env, dict) else 0,
+        "session_started_at": datetime.fromtimestamp(started_at).isoformat(),
+        "persisted": not jr.get("timed_out", False),
+    })
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # File Operations
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1023,6 +1319,235 @@ def file_info() -> Response:
         return make_error("Invalid path", 400)
     except Exception as e:
         return make_error(f"Info failed: {e}", 500)
+
+
+@app.route("/file/edit", methods=["POST"])
+def file_edit() -> Response:
+    """Exact-string replacement in a workspace file (atomic for multi-edits).
+
+    Body: ``{ session_id, path, old_string?, new_string?, replace_all?,
+    expected_replacements?, edits? }``. ``edits`` (array of the same fields)
+    applies several replacements all-or-nothing. Line endings are preserved.
+    """
+    data = request.get_json(force=True) or {}
+    session_id = data.get("session_id", "default")
+    file_path = data.get("path", "")
+
+    if not file_path:
+        return make_error("Missing 'path' field", 400)
+    if file_path.startswith("/app/skills") or file_path.startswith("skills/"):
+        return make_error(
+            "Editing files under /app/skills is not allowed (read-only mount).", 403
+        )
+
+    try:
+        edits = file_tools.build_edits_from_args(data)
+    except file_tools.EditError as e:
+        return make_error(str(e), e.status)
+
+    ensure_session_dirs(session_id)
+    _fix_alloc_ownership(session_id, file_path)
+    try:
+        with as_session_uid(session_id):
+            target = resolve_workspace_path(session_id, file_path)
+            if not target.exists():
+                return make_error(f"File not found: {file_path}", 404)
+            if target.is_dir():
+                return make_error("Path is a directory", 400)
+
+            with open(target, "rb") as fh:
+                head = fh.read(8192)
+            if file_tools.is_probably_binary(head):
+                return make_error(
+                    "Refusing to edit a binary file; use ipython for binary edits.", 400
+                )
+
+            # newline="" preserves CRLF exactly (no universal-newline rewrite).
+            with open(target, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                content = fh.read()
+
+            try:
+                new_content, total = file_tools.apply_edits(content, edits)
+            except file_tools.EditError as e:
+                return make_error(str(e), e.status)
+
+            if new_content == content:
+                return make_success({
+                    "path": file_path,
+                    "size": target.stat().st_size,
+                    "replacements": 0,
+                    "unchanged": True,
+                })
+
+            with open(target, "w", encoding="utf-8", newline="") as fh:
+                fh.write(new_content)
+
+            return make_success({
+                "path": file_path,
+                "size": target.stat().st_size,
+                "replacements": total,
+            })
+    except ValueError:
+        return make_error("Invalid path", 400)
+    except Exception as e:
+        return make_error(f"Edit failed: {e}", 500)
+
+
+# Directories that are never worth walking during a content search.
+_SEARCH_SKIP_DIRS = {".git", ".svn", "node_modules", "__pycache__", ".venv", "venv"}
+_MAX_SEARCH_FILES = 20000
+
+
+@app.route("/file/search", methods=["POST"])
+def file_search() -> Response:
+    """Regex/literal content search under the workspace (or read-only skills).
+
+    Body: ``{ session_id, pattern, path?, glob?, ignore_case?, fixed_string?,
+    context?, max_results?, max_file_bytes? }``. Returns matching lines with
+    file path, 1-based line/column, and optional context. Binary and oversized
+    files are skipped.
+    """
+    data = request.get_json(force=True) or {}
+    session_id = data.get("session_id", "default")
+    sub_path = (data.get("path") or "/").strip() or "/"
+    pattern = data.get("pattern")
+    glob = data.get("glob") or ""
+    ignore_case = bool(data.get("ignore_case", False))
+    fixed_string = bool(data.get("fixed_string", False))
+    try:
+        context = int(data.get("context", 0) or 0)
+    except (TypeError, ValueError):
+        context = 0
+    try:
+        max_results = int(data.get("max_results", 50) or 50)
+    except (TypeError, ValueError):
+        max_results = 50
+    try:
+        max_file_bytes = int(data.get("max_file_bytes", 2_000_000) or 2_000_000)
+    except (TypeError, ValueError):
+        max_file_bytes = 2_000_000
+
+    context = max(0, min(context, 5))
+    max_results = max(1, min(max_results, 500))
+    max_file_bytes = max(1024, min(max_file_bytes, 50 * 1024 * 1024))
+
+    try:
+        pat = file_tools.compile_search_pattern(
+            pattern, ignore_case=ignore_case, fixed_string=fixed_string
+        )
+    except file_tools.PatternError as e:
+        return make_error(f"Invalid pattern: {e}", 400)
+    try:
+        glob_re = file_tools.glob_to_regex(glob) if glob else None
+    except file_tools.PatternError as e:
+        return make_error(f"Invalid glob: {e}", 400)
+
+    is_skills = sub_path.startswith("/app/skills") or sub_path.startswith("skills/")
+
+    matches: list[dict[str, Any]] = []
+    files_searched = 0
+    files_skipped_binary = 0
+    files_skipped_large = 0
+    files_visited = 0
+    truncated = False
+    ctx = None
+    ctx_entered = False
+
+    try:
+        if is_skills:
+            rel = sub_path.removeprefix("/app/skills").removeprefix("skills").lstrip("/")
+            skills_root = SKILLS_ROOT.resolve()
+            root = (skills_root / rel).resolve() if rel else skills_root
+            # Containment: must be the skills root itself or strictly inside it.
+            if root != skills_root and not str(root).startswith(str(skills_root) + os.sep):
+                return make_error("Path traversal detected", 400)
+            display_base = str(skills_root)
+            if not root.exists():
+                return make_error("Path not found", 404)
+            search_root = root if root.is_dir() else root.parent
+            single_file = None if root.is_dir() else root
+        else:
+            ensure_session_dirs(session_id)
+            _fix_alloc_ownership(session_id, sub_path)
+            ctx = as_session_uid(session_id)
+            ctx.__enter__()
+            ctx_entered = True
+            try:
+                session_workspace = (WORKSPACE_ROOT / session_id).resolve()
+                root = resolve_workspace_path(session_id, sub_path)
+                if not root.exists():
+                    return make_error("Path not found", 404)
+                search_root = root if root.is_dir() else root.parent
+                single_file = None if root.is_dir() else root
+                display_base = str(session_workspace)
+            except ValueError:
+                return make_error("Invalid path", 400)
+
+        def _scan_file(fp: str) -> None:
+            nonlocal files_searched, files_skipped_binary, files_skipped_large, truncated
+            if truncated:
+                return
+            try:
+                if os.path.getsize(fp) > max_file_bytes:
+                    files_skipped_large += 1
+                    return
+                with open(fp, "rb") as fh:
+                    head = fh.read(8192)
+                if file_tools.is_probably_binary(head):
+                    files_skipped_binary += 1
+                    return
+                with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                return
+            files_searched += 1
+            for entry in file_tools.find_matches(text.splitlines(), pat, context=context):
+                entry["path"] = file_tools.display_path(
+                    fp, display_base, is_skills=is_skills
+                )
+                matches.append(entry)
+                if len(matches) >= max_results:
+                    truncated = True
+                    return
+
+        if single_file is not None:
+            _scan_file(str(single_file))
+        else:
+            for dirpath, dirnames, filenames in os.walk(search_root, followlinks=False):
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in _SEARCH_SKIP_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d))
+                )
+                for name in sorted(filenames):
+                    if truncated or files_visited >= _MAX_SEARCH_FILES:
+                        truncated = truncated or files_visited >= _MAX_SEARCH_FILES
+                        break
+                    fp = os.path.join(dirpath, name)
+                    if os.path.islink(fp):
+                        continue
+                    if glob_re is not None:
+                        rel_path = os.path.relpath(fp, search_root)
+                        if not file_tools.glob_matches(glob_re, rel_path):
+                            continue
+                    files_visited += 1
+                    _scan_file(fp)
+                if truncated:
+                    break
+    finally:
+        if ctx is not None and ctx_entered:
+            ctx.__exit__(None, None, None)
+
+    return make_success({
+        "matches": matches,
+        "count": len(matches),
+        "truncated": truncated,
+        "files_searched": files_searched,
+        "files_skipped_binary": files_skipped_binary,
+        "files_skipped_large": files_skipped_large,
+        "root": sub_path,
+    })
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

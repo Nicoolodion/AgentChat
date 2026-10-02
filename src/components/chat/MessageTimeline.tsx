@@ -532,10 +532,13 @@ function toolCallLabel(toolName: string, args?: Record<string, unknown>): string
   const singleArgTools: Record<string, string> = {
     file_read: "path",
     file_write: "path",
+    file_edit: "path",
+    search_files: "pattern",
     file_delete: "path",
     file_info: "path",
     file_move: "source",
     shell: "command",
+    shell_session: "command",
     pip_install: "package",
     web_search: "query",
     web_fetch: "url",

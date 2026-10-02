@@ -87,6 +87,9 @@ import {
   sandboxFileWrite,
   sandboxFileMove,
   sandboxFileInfo,
+  sandboxFileEdit,
+  sandboxFileSearch,
+  sandboxShellSession,
   sandboxHealthCheck,
 } from "./sandbox";
 
@@ -1715,6 +1718,54 @@ async function executeSandboxTool(
       const res = await sandboxFileInfo(sessionId, path);
       return { ok: true, result: res, stdout: `Info for ${path}: ${res.size} bytes, ${res.mime_type}` };
     }
+    case "file_edit": {
+      const path = String(args.path ?? "");
+      const rawEdits = Array.isArray(args.edits)
+        ? (args.edits as Array<Record<string, unknown>>)
+        : undefined;
+      const edits = rawEdits?.map((e) => ({
+        old_string: String(e.old_string ?? ""),
+        new_string: String(e.new_string ?? ""),
+        replace_all: e.replace_all === true,
+        expected_replacements:
+          typeof e.expected_replacements === "number"
+            ? e.expected_replacements
+            : undefined,
+      }));
+      const res = await sandboxFileEdit(sessionId, {
+        path,
+        old_string:
+          args.old_string === undefined ? undefined : String(args.old_string),
+        new_string:
+          args.new_string === undefined ? undefined : String(args.new_string),
+        replace_all: args.replace_all === true,
+        expected_replacements:
+          typeof args.expected_replacements === "number"
+            ? args.expected_replacements
+            : undefined,
+        edits,
+      });
+      const verb = res.unchanged ? "unchanged" : `${res.replacements} replacement(s)`;
+      return { ok: true, result: res, stdout: `Edited ${path}: ${verb}` };
+    }
+    case "search_files": {
+      const res = await sandboxFileSearch(sessionId, {
+        pattern: String(args.pattern ?? ""),
+        path: args.path === undefined ? undefined : String(args.path),
+        glob: args.glob === undefined ? undefined : String(args.glob),
+        ignore_case: args.ignore_case === true,
+        fixed_string: args.fixed_string === true,
+        context:
+          typeof args.context === "number" ? args.context : undefined,
+        max_results:
+          typeof args.max_results === "number" ? args.max_results : undefined,
+      });
+      return {
+        ok: true,
+        result: res,
+        stdout: `${res.count} match(es) in ${res.files_searched} file(s)${res.truncated ? " (results truncated)" : ""}`,
+      };
+    }
     
     // ── Code Execution Tools ────────────────────────────────────────────────
     case "ipython": {
@@ -1764,6 +1815,35 @@ async function executeSandboxTool(
         result: res,
         error: res.error ?? (res.exit_code !== 0 ? `Exit code ${res.exit_code}` : undefined),
         stdout: res.stdout || res.stderr,
+      };
+    }
+    case "shell_session": {
+      const command = args.command === undefined ? "" : String(args.command);
+      const reset = args.reset === true;
+      const close = args.close === true;
+      const timeout = Number(args.timeout ?? 30);
+      const res = await sandboxShellSession(
+        sessionId,
+        { command, reset, close, timeout },
+        signal,
+      );
+      if (close) {
+        return { ok: true, result: res, stdout: "Shell session state cleared." };
+      }
+      if (reset && !command) {
+        return { ok: true, result: res, stdout: "Shell session reset (fresh cwd + env)." };
+      }
+      const ok = res.exit_code === 0 && !res.error;
+      return {
+        ok,
+        result: res,
+        error:
+          res.error ??
+          (res.exit_code !== 0 ? `Exit code ${res.exit_code}` : undefined),
+        stdout:
+          res.stdout ||
+          res.stderr ||
+          `cwd=${res.cwd ?? "."} env_vars=${res.env_keys ?? 0}`,
       };
     }
     case "pip_install": {
@@ -3543,7 +3623,7 @@ async function scanForArtifacts(
   sendEvent: (event: AgentSseEvent) => void
 ): Promise<boolean> {
   // After file write or conversion tools, scan the output directory for new artifacts
-  if (!["file_write", "pdf_from_html", "docx_to_pdf", "ipython", "docx_create", "docx_build", "docx_template_fill", "xlsx_create", "pptx_render", "pptx_screenshot", "chart_create", "libreoffice_convert", "shell", "web_download"].includes(toolName)) return false;
+  if (!["file_write", "file_edit", "pdf_from_html", "docx_to_pdf", "ipython", "docx_create", "docx_build", "docx_template_fill", "xlsx_create", "pptx_render", "pptx_screenshot", "chart_create", "libreoffice_convert", "shell", "shell_session", "web_download"].includes(toolName)) return false;
 
   try {
     // Walk output/ recursively so files downloaded/generated into

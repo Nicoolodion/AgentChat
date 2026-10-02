@@ -364,6 +364,56 @@ export async function sandboxExecShell(
   return res;
 }
 
+export type SandboxShellSessionResult = {
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  error: string | null;
+  duration_ms: number;
+  /** Workspace-relative cwd after the command ("/" for the workspace root). */
+  cwd?: string;
+  /** Number of persisted environment variables in the session. */
+  env_keys?: number;
+  session_started_at?: string;
+  /** False when the call timed out and state was not captured. */
+  persisted?: boolean;
+  closed?: boolean;
+  reset?: boolean;
+};
+
+/**
+ * Run a command in a persistent per-session shell. Working directory and
+ * exported environment variables (cd / export / source venv activation) are
+ * remembered across calls. State is stored on disk and expires after an idle
+ * TTL — no resident process. Pass `close: true` to discard the session, or
+ * `reset: true` to start from a clean shell.
+ */
+export async function sandboxShellSession(
+  sessionId: string,
+  params: {
+    command?: string;
+    reset?: boolean;
+    close?: boolean;
+    timeout?: number;
+  },
+  signal?: AbortSignal,
+): Promise<SandboxShellSessionResult> {
+  const timeout = params.timeout ?? 30;
+  const res = await sandboxFetch<SandboxShellSessionResult>("/shell/session", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: sessionId,
+      command: params.command ?? "",
+      reset: params.reset ?? false,
+      close: params.close ?? false,
+      timeout,
+    }),
+    timeout: (timeout + 10) * 1000,
+    signal,
+  });
+  return res;
+}
+
 // ── File operations ──────────────────────────────────────────────────────────
 
 export async function sandboxFileRead(
@@ -442,6 +492,87 @@ export async function sandboxFileInfo(
     method: "POST",
     body: JSON.stringify({ path: filePath, session_id: sessionId }),
   })) as { name: string; path: string; size: number; mime_type: string | null; modified_at: string; is_directory: boolean };
+  return res;
+}
+
+export type SandboxFileEdit = {
+  old_string: string;
+  new_string: string;
+  replace_all?: boolean;
+  expected_replacements?: number;
+};
+
+export type SandboxFileEditResult = {
+  path: string;
+  size: number;
+  replacements: number;
+  unchanged?: boolean;
+};
+
+/**
+ * Edit a workspace file by exact string replacement. Either pass a single
+ * old_string/new_string pair, or an `edits` array applied atomically
+ * (all-or-nothing). Preserves line endings.
+ */
+export async function sandboxFileEdit(
+  sessionId: string,
+  params: {
+    path: string;
+    old_string?: string;
+    new_string?: string;
+    replace_all?: boolean;
+    expected_replacements?: number;
+    edits?: SandboxFileEdit[];
+  }
+): Promise<SandboxFileEditResult> {
+  const res = (await sandboxFetch("/file/edit", {
+    method: "POST",
+    body: JSON.stringify({ session_id: sessionId, ...params }),
+    timeout: 60_000,
+  })) as SandboxFileEditResult;
+  return res;
+}
+
+export type SandboxSearchMatch = {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
+  context_before?: string[];
+  context_after?: string[];
+};
+
+export type SandboxFileSearchResult = {
+  matches: SandboxSearchMatch[];
+  count: number;
+  truncated: boolean;
+  files_searched: number;
+  files_skipped_binary?: number;
+  files_skipped_large?: number;
+  root?: string;
+};
+
+/**
+ * Search file contents recursively in the workspace (or the read-only
+ * /app/skills tree) with a regex (or literal `fixed_string`).
+ */
+export async function sandboxFileSearch(
+  sessionId: string,
+  params: {
+    pattern: string;
+    path?: string;
+    glob?: string;
+    ignore_case?: boolean;
+    fixed_string?: boolean;
+    context?: number;
+    max_results?: number;
+  }
+): Promise<SandboxFileSearchResult> {
+  const res = (await sandboxFetch("/file/search", {
+    method: "POST",
+    body: JSON.stringify({ session_id: sessionId, ...params }),
+    timeout: 120_000,
+  })) as SandboxFileSearchResult;
   return res;
 }
 

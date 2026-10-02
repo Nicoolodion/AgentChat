@@ -94,6 +94,60 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
+      name: "file_edit",
+      description:
+        "Edit an existing workspace file by EXACT string replacement, preserving everything else. Prefer this over file_write for changes to existing files: it does not rewrite the whole file and cannot silently truncate content you did not mention. old_string must match the file exactly, including whitespace/indentation. If old_string occurs more than once, either add surrounding context to make it unique or set replace_all=true. Line endings (LF/CRLF) are preserved. Provide either a single old_string/new_string pair, or an `edits` array to apply several replacements atomically (all-or-nothing: nothing is written unless every edit applies).",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative path of the file to edit" },
+          old_string: { type: "string", description: "Exact text to replace (single-edit form). Must be unique unless replace_all=true." },
+          new_string: { type: "string", description: "Replacement text (single-edit form)." },
+          replace_all: { type: "boolean", default: false, description: "Replace every occurrence of old_string instead of requiring a unique match." },
+          expected_replacements: { type: "number", description: "Optional safety check: fail if the number of matches differs from this." },
+          edits: {
+            type: "array",
+            description: "Multi-edit form: apply all edits atomically. Use instead of old_string/new_string. Each item has the same fields.",
+            items: {
+              type: "object",
+              properties: {
+                old_string: { type: "string" },
+                new_string: { type: "string" },
+                replace_all: { type: "boolean", default: false },
+                expected_replacements: { type: "number" },
+              },
+              required: ["old_string", "new_string"],
+            },
+          },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_files",
+      description:
+        "Search file CONTENTS recursively in the workspace using a regular expression (or a literal string with fixed_string=true). Returns matching lines with their file path, 1-based line and column, and optional surrounding context. Use this instead of shell grep/find: it is workspace-scoped and path-safe, skips binary and oversized files, and also works on the read-only /app/skills tree. Narrow with `glob` (e.g. '*.ts', 'src/**/*.py').",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Regular expression to search for (literal text if fixed_string=true)." },
+          path: { type: "string", default: "/", description: "Directory or file to search, relative to the workspace (or /app/skills/...). Defaults to the whole workspace." },
+          glob: { type: "string", description: "Optional filename/relative-path glob filter, e.g. '*.py' or 'src/**/*.ts'." },
+          ignore_case: { type: "boolean", default: false, description: "Case-insensitive matching." },
+          fixed_string: { type: "boolean", default: false, description: "Treat `pattern` as literal text instead of a regex." },
+          context: { type: "number", default: 0, description: "Lines of context to include before/after each match (0-5)." },
+          max_results: { type: "number", default: 50, description: "Maximum matches to return (1-500)." },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "ipython",
       description: "Execute Python code with persistent session state. Variables you define (including dataframes, numpy arrays, fitted sklearn models) survive across calls within the same session; packages installed via pip_install also persist. Pre-installed: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow.",
       parameters: {
@@ -110,7 +164,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "shell",
-      description: "Execute a shell command in the workspace.",
+      description: "Execute a shell command in the workspace. Each call starts fresh (cwd/environment do NOT carry over). Use shell_session instead when a later command must remember an earlier `cd`, `export`, or `source venv/bin/activate`.",
       parameters: {
         type: "object",
         properties: {
@@ -119,6 +173,24 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
           timeout: { type: "number", default: 30 },
         },
         required: ["command"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell_session",
+      description:
+        "Run shell commands in a PERSISTENT per-session shell: the working directory and the environment variables you change (cd, export, source venv/bin/activate) are remembered by later shell_session calls in the same session. Use this instead of shell whenever a subsequent command depends on an earlier cd/export. State is stored on disk (there is NO long-running process) and is discarded automatically after ~30 minutes idle, or immediately with close=true. Note: non-exported shell variables, aliases, shell functions and background jobs do NOT persist between calls. Same security policy as shell (blacklist + egress restrictions).",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command to run in the persistent session." },
+          reset: { type: "boolean", default: false, description: "Discard any existing session state first and start from a fresh cwd + environment." },
+          close: { type: "boolean", default: false, description: "Discard the session state and return without running a command." },
+          timeout: { type: "number", default: 30, description: "Max execution time in seconds (max 300)." },
+        },
+        required: [],
       },
     },
   },
@@ -711,15 +783,18 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 ## Available Tools
 ### File I/O
 - file_read(path, encoding?) — read a file
-- file_write(path, content, encoding?) — write a file
+- file_write(path, content, encoding?) — write a whole file (creates/overwrites)
+- file_edit(path, old_string?, new_string?, replace_all?, expected_replacements?, edits?) — edit an existing file by EXACT string replacement. PREFER this over file_write for changes: old_string must match exactly (whitespace included); if it matches more than once add context or pass replace_all=true; the edits array applies several replacements atomically. Preserves line endings.
 - file_list(path?) — list directory contents
+- search_files(pattern, path?, glob?, ignore_case?, fixed_string?, context?, max_results?) — recursive regex content search across the workspace (or /app/skills). Returns path+line+column+optional context. Use this instead of shell grep/find.
 - file_delete(path) — delete a file
 - file_move(source, destination) — move/rename a file
 - file_info(path) — get file metadata
 
 ### Code Execution
 - ipython(code, timeout?) — execute Python with persistent session state. Variables (dataframes, numpy arrays, fitted sklearn models, etc.) and pip-installed packages survive across calls in the same session. Output is streamed live. Pre-installed stack: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow.
-- shell(command, working_dir?, timeout?) — run shell commands
+- shell(command, working_dir?, timeout?) — run a one-shot shell command (fresh cwd + env each call)
+- shell_session(command, reset?, close?, timeout?) — run commands in a persistent per-session shell where cwd and exported env persist across calls (use after a cd/export/venv activation). No resident process: state is on disk and expires after ~30 min idle; close=true clears it. Aliases/functions/background jobs do not persist.
 - pip_install(package) — install a Python package
 
 ### Document Generation
