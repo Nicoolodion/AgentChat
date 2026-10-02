@@ -45,7 +45,10 @@ export type AppSettings = {
 };
 
 export const BUILTIN_APP_SETTINGS: AppSettings = {
-  registrationEnabled: true,
+  // Fail closed: a fresh deploy must not accept public signups until an admin
+  // explicitly enables them (legacy REGISTRATION_ENABLED and settings.json
+  // overrides are still honored when set).
+  registrationEnabled: false,
   models: {
     default: "moonshotai/kimi-k2.6:thinking",
     title: "Qwen/Qwen3.6-35B-A3B",
