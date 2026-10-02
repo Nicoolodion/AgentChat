@@ -37,13 +37,13 @@ export async function POST(request: Request) {
 
     const uploaded = [];
     for (const file of files) {
-      const bytes = Buffer.from(await file.arrayBuffer());
-      if (bytes.length > attachmentLimits.maxFileSizeBytes) {
+      if (file.size > attachmentLimits.maxFileSizeBytes) {
         return NextResponse.json(
           { error: `File ${file.name} exceeds ${Math.round(attachmentLimits.maxFileSizeBytes / (1024 * 1024))} MB.` },
           { status: 413 },
         );
       }
+      const bytes = Buffer.from(await file.arrayBuffer());
       const saved = await saveAttachmentForUser({
         userId: auth.userId,
         userKey: auth.userKey,

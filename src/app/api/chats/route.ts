@@ -20,8 +20,20 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const chats = await listChatsForUser(auth.userId, auth.userKey);
-  return NextResponse.json({ chats });
+  const url = new URL(request.url);
+  const limitParam = url.searchParams.get("limit");
+  const parsedLimit = limitParam === null ? undefined : Number(limitParam);
+
+  // `{ chats, hasMore, nextCursor }` — the `chats` field is retained so
+  // existing clients keep working while the sidebar adds cursor paging.
+  const result = await listChatsForUser(auth.userId, auth.userKey, {
+    limit:
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? parsedLimit
+        : undefined,
+    cursor: url.searchParams.get("cursor") ?? undefined,
+  });
+  return NextResponse.json(result);
 }
 
 export async function POST(request: Request) {

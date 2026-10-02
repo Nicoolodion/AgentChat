@@ -1,12 +1,13 @@
 /**
  *   GET  /api/matrix/tasks/[id]  — task detail (with run history + traces)
  *   POST /api/matrix/tasks/[id]  body { action: pause|resume|delete }
- * Cookie-authed.
+ * GET is admin-identity; POST also requires the unlock cookie + CSRF header.
  */
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { requireAdminIdentity } from "@/lib/admin";
+import { requireCsrfHeader } from "@/lib/csrf";
 import { isConfigured } from "@/lib/matrix/client";
 import { deleteTask, getTask, pauseTask, resumeTask } from "@/lib/matrix/tasks";
 import { logAction } from "@/lib/matrix/memory";
@@ -31,6 +32,9 @@ export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const csrfError = requireCsrfHeader(request);
+  if (csrfError) return csrfError;
+
   const guard = await requireAdminIdentity(request);
   if (!guard.ok) return guard.response;
   if (!isConfigured()) return NextResponse.json({ error: "Matrix not configured" }, { status: 503 });

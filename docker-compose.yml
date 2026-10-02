@@ -138,6 +138,16 @@ services:
     restart: unless-stopped
     pull_policy: always
     profiles: ["full"]   # start with: docker compose --profile full up -d
+    # ── Egress boundary (READ BEFORE CHANGING) ──────────────────────────────
+    # The in-process egress guards (the python_exec socket hooks, the shell
+    # pre-scan, the /web/render request interception) are best-effort
+    # string/policy checks, NOT a security boundary. The real guarantee lives
+    # here: the sandbox shares gluetun's netns, so egress to RFC1918 / loopback
+    # / link-local / reserved ranges MUST be denied at the host/gluetun firewall
+    # for every destination except the intended services (app, conduit,
+    # deploy-webhook, searxng and the local OCR/whisper ports). Do not relax the
+    # firewall and rely on the application-level checks instead.
+    #
     # Share gluetun's netns: ALL sandbox egress is routed through the WireGuard
     # tunnel. Implies the sandbox has no ports/networks block of its own — the
     # 18080:8080 publish lives on gluetun above. The app still reaches it as

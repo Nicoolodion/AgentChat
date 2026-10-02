@@ -8,7 +8,7 @@
  * if matrix is not configured the loop never starts.
  */
 import { env } from "@/lib/env";
-import { claimTask, dueTasks, recordTaskRun } from "./tasks";
+import { claimTask, dueTasks, reclaimStuckTasks, recordTaskRun } from "./tasks";
 import { runScheduledTask } from "./matrix-tool";
 import { registerMatrixOutput } from "./matrix-tool";
 import type { MatrixOutput } from "./modes";
@@ -57,6 +57,13 @@ async function tick(): Promise<void> {
   if (running) return; // re-entrancy guard: a long tick never overlaps the next.
   running = true;
   try {
+    // Recover tasks pinned in `running` by a previous process death, then
+    // compute the due set. The first tick runs at startup, so this also covers
+    // the startup sweep.
+    const reclaimed = await reclaimStuckTasks();
+    if (reclaimed > 0) {
+      console.warn(`[Matrix Scheduler] reclaimed ${reclaimed} stuck task(s)`);
+    }
     const due = await dueTasks();
     for (const task of due) {
       await runOne(task).catch((err) => {

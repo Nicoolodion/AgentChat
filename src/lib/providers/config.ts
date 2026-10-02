@@ -40,8 +40,11 @@ export function providersConfigPath(): string {
 }
 
 function resolveApiKey(config: ProviderConfig): string {
-  if (config.apiKeyEnv) return process.env[config.apiKeyEnv] ?? "";
-  return config.apiKey ?? "";
+  // Prefer whichever source actually resolves non-empty: a configured
+  // `apiKeyEnv` whose env var is unset/blank must not silently deactivate a
+  // provider that also has a valid stored `apiKey`.
+  const fromEnv = config.apiKeyEnv ? process.env[config.apiKeyEnv]?.trim() : undefined;
+  return fromEnv || config.apiKey?.trim() || "";
 }
 
 /**

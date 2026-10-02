@@ -3,15 +3,17 @@
  *   POST   /api/matrix/tasks           — create
  *   GET    /api/matrix/tasks/[id]      — detail (with run history)
  *   POST   /api/matrix/tasks/[id]      — { action: pause|resume|delete }|{ action: run }
- * Cookie-authed.
+ * Admin identity + unlock cookie, CSRF header on mutations.
  */
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { requireAdminIdentity } from "@/lib/admin";
+import { requireCsrfHeader } from "@/lib/csrf";
 import { isConfigured } from "@/lib/matrix/client";
 import {
   createTask,
+  isValidSchedule,
 } from "@/lib/matrix/tasks";
 import type { RuntimeMode } from "@/lib/matrix/types";
 import { isRuntimeMode } from "@/lib/matrix/types";
@@ -20,7 +22,11 @@ import { logAction } from "@/lib/matrix/memory";
 const createSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().max(10_000),
-  schedule: z.string().min(1).max(200),
+  schedule: z
+    .string()
+    .min(1)
+    .max(200)
+    .refine(isValidSchedule, { message: "Invalid schedule expression" }),
   mode: z.enum(["chat", "agent", "persona"]).optional(),
   owner: z.enum(["user", "agent"]).optional(),
   notifyUser: z.boolean().optional(),
@@ -28,6 +34,9 @@ const createSchema = z.object({
 });
 
 export async function POST(request: Request) {
+  const csrfError = requireCsrfHeader(request);
+  if (csrfError) return csrfError;
+
   const guard = await requireAdminIdentity(request);
   if (!guard.ok) return guard.response;
   if (!isConfigured()) return NextResponse.json({ error: "Matrix not configured" }, { status: 503 });

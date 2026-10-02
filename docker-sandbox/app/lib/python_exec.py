@@ -17,11 +17,13 @@ from the result record.
 
 import base64
 import io
+import ipaddress
 import json
 import os
 import queue
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -77,6 +79,104 @@ def ensure_session_dirs(session_id: str, workspace_root: Path) -> Path:
     return session_workspace
 
 
+# ── Shared egress helpers ─────────────────────────────────────────────────────
+# Pure/stdlib-only helpers shared by the execution wrapper and by the shell
+# pre-scan in sandbox_server.py. They live here (not in egress_policy) so they
+# can be unit-tested without the server's heavy imports. The blocked ranges
+# mirror egress_policy.BLOCKED_NETS; keep the two in sync.
+_BLOCKED_HOST_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),   # CGNAT
+    ipaddress.ip_network("127.0.0.0/8"),     # loopback
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local / cloud metadata
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("224.0.0.0/4"),     # multicast
+    ipaddress.ip_network("240.0.0.0/4"),     # reserved
+    ipaddress.ip_network("::/128"),          # unspecified
+    ipaddress.ip_network("::1/128"),         # loopback
+    ipaddress.ip_network("fc00::/7"),        # unique-local
+    ipaddress.ip_network("fe80::/10"),       # link-local
+    ipaddress.ip_network("ff00::/8"),        # multicast
+)
+
+# URL authority and bare host:port tokens. The bare form requires a dotted
+# hostname or an IPv4 literal so clock times (``12:30``) and option flags are
+# not mistaken for a network target.
+_URL_HOST_RE = re.compile(r"https?://([^\s/'\"`]+)", re.IGNORECASE)
+_BARE_HOSTPORT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9.-]*|(?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?![0-9])"
+)
+
+
+def is_private_host_literal(host: str) -> bool:
+    """True when ``host`` is an IP literal in a blocked range.
+
+    Hostnames are not resolved here and always return False — callers that need
+    DNS-aware blocking use :func:`hostname_is_blocked`.
+    """
+    host = (host or "").strip().strip("[]")
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return False
+    return any(addr in net for net in _BLOCKED_HOST_NETS)
+
+
+def _host_from_authority(authority: str) -> str:
+    """Strip userinfo, port and IPv6 brackets from a URL authority / host:port."""
+    authority = (authority or "").strip()
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        end = authority.find("]")
+        return authority[1:end] if end != -1 else authority.strip("[]")
+    return authority.split(":", 1)[0]
+
+
+def extract_shell_hosts(command: str) -> set[str]:
+    """Extract candidate hostnames from ``http(s)://`` URLs and bare
+    ``host:port`` tokens in a shell command. Pure string work (no DNS)."""
+    hosts: set[str] = set()
+    for match in _URL_HOST_RE.finditer(command or ""):
+        host = _host_from_authority(match.group(1))
+        if host:
+            hosts.add(host)
+    for match in _BARE_HOSTPORT_RE.finditer(command or ""):
+        hosts.add(match.group(1))
+    return hosts
+
+
+def hostname_is_blocked(host: str) -> bool:
+    """True when ``host`` is a blocked IP literal or DNS-resolves to one.
+
+    DNS failure returns False: the shell command's own connect then fails, or
+    the name is genuinely unreachable, so there is nothing to block.
+    """
+    host = (host or "").strip().strip("[]")
+    if not host:
+        return False
+    if is_private_host_literal(host):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, OSError):
+        return False
+    for info in infos:
+        try:
+            ip = info[4][0]
+        except (IndexError, TypeError):
+            continue
+        if is_private_host_literal(str(ip)):
+            return True
+    return False
+
+
 def _build_wrapper(code: str, session_workspace: Path) -> str:
     """Build the Python wrapper script that runs user code and prints a
     sentinel-delimited result JSON as its final line.
@@ -88,6 +188,7 @@ def _build_wrapper(code: str, session_workspace: Path) -> str:
     """
     ws = str(session_workspace)
     local_libs = os.path.join(ws, "python_libs")
+    lib_dir = str(Path(__file__).resolve().parent)
     return f'''
 import sys, json, base64, io, os, traceback, time
 
@@ -98,41 +199,116 @@ local_libs = {local_libs!r}
 if local_libs not in sys.path:
     sys.path.insert(0, local_libs)
 
+# Server lib dir (egress_policy.py lives here). Inserted after local_libs and at
+# index 0 so a user-writable python_libs/egress_policy.py cannot shadow the real
+# policy. Without this, the empty sys.path entry for `-c` tracks the CWD (which
+# we changed to the session workspace above), the import fails, and the egress
+# guard below silently no-ops.
+lib_dir = {lib_dir!r}
+if lib_dir not in sys.path:
+    sys.path.insert(0, lib_dir)
+
 TOKEN = {_RESULT_TOKEN!r}
 
 # ── Egress policy (default-deny outbound) ─────────────────────────────────
-# Hook socket.create_connection (used by requests/urllib/http.client and most
-# stdlib network code) + getaddrinfo (DNS lookups) so prompt-injected code
-# cannot probe private/LAN ranges. The allowlist policy lives in
-# egress_policy.py (SANDBOX_EGRESS_MODE=off disables it for LAN-lab setups).
+# Patch the network chokepoints user code reaches through the `socket` module:
+#   * socket.create_connection — requests/urllib3/http.client high level
+#   * socket.socket.connect / connect_ex — raw socket() users
+#   * socket.getaddrinfo / gethostbyname — DNS resolution of blocked names
+#   * HTTPConnection.connect — belt-and-braces for http.client
+# The policy (allowlist + blocked ranges) lives in egress_policy.py;
+# SANDBOX_EGRESS_MODE=off disables it for LAN-lab setups.
+#
+# Honest limitation: this is defense-in-depth, NOT a security boundary. Code
+# that does not go through the `socket` module — libc connect(2) via ctypes, a
+# C extension that opens its own fd, or `_socket` used directly — is not
+# covered. The real containment is the container network namespace plus the
+# host/gluetun firewall.
 try:
     import socket as _socket
+    import threading as _threading
     import egress_policy as _egress
 
-    def _guarded_create_connection(address, *a, **kw):
-        host, port = address[0], address[1]
-        _egress.assert_egress_allowed(host, port)
-        return _orig_create_connection(address, *a, **kw)
+    _egress_tls = _threading.local()
+
+    def _guard_host_port(host, port):
+        if host:
+            _egress.assert_egress_allowed(host, port)
+
+    def _guard_sockaddr(family, address):
+        # Only INET/INET6 connect() addresses carry (host, port); AF_UNIX and
+        # friends are local filesystem paths.
+        if family not in (_socket.AF_INET, _socket.AF_INET6):
+            return
+        if isinstance(address, tuple) and len(address) >= 2:
+            _guard_host_port(address[0], address[1])
 
     _orig_create_connection = _socket.create_connection
+    def _guarded_create_connection(address, *a, **kw):
+        if isinstance(address, tuple) and len(address) >= 2:
+            _guard_host_port(address[0], address[1])
+        return _orig_create_connection(address, *a, **kw)
     _socket.create_connection = _guarded_create_connection
+
+    _orig_socket_connect = _socket.socket.connect
+    def _guarded_socket_connect(self, address, *a, **kw):
+        _guard_sockaddr(self.family, address)
+        return _orig_socket_connect(self, address, *a, **kw)
+    _socket.socket.connect = _guarded_socket_connect
+
+    _orig_socket_connect_ex = _socket.socket.connect_ex
+    def _guarded_socket_connect_ex(self, address, *a, **kw):
+        _guard_sockaddr(self.family, address)
+        return _orig_socket_connect_ex(self, address, *a, **kw)
+    _socket.socket.connect_ex = _guarded_socket_connect_ex
 
     _orig_getaddrinfo = _socket.getaddrinfo
     def _guarded_getaddrinfo(host, *a, **kw):
-        return _orig_getaddrinfo(host, *a, **kw)
-    # Keep getaddrinfo itself unpatched (the connect guard is the chokepoint);
-    # patch the high-level socket wrappers that bypass create_connection.
-    for _mod_name in ("http.client", "urllib.request"):
-        try:
-            _mod = __import__(_mod_name, fromlist=["*"])
-        except Exception:
-            continue
-        if hasattr(_mod, "HTTPConnection"):
-            _orig_conn = _mod.HTTPConnection.connect
-            def _guarded_connect(self, *ca, **ckw):
-                _egress.assert_egress_allowed(self.host, self.port)
-                return _orig_conn(self, *ca, **ckw)
-            _mod.HTTPConnection.connect = _guarded_connect
+        infos = _orig_getaddrinfo(host, *a, **kw)
+        # Reject names that resolve into a blocked range. The port-aware policy
+        # also keeps allowlisted LAN services (searxng:8080, loopback engine
+        # ports) reachable. Re-entrancy guard: the policy resolves via
+        # getaddrinfo(host, None); that inner call skips the check, and this
+        # flag makes it explicit.
+        port = kw.get("port", a[0] if a else None)
+        if host and port is not None and not getattr(_egress_tls, "checking", False):
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                port = None
+            if port is not None:
+                _egress_tls.checking = True
+                try:
+                    _egress.assert_egress_allowed(host, port)
+                finally:
+                    _egress_tls.checking = False
+        return infos
+    _socket.getaddrinfo = _guarded_getaddrinfo
+
+    if hasattr(_socket, "gethostbyname"):
+        _orig_gethostbyname = _socket.gethostbyname
+        _ghb_allowed = {{"localhost"}} | set(getattr(_egress, "ALLOWED_HOSTS", ()))
+        def _guarded_gethostbyname(host):
+            ip = _orig_gethostbyname(host)
+            if _egress.is_private_ip(ip) and (host or "").strip().lower() not in _ghb_allowed:
+                raise _egress.EgressBlockedError(
+                    "gethostbyname(%r) resolves to blocked address %s" % (host, ip)
+                )
+            return ip
+        _socket.gethostbyname = _guarded_gethostbyname
+
+    # http.client (and urllib.request, which reuses its HTTPConnection) builds
+    # its own socket; patch connect once, with the original bound to avoid the
+    # loop-closure pitfall of reassigning it per iteration.
+    try:
+        import http.client as _http_client
+        _orig_http_connect = _http_client.HTTPConnection.connect
+        def _guarded_http_connect(self, *ca, **ckw):
+            _egress.assert_egress_allowed(self.host, self.port)
+            return _orig_http_connect(self, *ca, **ckw)
+        _http_client.HTTPConnection.connect = _guarded_http_connect
+    except Exception:
+        pass
 except Exception:
     pass
 

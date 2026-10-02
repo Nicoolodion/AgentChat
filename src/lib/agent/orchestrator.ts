@@ -17,6 +17,7 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import {
   createWithZdrFallback,
   hasModelBehavior,
+  isStreamOptionsUnsupportedError,
   normalizeDefaultModel,
   requireProviderForModel,
   resolveApiModelId,
@@ -1010,6 +1011,10 @@ export async function runAgentExecution(input: {
       tool_choice: "auto",
       parallel_tool_calls: supportsParallelToolCalls(model),
       stream: true,
+      // Request a final usage-only chunk from OpenAI-spec providers so the
+      // run's token/cost totals are real. Providers that reject it are retried
+      // once without it below.
+      stream_options: { include_usage: true },
     };
     if (effectiveReasoningEffort) {
       createOptions.reasoning_effort = effectiveReasoningEffort;
@@ -1041,14 +1046,28 @@ export async function runAgentExecution(input: {
     );
     const useSentinelSplitter = hasModelBehavior(model, "sentinelReasoningSplitter");
     try {
-      response = await createWithZdrFallback<AsyncIterable<unknown>>(provider, (client) =>
-        client.chat.completions.create(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          createOptions as any,
-          { signal },
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ) as any,
-      ).then(({ result }) => result);
+      response = await createWithZdrFallback<AsyncIterable<unknown>>(provider, async (client) => {
+        try {
+          return (await client.chat.completions.create(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            createOptions as any,
+            { signal },
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          )) as any;
+        } catch (error) {
+          if (!isStreamOptionsUnsupportedError(error)) throw error;
+          console.warn(
+            `[Providers] ${provider.config.displayName}: stream_options unsupported — retrying without usage reporting.`,
+          );
+          delete createOptions.stream_options;
+          return (await client.chat.completions.create(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            createOptions as any,
+            { signal },
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          )) as any;
+        }
+      }).then(({ result }) => result);
     } catch (streamErr) {
       if ((streamErr as Error).name === "AbortError") throw streamErr;
       consecutiveStreamErrors++;

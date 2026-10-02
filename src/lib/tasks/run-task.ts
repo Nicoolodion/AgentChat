@@ -108,6 +108,11 @@ export async function runTask(taskId: string): Promise<void> {
     // the signal in the `finally`, instead of being stranded in `queued`.
     const userKey = await resolveUserKey(task.userId);
     if (!userKey) {
+      // The claim already moved the session to `thinking`; release it so the
+      // session is claimable again instead of stranded (best-effort).
+      await prisma.agentSession
+        .updateMany({ where: { id: session.id, status: "thinking" }, data: { status: "idle" } })
+        .catch(() => undefined);
       await prisma.mobileTask.update({
         where: { id: taskId },
         data: { status: "error", errorMessage: "Could not resolve userKey", completedAt: new Date() },
@@ -121,7 +126,14 @@ export async function runTask(taskId: string): Promise<void> {
       where: { id: taskId, status: "queued" },
       data: { status: "running", startedAt: new Date() },
     });
-    if (claimed.count === 0) return;
+    if (claimed.count === 0) {
+      // Another caller already consumed the queued task; release the claim so
+      // this session doesn't stay stuck in `thinking` (best-effort).
+      await prisma.agentSession
+        .updateMany({ where: { id: session.id, status: "thinking" }, data: { status: "idle" } })
+        .catch(() => undefined);
+      return;
+    }
 
     await appendMessageToChat({
       chatId: session.chatId,

@@ -64,7 +64,13 @@ function parseCookie(headerValue: string | null, key: string): string | null {
   for (const rawChunk of chunks) {
     const chunk = rawChunk.trim();
     if (!chunk.startsWith(`${key}=`)) continue;
-    return decodeURIComponent(chunk.slice(key.length + 1));
+    try {
+      return decodeURIComponent(chunk.slice(key.length + 1));
+    } catch {
+      // A malformed percent-encoding (e.g. `...=%`) must read as "no cookie"
+      // rather than throwing a URIError that 500s the request.
+      return null;
+    }
   }
   return null;
 }

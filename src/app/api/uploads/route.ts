@@ -7,6 +7,9 @@ import {
 } from "@/lib/attachments";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { env } from "@/lib/env";
+import { requestIp } from "@/lib/http";
+import { enforceRateLimit } from "@/lib/rate-limit";
 
 export async function POST(request: Request) {
   const csrfError = requireCsrfHeader(request);
@@ -16,6 +19,19 @@ export async function POST(request: Request) {
     const auth = await resolveAuthContext(request);
     if (!auth) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateKey = `uploads:${auth.userId || requestIp(request)}`;
+    const rate = await enforceRateLimit(
+      rateKey,
+      env.RATE_LIMIT_MAX_REQUESTS,
+      env.RATE_LIMIT_WINDOW_SECONDS,
+    );
+    if (!rate.ok) {
+      return NextResponse.json(
+        { error: "Rate limit exceeded" },
+        { status: 429, headers: { "Retry-After": String(rate.retryAfterSeconds) } },
+      );
     }
 
     const formData = await request.formData();
@@ -34,23 +50,32 @@ export async function POST(request: Request) {
       );
     }
 
-    const staged: Array<{ file: File; bytes: Buffer }> = [];
-
+    // Validate declared sizes before reading any bytes, so an oversize part is
+    // rejected without being materialized and the aggregate cap is enforced.
+    let totalBytes = 0;
     for (const file of files) {
-      const bytes = Buffer.from(await file.arrayBuffer());
-      if (bytes.length > attachmentLimits.maxFileSizeBytes) {
+      if (file.size > attachmentLimits.maxFileSizeBytes) {
         return NextResponse.json(
           { error: `File ${file.name} exceeds ${Math.round(attachmentLimits.maxFileSizeBytes / (1024 * 1024))} MB.` },
           { status: 413 },
         );
       }
 
-      staged.push({ file, bytes });
+      totalBytes += file.size;
+      if (totalBytes > attachmentLimits.maxTotalUploadBytes) {
+        return NextResponse.json(
+          { error: `Upload exceeds ${Math.round(attachmentLimits.maxTotalUploadBytes / (1024 * 1024))} MB total.` },
+          { status: 413 },
+        );
+      }
     }
 
+    // Save one file at a time so only a single payload is held in memory.
     const uploaded = [];
 
-    for (const { file, bytes } of staged) {
+    for (const file of files) {
+      const bytes = Buffer.from(await file.arrayBuffer());
+
       const saved = await saveAttachmentForUser({
         userId: auth.userId,
         userKey: auth.userKey,

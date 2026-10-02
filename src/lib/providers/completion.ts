@@ -48,6 +48,34 @@ export function isZdrNoProvidersError(error: unknown): boolean {
 }
 
 /**
+ * Whether the provider rejected `stream_options` (used to request token usage
+ * on streamed OpenAI-spec responses). Some OpenAI-compatible gateways answer
+ * 400/422 "unsupported parameter: stream_options"; we then retry once without
+ * it so usage-less providers still work.
+ */
+export function isStreamOptionsUnsupportedError(error: unknown): boolean {
+  const err = error as {
+    status?: number;
+    code?: string;
+    message?: string;
+    param?: string;
+    error?: { code?: string; message?: string; param?: string } | null;
+  } | null;
+  if (!err) return false;
+  const status = err.status;
+  const code = `${err.code ?? ""} ${err.error?.code ?? ""}`.toLowerCase();
+  const message = `${err.message ?? ""} ${err.error?.message ?? ""}`.toLowerCase();
+  const param = `${err.param ?? ""} ${err.error?.param ?? ""}`.toLowerCase();
+  const mentions =
+    code.includes("stream_options") ||
+    message.includes("stream_options") ||
+    message.includes("include_usage") ||
+    param.includes("stream_options");
+  if (!mentions) return false;
+  return status === undefined || status === 400 || status === 404 || status === 422;
+}
+
+/**
  * Whether a completion failure is an API-key/authentication problem, as opposed
  * to an entitlement/quota/policy rejection that also answers 403.
  */
@@ -266,6 +294,10 @@ export async function streamCompletionWithCallbacks(
     model,
     messages: [] as ChatCompletionMessageParam[],
     stream: true,
+    // Ask OpenAI-spec providers to emit a final usage-only chunk so token/cost
+    // metrics are real instead of always zero. Providers that reject it are
+    // retried once without it below.
+    stream_options: { include_usage: true },
   };
   if (effectiveReasoningEffort) {
     createOptions.reasoning_effort = effectiveReasoningEffort;
@@ -355,9 +387,20 @@ export async function streamCompletionWithCallbacks(
     createOptions.model = modelId;
     const { result, zdrFallback } = await createWithZdrFallback<AsyncIterable<StreamChunk>>(
       route.provider,
-      (client) =>
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        client.chat.completions.create(createOptions as any) as any,
+      async (client) => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          return (await client.chat.completions.create(createOptions as any)) as any;
+        } catch (error) {
+          if (!isStreamOptionsUnsupportedError(error)) throw error;
+          console.warn(
+            `[Providers] ${route.provider.config.displayName}: stream_options unsupported — retrying without usage reporting.`,
+          );
+          delete createOptions.stream_options;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          return (await client.chat.completions.create(createOptions as any)) as any;
+        }
+      },
     );
     return { result, zdrFallback };
   };

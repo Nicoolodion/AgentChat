@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Mock prisma before importing the module under test.
 const mockUpdateMany = vi.fn();
 const mockFindUnique = vi.fn();
-const mockUpsert = vi.fn();
+const mockCreate = vi.fn();
 const mockDeleteMany = vi.fn();
 
 vi.mock("@/lib/prisma", () => ({
@@ -11,7 +11,7 @@ vi.mock("@/lib/prisma", () => ({
     rateLimitBucket: {
       updateMany: (...args: unknown[]) => mockUpdateMany(...args),
       findUnique: (...args: unknown[]) => mockFindUnique(...args),
-      upsert: (...args: unknown[]) => mockUpsert(...args),
+      create: (...args: unknown[]) => mockCreate(...args),
       deleteMany: (...args: unknown[]) => mockDeleteMany(...args),
     },
   },
@@ -49,20 +49,48 @@ describe("enforceRateLimit", () => {
     const future = new Date(Date.now() + 30_000);
     mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // full
     mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // not expired -> no reset
+    mockCreate.mockRejectedValueOnce({ code: "P2002" }); // row exists (unique key)
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // post-create increment still full
     mockFindUnique.mockResolvedValueOnce({ key: "key-3", count: MAX, resetAt: future });
     const r = await enforceRateLimit("key-3", MAX, WINDOW);
     expect(r.ok).toBe(false);
     expect(r.retryAfterSeconds).toBeGreaterThan(0);
-    expect(mockUpsert).not.toHaveBeenCalled();
   });
 
-  it("creates a fresh bucket via upsert when no row exists", async () => {
+  it("rejects on the reset path when the re-increment does not fit the cap", async () => {
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // fast-path increment misses
+    mockUpdateMany.mockResolvedValueOnce({ count: 1 }); // reset claims an expired row
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // re-increment cannot fit (max=1)
+    const r = await enforceRateLimit("key-reset-full", 1, WINDOW);
+    expect(r.ok).toBe(false);
+    expect(r.retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it("creates a fresh bucket atomically when no row exists", async () => {
     mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // full/expired path
     mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // nothing expired to claim
-    mockFindUnique.mockResolvedValueOnce(null); // truly absent
+    mockCreate.mockResolvedValueOnce({ key: "key-new", count: 1 });
     const r = await enforceRateLimit("key-new", MAX, WINDOW);
     expect(r.ok).toBe(true);
-    expect(mockUpsert).toHaveBeenCalledTimes(1);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(mockCreate).toHaveBeenCalledWith({
+      data: { key: "key-new", count: 1, resetAt: expect.any(Date) },
+    });
+  });
+
+  it("does not reset the count when a concurrent create wins the race", async () => {
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // full/expired path
+    mockUpdateMany.mockResolvedValueOnce({ count: 0 }); // nothing expired to claim
+    mockCreate.mockRejectedValueOnce({ code: "P2002" }); // concurrent request created it
+    mockUpdateMany.mockResolvedValueOnce({ count: 1 }); // conditional re-increment wins
+    const r = await enforceRateLimit("key-race", MAX, WINDOW);
+    expect(r.ok).toBe(true);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    // Never an upsert with `update: { count: 1 }` that would under-count.
+    expect(mockUpdateMany).toHaveBeenLastCalledWith({
+      where: { key: "key-race", count: { lt: MAX }, resetAt: { gt: expect.any(Date) } },
+      data: { count: { increment: 1 } },
+    });
   });
 });
 

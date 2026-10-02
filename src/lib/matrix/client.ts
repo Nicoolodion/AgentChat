@@ -17,6 +17,20 @@ import { readJsonFile, writeJsonFileAtomic, matrixDir } from "./store";
 
 const LOCK_RETRY_MS = 2000;
 
+/**
+ * Hard ceiling for any single homeserver request. Without it a hung Conduit
+ * freezes the sync loop with no backoff. Override with
+ * MATRIX_HTTP_TIMEOUT_MS (milliseconds); the rejection propagates to the
+ * caller's catch/backoff, which is unchanged.
+ */
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+
+function httpTimeoutSignal(): AbortSignal {
+  const raw = Number(process.env.MATRIX_HTTP_TIMEOUT_MS);
+  const ms = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_HTTP_TIMEOUT_MS;
+  return AbortSignal.timeout(ms);
+}
+
 type SyncState = { since?: string; token?: string };
 
 function base(): string {
@@ -122,7 +136,7 @@ async function httpJson<T>(
     }
     url += `?${sp.toString()}`;
   }
-  const init: RequestInit = { method, headers: {} };
+  const init: RequestInit = { method, headers: {}, signal: httpTimeoutSignal() };
   if (token) init.headers = { ...init.headers, ...authHeaders(token) };
   if (body !== undefined) init.body = JSON.stringify(body);
 
@@ -220,6 +234,7 @@ export async function uploadMedia(
       "Content-Type": mimeType,
     },
     body: (data instanceof Uint8Array ? data : new Uint8Array(data)) as BodyInit,
+    signal: httpTimeoutSignal(),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -537,6 +552,7 @@ export async function downloadMedia(mxcUri: string): Promise<{ data: Buffer; con
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
     redirect: "follow",
+    signal: httpTimeoutSignal(),
   });
   if (!res.ok) {
     throw new Error(`Media download failed (${res.status}) for ${mxcUri}`);

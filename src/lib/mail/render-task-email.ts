@@ -1,5 +1,6 @@
 import { marked } from "marked";
 
+import { sanitizeHtml } from "@/lib/agent/web-tools";
 import { env } from "@/lib/env";
 
 export type TaskEmailArtifact = {
@@ -51,7 +52,7 @@ export function renderTaskEmail(input: RenderTaskEmailInput): RenderedEmail {
 
   const resultHtml = (() => {
     try {
-      return marked.parse(input.resultText, { async: false }) as string;
+      return sanitizeHtml(marked.parse(input.resultText, { async: false }) as string);
     } catch {
       return `<pre>${escapeHtml(input.resultText)}</pre>`;
     }

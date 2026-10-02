@@ -8,6 +8,14 @@
 # accounts are created (allow_registration=false, allow_federation=false by
 # default). Enable federation only deliberately via the delegation notes in
 # deploy/nginx-matrix.conf.example (spec §3.4 / §4.2).
+#
+# BEFORE FIRST BOOT: you MUST set `emergency_password` in [global] below to a
+# long random value (e.g. `openssl rand -base64 32`). It is intentionally UNSET
+# (commented out) here, which disables Conduit's built-in `conduit` emergency
+# admin user. With allow_registration=false and no emergency password there is
+# NO way to create the first account — set it, boot once, create your real
+# accounts via the admin API, then keep the value only as a break-glass secret
+# (never commit a real one).
 
 [global]
 # The public Matrix server name users + federation see. Should match the
@@ -47,8 +55,19 @@ max_request_size = 20971520
 log = "warn"
 
 # Strong emergency password for the built-in conduit user (spec §2.3 / §4.3).
-# CHANGE THIS. Generate with: openssl rand -base64 32
-emergency_password = "CHANGE_ME_to_a_long_random_string"
+#
+# REQUIRED BEFORE FIRST USE. The key is intentionally commented out: an UNSET
+# emergency_password disables the `conduit` user. With allow_registration=false
+# that means no admin login at all, so you must set this before the first boot,
+# then create your real admin/user/agent accounts via the admin API.
+#
+#   Generate with:  openssl rand -base64 32
+#
+# WARNING: a working default such as "CHANGE_ME_to_a_long_random_string" is a
+# real credential — anyone who can read this file could log in as `conduit`.
+# Never ship a live deployment with a placeholder here.
+#
+# emergency_password = "<paste output of: openssl rand -base64 32>"
 
 # Trusted keys / signing key path (Conduit default).
 # trusted_servers = ["matrix.org"]

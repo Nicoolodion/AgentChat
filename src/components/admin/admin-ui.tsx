@@ -163,6 +163,72 @@ export function Badge({ tone = "neutral", children }: { tone?: BadgeTone; childr
   );
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Minimal focus trap for modal dialogs. While `open` is true it focuses the
+ * dialog (or its first focusable child) on open, keeps Tab / Shift+Tab cycling
+ * within the dialog, and restores focus to the previously focused element on
+ * close. No external dependency.
+ */
+export function useFocusTrap<T extends HTMLElement>(open: boolean): React.RefObject<T | null> {
+  const containerRef = useRef<T | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+
+    const getFocusables = () =>
+      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.getClientRects().length > 0,
+      );
+
+    const first = getFocusables()[0];
+    if (container.hasAttribute("tabindex")) {
+      container.focus();
+    } else if (first) {
+      first.focus();
+    } else {
+      container.setAttribute("tabindex", "-1");
+      container.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = getFocusables();
+      if (items.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+      const firstEl = items[0]!;
+      const lastEl = items[items.length - 1]!;
+      const active = document.activeElement;
+      const outside = !container.contains(active);
+      if (event.shiftKey) {
+        if (outside || active === firstEl || active === container) {
+          event.preventDefault();
+          lastEl.focus();
+        }
+      } else if (outside || active === lastEl || active === container) {
+        event.preventDefault();
+        firstEl.focus();
+      }
+    };
+
+    container.addEventListener("keydown", onKeyDown);
+    return () => {
+      container.removeEventListener("keydown", onKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [open]);
+
+  return containerRef;
+}
+
 export function ConfirmModal({
   open,
   title,
@@ -184,7 +250,7 @@ export function ConfirmModal({
   onConfirm: () => void;
   onClose: () => void;
 }) {
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useFocusTrap<HTMLDivElement>(open);
 
   useEffect(() => {
     if (!open) return;
@@ -209,7 +275,8 @@ export function ConfirmModal({
     >
       <div
         ref={panelRef}
-        className="animate-rise-in w-full max-w-md border border-line-strong bg-surface shadow-2xl shadow-black/50"
+        tabIndex={-1}
+        className="animate-rise-in w-full max-w-md border border-line-strong bg-surface shadow-2xl shadow-black/50 outline-none"
       >
         <header className="flex items-center justify-between border-b border-line px-4 py-3">
           <h3 className="font-display text-sm font-semibold text-white">{title}</h3>

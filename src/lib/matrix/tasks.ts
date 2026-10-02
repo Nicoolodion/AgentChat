@@ -131,7 +131,7 @@ export async function recordTaskRun(
     if (record.status === "completed" || record.status === "failed") {
       task.status = record.status === "failed" ? "failed" : "pending";
       // Reschedule recurring tasks; one-time timestamps go dormant.
-      const isRecurring = !/^\d{4}-\d{2}-\d{2}T/.test(task.schedule) && task.schedule !== "immediate";
+      const isRecurring = isRecurringSchedule(task.schedule);
       task.nextRunAt = isRecurring
         ? computeNextRun(task.schedule, new Date())?.toISOString() ?? null
         : null;
@@ -158,15 +158,65 @@ export async function claimTask(id: string): Promise<boolean> {
   });
 }
 
-/** Find tasks whose nextRunAt is due and not already running/paused. */
+/** Find tasks whose nextRunAt is due and not already running/paused.
+ *
+ *  `nextRunAt` is the single source of truth for "armed": one-shot tasks
+ *  (immediate + ISO timestamps) have their nextRunAt cleared to null once they
+ *  complete or fail, so they are never returned again. Recurring cron tasks are
+ *  rescheduled to their next occurrence. */
 export async function dueTasks(now = new Date()): Promise<MatrixTask[]> {
   const store = await load();
   const ts = now.getTime();
   return store.tasks.filter((t) => {
     if (t.status === "running" || t.status === "paused") return false;
-    if (t.schedule === "immediate") return true;
     if (!t.nextRunAt) return false;
     return new Date(t.nextRunAt).getTime() <= ts;
+  });
+}
+
+/** A 5-field cron expression is the only recurring schedule form. */
+function isRecurringSchedule(schedule: string): boolean {
+  return !/^\d{4}-\d{2}-\d{2}T/.test(schedule) && schedule !== "immediate";
+}
+
+/**
+ * Reset tasks stuck in `running` because the process died mid-run. Without
+ * this, `claimTask` would pin them forever (dueTasks skips running tasks).
+ * Idempotent: only tasks still running past the bound are touched, so repeated
+ * calls at startup and on every scheduler tick are safe. Recurring tasks go
+ * back to `pending` with a fresh nextRunAt; one-shot tasks become `failed`
+ * (their nextRunAt stays null, so they will not run again).
+ */
+export async function reclaimStuckTasks(maxAgeMs = 30 * 60 * 1000): Promise<number> {
+  return withLock(TASKS_FILE, async () => {
+    const store = await load();
+    const now = Date.now();
+    let reclaimed = 0;
+    for (const task of store.tasks) {
+      if (task.status !== "running") continue;
+      // updatedAt is bumped by claimTask/recordTaskRun; fall back to the
+      // run/creation timestamps for tasks written before those fields existed.
+      const last = Date.parse(task.updatedAt || task.lastRunAt || task.createdAt);
+      if (!Number.isNaN(last) && now - last <= maxAgeMs) continue;
+      const recurring = isRecurringSchedule(task.schedule);
+      task.status = recurring ? "pending" : "failed";
+      task.nextRunAt = recurring
+        ? computeNextRun(task.schedule, new Date())?.toISOString() ?? null
+        : null;
+      task.updatedAt = new Date().toISOString();
+      task.history.push({
+        startedAt: task.lastRunAt ?? task.updatedAt,
+        finishedAt: new Date().toISOString(),
+        status: "failed",
+        output: null,
+        error: `reclaimed after scheduler restart (stuck running > ${maxAgeMs}ms)`,
+        trace: null,
+      });
+      if (task.history.length > 50) task.history = task.history.slice(-50);
+      reclaimed += 1;
+    }
+    if (reclaimed) await save(store);
+    return reclaimed;
   });
 }
 
@@ -194,6 +244,27 @@ export function computeNextRun(schedule: string, from: Date): Date | null {
   return nextCronOccurrence(from, { min: minF, hour: hourF, dom: domF, month: monthF, dow: dowF });
 }
 
+/**
+ * Validate a schedule expression without resolving it against a clock. Used at
+ * the API boundary so a malformed expression (notably star-slash-0) is
+ * rejected up front instead of being stored and forever returning null.
+ */
+export function isValidSchedule(schedule: string): boolean {
+  const expr = schedule.trim();
+  if (!expr || expr === "immediate") return true;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(expr)) return !isNaN(new Date(expr).getTime());
+  const fields = expr.split(/\s+/);
+  if (fields.length !== 5) return false;
+  const [minF, hourF, domF, monthF, dowF] = fields;
+  return (
+    parseField(minF, 0, 59).length > 0 &&
+    parseField(hourF, 0, 23).length > 0 &&
+    parseField(domF, 1, 31).length > 0 &&
+    parseField(monthF, 1, 12).length > 0 &&
+    parseField(dowF, 0, 6).length > 0
+  );
+}
+
 type CronField = { min: string; hour: string; dom: string; month: string; dow: string };
 
 function parseField(field: string, min: number, max: number): number[] {
@@ -202,6 +273,9 @@ function parseField(field: string, min: number, max: number): number[] {
     const stepMatch = part.match(/^\*\/(\d+)$/);
     if (stepMatch) {
       const step = Number(stepMatch[1]);
+      // Guard against `*/0` (and non-integer steps): without this the loop
+      // never advances and hangs the event loop.
+      if (!Number.isInteger(step) || step < 1) continue;
       for (let v = min; v <= max; v += step) out.add(v);
       continue;
     }
@@ -213,11 +287,13 @@ function parseField(field: string, min: number, max: number): number[] {
     if (rangeMatch) {
       const lo = Number(rangeMatch[1]);
       const hi = Number(rangeMatch[2]);
+      if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo > hi) continue;
       for (let v = lo; v <= hi; v++) out.add(v);
       continue;
     }
     const v = Number(part);
-    if (!Number.isNaN(v) && v >= min && v <= max) out.add(v);
+    if (!Number.isInteger(v) || v < min || v > max) continue;
+    out.add(v);
   }
   return [...out].sort((a, b) => a - b);
 }

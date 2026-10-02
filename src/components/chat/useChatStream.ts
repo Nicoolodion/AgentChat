@@ -148,6 +148,9 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     if (sendAbortRef.current && sendTargetChatIdRef.current && sendTargetChatIdRef.current !== chat.id) {
       sendAbortRef.current.abort();
       sendAbortRef.current = null;
+      sendTargetChatIdRef.current = null;
+      activeSessionIdRef.current = null;
+      sendingRef.current = false;
       setSending(false);
     }
     lastSyncedChatIdRef.current = chat.id;
@@ -176,6 +179,21 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     sendAbortRef.current = null;
     restoreAbortRef.current?.abort();
     restoreAbortRef.current = null;
+    // Reset sending state here, not just in the aborted stream's finally: the
+    // re-attach (restore) path has no finally of its own and returns early on
+    // AbortError, which used to leave `sending` true forever after Stop.
+    sendingRef.current = false;
+    setSending(false);
+    sendTargetChatIdRef.current = null;
+    activeSessionIdRef.current = null;
+    liveRestoreRef.current = false;
+    // Clear any stuck streaming indicator left on an optimistic/placeholder
+    // message by the aborted stream.
+    setMessages((current) =>
+      current.some((m) => m._isStreaming)
+        ? current.map((m) => (m._isStreaming ? { ...m, _isStreaming: false } : m))
+        : current,
+    );
   }, []);
 
   const reset = useCallback((newMessages: ChatMessage[]) => {
@@ -247,6 +265,10 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   const send = useCallback(
     async ({ text, attachments, reasoningEffort, chatIdOverride }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string }) => {
       if (sendingRef.current) return;
+      // Claim the guard synchronously, before any await. `setSending(true)` only
+      // updates `sendingRef` after React commits, so without this a second
+      // send() in the same tick would pass the guard and abort this stream.
+      sendingRef.current = true;
       const targetChatId = chatIdOverride ?? chat.id;
       const content = text.trim() || "Please analyze the attached files.";
       const atts = [...attachments];
@@ -258,7 +280,8 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       activeSessionIdRef.current = null;
 
       if (sendAbortRef.current) sendAbortRef.current.abort();
-      sendAbortRef.current = new AbortController();
+      const controller = new AbortController();
+      sendAbortRef.current = controller;
       sendTargetChatIdRef.current = targetChatId;
 
       const tempId = `temp-${Date.now()}`;
@@ -354,7 +377,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             agentEnabled,
             reasoningEffort,
           }),
-          signal: sendAbortRef.current.signal,
+          signal: controller.signal,
         });
 
         if (!res.ok) {
@@ -524,12 +547,18 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         // Restore the composer so the user can retry without retyping.
         onSendError?.(content, atts);
       } finally {
-        setSending(false);
-        sendTargetChatIdRef.current = null;
-        activeSessionIdRef.current = null;
-        // Release the controller now that the send has finished (success or
-        // failure) so we don't retain a dead AbortController per send.
-        sendAbortRef.current = null;
+        // Only release shared state when this send still owns the controller.
+        // After cancel() nulls it (and a possible follow-up send installs a new
+        // one) we must not clobber the newer send's state.
+        if (sendAbortRef.current === controller) {
+          // Release the controller now that the send has finished (success or
+          // failure) so we don't retain a dead AbortController per send.
+          sendAbortRef.current = null;
+          sendTargetChatIdRef.current = null;
+          activeSessionIdRef.current = null;
+          sendingRef.current = false;
+          setSending(false);
+        }
       }
     },
     // restore is defined below this useCallback; referencing it directly in
@@ -547,13 +576,17 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // a tail content segment (agent, to preserve tool-call ordering).
   const continueGeneration = useCallback(
     async ({ chatIdOverride, messageId }: { chatIdOverride?: string; messageId: string }) => {
-      if (sending) return;
+      if (sendingRef.current) return;
+      // Claim the guard synchronously (see send()): the `sending` state read is
+      // stale within the same tick, so it alone cannot serialize two calls.
+      sendingRef.current = true;
       const targetChatId = chatIdOverride ?? chat.id;
       setError(null);
       setSending(true);
 
       if (sendAbortRef.current) sendAbortRef.current.abort();
-      sendAbortRef.current = new AbortController();
+      const controller = new AbortController();
+      sendAbortRef.current = controller;
       sendTargetChatIdRef.current = targetChatId;
 
       // Mark the target message as streaming again so the UI shows the active
@@ -576,7 +609,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         const res = await fetch(`/api/chats/${targetChatId}/messages/${messageId}/continue`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
-          signal: sendAbortRef.current.signal,
+          signal: controller.signal,
         });
 
         if (!res.ok) {
@@ -630,16 +663,20 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         if ((err as Error).name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Continue failed");
       } finally {
-        setSending(false);
-        sendTargetChatIdRef.current = null;
         // If we never got a done event, flip the streaming flag off so the
         // message isn't stuck showing the active state.
         setMessages((current) =>
           current.map((m) => (m.id === messageId ? { ...m, _isStreaming: false } : m)),
         );
+        if (sendAbortRef.current === controller) {
+          sendAbortRef.current = null;
+          sendTargetChatIdRef.current = null;
+          sendingRef.current = false;
+          setSending(false);
+        }
       }
     },
-    [chat.id, sending, onSseEvent, onChatsRefresh],
+    [chat.id, onSseEvent, onChatsRefresh],
   );
 
   // ── Restore live state after refresh ─────────────────────────────────────
@@ -896,7 +933,17 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           }
         }
       }
-    })();
+    })().finally(() => {
+      // Aborting the re-attach (Stop / chat switch / unmount) bails out of the
+      // loop via `return`; make sure a live restore always releases the sending
+      // state so the composer can send again. No-op for completed restores
+      // (liveRestoreRef already cleared) and never clobbers a newer restore.
+      if (restoreAbortRef.current === ac && liveRestoreRef.current) {
+        liveRestoreRef.current = false;
+        sendingRef.current = false;
+        setSending(false);
+      }
+    });
   }, [chat.id, chat.agentSession?.id, onChatsRefresh, onSseEvent]);
 
   // Keep restoreRef in sync so send()'s catch block can call the latest

@@ -1,0 +1,119 @@
+"""Tests for the hardened egress guards (network-free where possible).
+
+Covers:
+  * host extraction from shell commands (URLs + bare ``host:port``)
+  * literal + DNS-resolved private-host blocking used by the shell pre-scan
+  * the decision helper the raw-socket guard delegates to (egress_policy)
+  * the generated Python wrapper still compiles (guards are syntactically valid)
+
+DNS is exercised by monkeypatching ``socket.getaddrinfo``, so no network access
+is required. ``sandbox_server`` itself is not imported: its top-level
+``fcntl``/heavy imports are Linux/sandbox-only.
+"""
+import socket
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app" / "lib"))
+
+import egress_policy  # noqa: E402
+import python_exec  # noqa: E402
+
+
+# ── Host extraction ───────────────────────────────────────────────────────────
+
+def test_extract_shell_hosts_from_urls_and_bare_hostports():
+    assert python_exec.extract_shell_hosts("curl http://app:3000/api") == {"app"}
+    assert python_exec.extract_shell_hosts("wget https://conduit:6167/_matrix") == {"conduit"}
+    assert python_exec.extract_shell_hosts("curl https://deploy-webhook:9000/deploy") == {
+        "deploy-webhook"
+    }
+    assert python_exec.extract_shell_hosts("curl http://93.184.216.34:443/") == {
+        "93.184.216.34"
+    }
+    assert python_exec.extract_shell_hosts("nc host.example.com:8080") == {"host.example.com"}
+
+
+def test_extract_shell_hosts_ignores_times_flags_and_paths():
+    assert python_exec.extract_shell_hosts("echo 12:30 done") == set()
+    assert python_exec.extract_shell_hosts("cmd --flag:1") == set()
+    assert python_exec.extract_shell_hosts("export PATH=/usr/bin:/bin") == set()
+
+
+def test_extract_shell_hosts_strips_userinfo_and_ipv6_brackets():
+    assert python_exec.extract_shell_hosts("curl http://user:pw@10.0.0.5:8080/") == {"10.0.0.5"}
+    assert python_exec.extract_shell_hosts("curl http://[::1]:8080/") == {"::1"}
+
+
+# ── Literal + DNS-resolved blocking (shell pre-scan helpers) ──────────────────
+
+def test_is_private_host_literal():
+    for ip in ("127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1",
+               "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "fe80::1"):
+        assert python_exec.is_private_host_literal(ip), ip
+    assert not python_exec.is_private_host_literal("93.184.216.34")
+    assert not python_exec.is_private_host_literal("example.com")
+
+
+def test_hostname_is_blocked_for_literal_and_public_literal():
+    assert python_exec.hostname_is_blocked("192.168.1.10")
+    assert not python_exec.hostname_is_blocked("93.184.216.34")
+    assert not python_exec.hostname_is_blocked("")
+
+
+def test_hostname_is_blocked_when_name_resolves_private(monkeypatch):
+    def fake_getaddrinfo(host, *a, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))]
+
+    monkeypatch.setattr(python_exec.socket, "getaddrinfo", fake_getaddrinfo)
+    assert python_exec.hostname_is_blocked("rebind.example")
+    # A name resolving to a public address is not blocked.
+    monkeypatch.setattr(
+        python_exec.socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    assert not python_exec.hostname_is_blocked("example.com")
+
+
+def test_hostname_is_blocked_unresolvable_is_not_blocked(monkeypatch):
+    def fake_getaddrinfo(host, *a, **kw):
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(python_exec.socket, "getaddrinfo", fake_getaddrinfo)
+    assert not python_exec.hostname_is_blocked("no-such-host.invalid")
+
+
+# ── Policy-level hostname resolution + raw-socket guard decision ──────────────
+
+def test_egress_policy_blocks_hostname_resolving_private(monkeypatch):
+    monkeypatch.setattr(
+        egress_policy.socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))],
+    )
+    assert not egress_policy.is_egress_allowed("rebind.example", 443)
+    with pytest.raises(egress_policy.EgressBlockedError):
+        egress_policy.assert_egress_allowed("rebind.example", 443)
+
+
+def test_raw_socket_connect_guard_blocks_literal_targets():
+    """socket.socket.connect/connect_ex hook calls assert_egress_allowed with
+    the same (host, port) a raw connect() carries."""
+    for host, port in (("127.0.0.1", 443), ("10.0.0.5", 80), ("192.168.1.10", 8080),
+                       ("169.254.169.254", 80), ("::1", 443), ("fd00::1", 443)):
+        with pytest.raises(egress_policy.EgressBlockedError):
+            egress_policy.assert_egress_allowed(host, port)
+    # Public host on an allowed port still passes.
+    egress_policy.assert_egress_allowed("93.184.216.34", 443)
+
+
+# ── Wrapper remains valid Python ──────────────────────────────────────────────
+
+def test_generated_wrapper_compiles(tmp_path):
+    wrapper = python_exec._build_wrapper("print('hi')", tmp_path)
+    compile(wrapper, "<sandbox-wrapper>", "exec")
+    assert "socket.socket.connect" in wrapper
+    assert "host/gluetun firewall" in wrapper

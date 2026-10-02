@@ -44,6 +44,12 @@ export async function register() {
       void cleanupOldWorkspaces().catch(() => {});
     }, 24 * 60 * 60 * 1000);
 
+    // Sweep expired rate-limit buckets hourly (they are otherwise only cleaned
+    // at boot, so the table grows unbounded between restarts).
+    setInterval(() => {
+      void cleanupExpiredBuckets().catch(() => {});
+    }, 60 * 60 * 1000);
+
     // Recover sessions stuck in thinking/executing (e.g. after a worker OOM-
     // kill) on a periodic interval, not only at boot. resetStuckSessions is
     // idempotent (only touches thinking/executing rows) so a short interval is

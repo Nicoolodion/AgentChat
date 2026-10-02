@@ -5,6 +5,7 @@ import { registerUser, validateUsername } from "@/lib/auth";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { jsonError, requestIp } from "@/lib/http";
+import { log } from "@/lib/logger";
 import { validatePasswordStrength } from "@/lib/password";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { requireCsrfHeader } from "@/lib/csrf";
@@ -66,7 +67,13 @@ export async function POST(request: Request) {
     await registerUser(username, password);
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Registration failed.";
-    return jsonError(message, 400);
+    // Return a generic message so callers cannot enumerate accounts via
+    // "Username already exists." — mirror how login reports failures.
+    log.warn("Registration failed.", {
+      username,
+      name: error instanceof Error ? error.name : undefined,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return jsonError("Registration failed. Please try again.", 400);
   }
 }

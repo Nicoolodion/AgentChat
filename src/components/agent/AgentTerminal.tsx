@@ -125,9 +125,11 @@ export function AgentTerminal({
       }
       if (entry.type === "tool_output") {
         if (currentGroup) {
-          const last = currentGroup.outputs[currentGroup.outputs.length - 1];
+          const lastIndex = currentGroup.outputs.length - 1;
+          const last = currentGroup.outputs[lastIndex];
           if (last && last.toolCallId === entry.toolCallId) {
-            last.output += entry.output;
+            // Rebuild instead of mutating: `entry`/`last` may alias React state.
+            currentGroup.outputs[lastIndex] = { ...last, output: last.output + entry.output };
           } else {
             currentGroup.outputs.push(entry);
           }

@@ -49,6 +49,7 @@ import {
   AgentSidebar,
   useAgent,
 } from "@/components/agent";
+import { useFocusTrap } from "@/components/admin/admin-ui";
 
 import type {
   ChatDetail,
@@ -79,6 +80,28 @@ type MePayload = {
     isGuest: boolean;
   } | null;
 };
+
+// GET /api/chats is paged: it returns the newest `limit` chats plus an opaque
+// cursor for the next page. `hasMore`/`nextCursor` are optional so the UI still
+// works against a legacy response that only carries `chats`.
+type ChatsPage = {
+  chats: ChatListItem[];
+  hasMore?: boolean;
+  nextCursor?: string | null;
+};
+
+// Append `incoming` to `prev`, deduping by chat id and keeping the newest first
+// (incoming is always a newer page than what prev already holds).
+function mergeChats(prev: ChatListItem[], incoming: ChatListItem[]): ChatListItem[] {
+  const seen = new Set<string>();
+  const out: ChatListItem[] = [];
+  for (const c of [...incoming, ...prev]) {
+    if (seen.has(c.id)) continue;
+    seen.add(c.id);
+    out.push(c);
+  }
+  return out;
+}
 
 // ── UI layout preferences (persisted per browser) ─────────────────────────────
 
@@ -697,6 +720,10 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // Neuralwatt key, used to be a non-routable bare NanoGPT placeholder).
   const [defaultModelId, setDefaultModelId] = useState<string>("");
   const [chats, setChats] = useState<ChatListItem[]>([]);
+  // Chat-list pagination: `hasMore` + the opaque cursor come from /api/chats.
+  const [chatsHasMore, setChatsHasMore] = useState(false);
+  const [chatsNextCursor, setChatsNextCursor] = useState<string | null>(null);
+  const [loadingMoreChats, setLoadingMoreChats] = useState(false);
   const [activeChat, setActiveChat] = useState<ChatDetail | null>(null);
   const [messageInput, setMessageInput] = useState("");
   const [loading, setLoading] = useState(true);
@@ -952,6 +979,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   }, [composerAutoGrow]);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerAttachmentsRef = useRef<HTMLDivElement | null>(null);
   const [composerContentHeight, setComposerContentHeight] = useState<number | null>(null);
 
   // Measure the textarea's CONTENT height whenever the text or auto-grow flag
@@ -984,11 +1012,18 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       mirror.textContent = el.value.length ? el.value.replace(/\n$/, "\u200b") : " ";
       document.body.appendChild(mirror);
       // 38 ≈ toolbar row + composer borders on top of the textarea content.
-      setComposerContentHeight(mirror.scrollHeight + 38);
+      // The pending-attachment strip lives above the textarea inside the same
+      // fixed-height box, so its full content height must be included too;
+      // otherwise a second row of chips squeezes the flex-1 textarea and clips
+      // its top lines. scrollHeight (not offsetHeight) ignores the strip's own
+      // max-height clamp, keeping the measurement independent of the composer
+      // height and avoiding a resize feedback loop.
+      const attachmentsHeight = composerAttachmentsRef.current?.scrollHeight ?? 0;
+      setComposerContentHeight(mirror.scrollHeight + attachmentsHeight + 38);
       mirror.remove();
     });
     return () => cancelAnimationFrame(raf);
-  }, [composerAutoGrow, messageInput]);
+  }, [composerAutoGrow, messageInput, pendingAttachments]);
 
   // Effective height: drag override > auto-grow content > stored manual height.
   // Auto-grow grows from the default 3-line size (not the tiny min floor) so
@@ -1049,8 +1084,12 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       );
     },
     onChatsRefresh: async () => {
-      const { chats: chatRows } = await apiFetch<{ chats: ChatListItem[] }>("/api/chats");
-      setChats(chatRows);
+      const page = await apiFetch<ChatsPage>("/api/chats");
+      // Merge (dedupe by id) instead of replacing so already-loaded older pages
+      // survive a background refresh triggered by a completed stream.
+      setChats((prev) => mergeChats(prev, page.chats));
+      setChatsHasMore(Boolean(page.hasMore));
+      setChatsNextCursor(page.nextCursor ?? null);
     },
     onSseEvent: (event, data) => {
       // Forward every agent-relevant event to the sidebar terminal so the
@@ -1104,15 +1143,17 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           router.replace("/login");
           return;
         }
-        const [{ models: modelRows, providers: providerRows, defaultModel: serverDefaultModel }, { chats: chatRows }, { agents: agentRows }] = await Promise.all([
+        const [{ models: modelRows, providers: providerRows, defaultModel: serverDefaultModel }, chatsPage, { agents: agentRows }] = await Promise.all([
           apiFetch<{ models: ModelInfo[]; providers?: ProviderMeta[]; defaultModel?: string }>("/api/models"),
-          apiFetch<{ chats: ChatListItem[] }>("/api/chats"),
+          apiFetch<ChatsPage>("/api/chats"),
           apiFetch<{ agents: CustomAgent[] }>("/api/agents").catch(() => ({ agents: [] as CustomAgent[] })),
         ]);
         setModels(modelRows);
         setProviderMeta(providerRows ?? []);
         if (serverDefaultModel) setDefaultModelId(serverDefaultModel);
-        setChats(chatRows);
+        setChats(chatsPage.chats);
+        setChatsHasMore(Boolean(chatsPage.hasMore));
+        setChatsNextCursor(chatsPage.nextCursor ?? null);
         setCustomAgents(agentRows);
 
         const pickDefault = serverDefaultModel || modelRows[0]?.id || "";
@@ -1417,9 +1458,31 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   }
 
   async function reloadChats() {
-    const { chats: rows } = await apiFetch<{ chats: ChatListItem[] }>("/api/chats");
-    setChats(rows);
-    return rows;
+    const page = await apiFetch<ChatsPage>("/api/chats");
+    setChats((prev) => mergeChats(prev, page.chats));
+    setChatsHasMore(Boolean(page.hasMore));
+    setChatsNextCursor(page.nextCursor ?? null);
+    return page.chats;
+  }
+
+  // Fetch the next page of the chat list and append it (deduped). Errors are
+  // swallowed so a transient failure leaves the current list + cursor intact,
+  // and the button remains available to retry.
+  async function loadMoreChats() {
+    if (loadingMoreChats || !chatsNextCursor) return;
+    setLoadingMoreChats(true);
+    try {
+      const page = await apiFetch<ChatsPage>(`/api/chats?cursor=${encodeURIComponent(chatsNextCursor)}`);
+      // Older page: append after the existing list (mergeChats(prev, x)
+      // prepends x, so pass the older page first to get [...prev, ...page]).
+      setChats((prev) => mergeChats(page.chats, prev));
+      setChatsHasMore(Boolean(page.hasMore));
+      setChatsNextCursor(page.nextCursor ?? null);
+    } catch {
+      // Keep the current cursor so the user can retry; leave the list intact.
+    } finally {
+      setLoadingMoreChats(false);
+    }
   }
 
   async function openChat(chatId: string, opts?: { skipHistory?: boolean }): Promise<boolean> {
@@ -2075,6 +2138,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 </div>
               </a>
             ))}
+            {chatsHasMore && chatsNextCursor && (
+              <button
+                type="button"
+                onClick={() => void loadMoreChats()}
+                disabled={loadingMoreChats}
+                className="mt-2 flex w-full items-center justify-center gap-1.5 border border-line bg-surface-soft px-3 py-2 font-mono text-[11px] text-slate-400 transition hover:border-line-strong hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {loadingMoreChats ? (
+                  <Loader2 className="mt-px h-3 w-3 animate-spin" />
+                ) : (
+                  <ChevronDown className="mt-px h-3 w-3" />
+                )}
+                {loadingMoreChats ? "Loading…" : "Load more"}
+              </button>
+            )}
           </div>
             </>
           )}
@@ -2493,7 +2571,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               />
 
               {pendingAttachments.length > 0 && (
-                <div className="flex max-h-[40%] shrink-0 flex-wrap gap-1.5 overflow-y-auto border-b border-line px-2.5 pt-2 pb-2">
+                <div ref={composerAttachmentsRef} className="flex max-h-[40%] shrink-0 flex-wrap gap-1.5 overflow-y-auto border-b border-line px-2.5 pt-2 pb-2">
                   {pendingAttachments.map((a) => {
                     const Icon = a.kind === "image" ? FileImage : a.kind === "pdf" ? FileText : File;
                     return (
@@ -2813,9 +2891,8 @@ function FilePreviewDialog({
   sessionId: string;
   onClose: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useFocusTrap<HTMLDivElement>(true);
   useEffect(() => {
-    dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -3001,9 +3078,8 @@ function AttachmentPreviewDialog({
   attachment: MessageAttachmentRef;
   onClose: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useFocusTrap<HTMLDivElement>(true);
   useEffect(() => {
-    dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -3310,7 +3386,7 @@ function CustomAgentsModal({
   onChange: () => Promise<CustomAgent[]>;
   onClose: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useFocusTrap<HTMLDivElement>(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState<DraftAgent | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -3326,11 +3402,6 @@ function CustomAgentsModal({
   useEffect(() => {
     draftRef.current = draft;
   }, [draft]);
-
-  // Focus the dialog container once on mount.
-  useEffect(() => {
-    dialogRef.current?.focus();
-  }, []);
 
   // Escape: close the editor if open, otherwise close the modal.
   useEffect(() => {

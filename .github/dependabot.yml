@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Workflow actions are pinned to immutable commit SHAs with a trailing
+  # `# vX` comment. Dependabot understands that form and opens PRs that bump
+  # both the SHA and the comment when a new release is tagged.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10

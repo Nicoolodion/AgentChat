@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { AttachmentKind } from "@/lib/chat-types";
@@ -9,6 +9,7 @@ import { env } from "@/lib/env";
 const FILE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 50;
+const MAX_TOTAL_UPLOAD_BYTES = MAX_FILE_SIZE_BYTES * 4;
 const MAX_TEXT_PER_ATTACHMENT = 128_000;
 const MAX_TOTAL_EXTRACTED_TEXT = 56_000;
 const MAX_PDF_IMAGE_PAGES = 100;
@@ -333,21 +334,39 @@ export function isOversizeModelError(err: unknown): boolean {
   );
 }
 
-export async function cleanupExpiredAttachmentsForUser(userId: string): Promise<void> {
+export async function cleanupExpiredAttachmentsForUser(
+  userId: string,
+  userKey: Buffer,
+): Promise<void> {
   const userDir = getUserDir(userId);
-  const cutoff = Date.now() - FILE_TTL_MS;
+  const now = Date.now();
 
   const entries = await readdir(userDir, { withFileTypes: true }).catch(() => []);
 
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    if (!entry.name.endsWith(".bin") && !entry.name.endsWith(".meta")) continue;
+    if (!entry.isFile() || !entry.name.endsWith(".meta")) continue;
 
-    const filePath = path.join(userDir, entry.name);
-    const fileStat = await stat(filePath).catch(() => null);
-    if (!fileStat) continue;
-    if (fileStat.mtimeMs > cutoff) continue;
-    await safeDeleteFile(filePath);
+    const attachmentId = entry.name.slice(0, -".meta".length);
+    const metaCipher = await readFile(
+      getAttachmentMetaPath(userId, attachmentId),
+      "utf8",
+    ).catch(() => null);
+    if (!metaCipher) continue;
+
+    let expiresAtMs = Number.NaN;
+    try {
+      const meta = JSON.parse(decryptString(metaCipher, userKey)) as StoredAttachmentMeta;
+      expiresAtMs = new Date(meta.expiresAt).getTime();
+    } catch {
+      continue;
+    }
+
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs > now) continue;
+
+    await Promise.all([
+      safeDeleteFile(getAttachmentMetaPath(userId, attachmentId)),
+      safeDeleteFile(getAttachmentDataPath(userId, attachmentId)),
+    ]);
   }
 }
 
@@ -371,7 +390,7 @@ export async function saveAttachmentForUser(input: {
   }
 
   await ensureUserDir(input.userId);
-  await cleanupExpiredAttachmentsForUser(input.userId);
+  await cleanupExpiredAttachmentsForUser(input.userId, input.userKey);
 
   const id = randomUUID().replace(/-/g, "");
   const nowIso = new Date().toISOString();
@@ -528,7 +547,7 @@ export async function prepareAttachmentsForModel(input: {
     throw new AttachmentError(`Attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`, 400);
   }
 
-  await cleanupExpiredAttachmentsForUser(input.userId);
+  await cleanupExpiredAttachmentsForUser(input.userId, input.userKey);
 
   const results: PreparedAttachment[] = new Array(ids.length);
   let nextIndex = 0;
@@ -664,4 +683,5 @@ export function appendAttachmentSummaryToMessage(prompt: string, attachments: Pr
 export const attachmentLimits = {
   maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
   maxAttachmentsPerMessage: MAX_ATTACHMENTS_PER_MESSAGE,
+  maxTotalUploadBytes: MAX_TOTAL_UPLOAD_BYTES,
 };

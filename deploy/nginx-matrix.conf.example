@@ -41,10 +41,12 @@ server {
     }
 
     # Admin / legacy endpoints (restrict to an internal allowlist, spec §4.5).
+    # The admin API must NOT be proxied to the public internet: allow only the
+    # proxy host itself and the LAN, then deny everything else.
     location /_conduit {
-        # allow 127.0.0.1;
-        # allow 192.168.0.0/16;
-        # deny all;
+        allow 127.0.0.1;
+        allow 192.168.0.0/16;
+        deny all;
         proxy_pass http://192.168.0.36:6167;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

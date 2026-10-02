@@ -29,7 +29,12 @@ from flask import Flask, request, jsonify, Response
 
 # Local helper module (same directory): persistent, streaming, leak-proof
 # Python execution. See python_exec.py for details.
-from python_exec import run_python, build_sanitized_env
+from python_exec import (
+    run_python,
+    build_sanitized_env,
+    extract_shell_hosts,
+    hostname_is_blocked,
+)
 from isolation import (
     alloc_ids,
     as_session_uid,
@@ -651,13 +656,16 @@ def is_shell_blacklisted(command: str) -> bool:
 
 # ── Shell egress defense-in-depth ─────────────────────────────────────────────
 # `sh -c` cannot be intercepted at the socket level (unlike ipython, which runs
-# through the patched Python wrapper), so we pre-scan the command for obvious
-# private-range targeting and for curl/wget flags that bypass normal DNS
-# resolution (--resolve/--connect-to/--interface pin an address even for a
-# public hostname). This complements the Python-level socket guard and the
-# HTTP(S)_PROXY env vars exported for shell subprocesses; it is string
-# matching, not a security boundary (the per-session UID + container netns
-# remain the real containment).
+# through the patched Python wrapper), so we pre-scan the command for private
+# targets: literal private/loopback/link-local IPs, curl/wget flags that bypass
+# normal DNS resolution (--resolve/--connect-to/--interface pin an address even
+# for a public hostname), AND hostnames found in URLs / bare host:port tokens
+# that DNS-resolve to a private/loopback/link-local range. This complements the
+# Python-level socket guard. It is string+resolution matching, NOT a security
+# boundary: obfuscation, encoding or a protocol other than http(s) can evade
+# it, and the real containment is the per-session UID + container netns +
+# host/gluetun firewall. NOTE: no HTTP(S)_PROXY env vars are exported to shell
+# subprocesses; this scan is all the shell path has.
 import ipaddress as _ipaddress
 
 _PRIVATE_IP_RE = re.compile(
@@ -676,12 +684,15 @@ _EGRESS_BYPASS_FLAGS = re.compile(
 
 
 def shell_command_has_blocked_egress(command: str) -> bool:
-    """True when the shell command visibly targets a private/LAN address or
-    uses flags that could bypass the egress policy."""
+    """True when the shell command visibly targets a private/LAN address,
+    resolves to one, or uses flags that could bypass the egress policy."""
     if _PRIVATE_IP_RE.search(command):
         return True
     if _EGRESS_BYPASS_FLAGS.search(command):
         return True
+    for host in extract_shell_hosts(command):
+        if hostname_is_blocked(host):
+            return True
     return False
 
 
@@ -1108,6 +1119,29 @@ def web_render() -> Response:
                     except Exception as e:
                         logger.warning(f"[web/render] add_cookies failed: {e}")
             page = context.new_page()
+
+            # SSRF guard for subresources: the top-level URL passed the lexical
+            # check above, but page JavaScript can still fetch internal services
+            # (app:3000, conduit:6167, metadata IPs) via <script>/<img>/fetch.
+            # Intercept every request and abort any whose host
+            # _block_private_route rejects — the same check used on the URL, so
+            # the already-validated navigation itself is not aborted. (Lexical
+            # only: a public hostname resolving to a private IP is not caught
+            # here; the host/gluetun firewall is the real boundary.)
+            def _intercept_private(route):
+                try:
+                    if _block_private_route(route.request.url):
+                        route.abort()
+                    else:
+                        route.continue_()
+                except Exception:
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+
+            context.route("**/*", _intercept_private)
+
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
             except Exception as e:

@@ -389,11 +389,11 @@ async function handleAgentMessage(input: {
         status: "idle",
         workspacePath: `/workspace/${chatId}`,
       },
-      update: {
-        status: "idle",
-        errorMessage: null,
-        completedAt: null,
-      },
+      // Do NOT write `status: "idle"` here — a concurrent/live run may already
+      // be thinking/executing and this upsert must not clobber it. The atomic
+      // claim below transitions terminal→thinking; a live row simply loses the
+      // claim and returns 409.
+      update: {},
     });
 
     // ── Atomic session claim (shared across all launch entrypoints) ────────
@@ -402,6 +402,10 @@ async function handleAgentMessage(input: {
     // requests could both pass before either set `thinking`.
     const claim = await claimAgentSessionForRun(agentSession.id);
     if (!claim.claimed) {
+      // Release the launch lock immediately: no stream is created on this path,
+      // so its `finally` (the normal release point) never runs. Without this the
+      // chat stays permanently locked after a lost claim.
+      agentLaunchLock.delete(chatId);
       return NextResponse.json(
         { error: claim.reason === "not_found" ? "Session not found." : "Agent is already running for this chat." },
         { status: 409 },

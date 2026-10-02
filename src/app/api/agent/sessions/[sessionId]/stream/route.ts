@@ -23,6 +23,11 @@ const encoder = new TextEncoder();
 const POLL_INTERVAL_MS = 2000;
 const MAX_STREAM_DURATION_MS = 15 * 60 * 1000;
 
+// SSE comment heartbeat: a long quiet turn (a slow tool, a model thinking with
+// no output) must still push bytes so intermediaries don't idle-drop the
+// connection. Comments are ignored by EventSource but keep the pipe warm.
+const HEARTBEAT_INTERVAL_MS = 15 * 1000;
+
 // Backpressure: when the ReadableStream queue is over this high-water mark of
 // *bytes*, drop non-live (replay) events and let the client tail the DB on
 // reconnect rather than buffering unbounded output for a slow reader.
@@ -30,6 +35,11 @@ const BACKPRESSURE_BYTES = 1 * 1024 * 1024;
 
 function sse(controller: ReadableStreamDefaultController, event: string, data: unknown) {
   const encoded = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
+}
+
+function sseComment(controller: ReadableStreamDefaultController, comment: string) {
+  const encoded = encoder.encode(`: ${comment}\n\n`);
   try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
 }
 
@@ -84,9 +94,13 @@ export async function GET(
     async start(controller) {
       let closed = false;
 
+      // Declared before safeClose so every close path clears it.
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
       const safeClose = () => {
         if (closed) return;
         closed = true;
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
         try { controller.close(); } catch {}
       };
 
@@ -210,6 +224,13 @@ export async function GET(
           safeClose();
           return;
         }
+
+        // 2b. Heartbeat while the session is running. Cleared by safeClose on
+        // every terminal path. Mirrors the enqueue path of `sse`.
+        heartbeatTimer = setInterval(() => {
+          if (closed) return;
+          sseComment(controller, "ping");
+        }, HEARTBEAT_INTERVAL_MS);
 
         // 3. Poll for tool-call state transitions + status changes while the
         // session is running. Uses a self-scheduling timeout so a slow DB poll

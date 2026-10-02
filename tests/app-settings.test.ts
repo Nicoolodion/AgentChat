@@ -42,7 +42,7 @@ describe("resolveAppSettings", () => {
   it("falls back to built-in defaults when nothing is configured", () => {
     setLegacyEnv({});
     const settings = resolveAppSettings(null);
-    expect(settings.registrationEnabled).toBe(true);
+    expect(settings.registrationEnabled).toBe(false);
     expect(settings.models.default).toBe(BUILTIN_APP_SETTINGS.models.default);
     expect(settings.models.title).toBe(BUILTIN_APP_SETTINGS.models.title);
     expect(settings.models.agentVision).toBe("");

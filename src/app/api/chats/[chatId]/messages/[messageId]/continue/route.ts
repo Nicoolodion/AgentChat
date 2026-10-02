@@ -66,7 +66,20 @@ export async function POST(
       return NextResponse.json({ error: "Only assistant messages can be continued." }, { status: 400 });
     }
 
-    const modelContextLength = await resolveModelContextLength(chat.model).catch(() => undefined);
+    // Custom Agent: re-apply its extra instructions AND its model so a continued
+    // turn keeps the same persona/model as the original send. Resolved the same
+    // way as the messages route (agent.model overrides the stored chat model).
+    let extraInstructions: string | undefined;
+    let effectiveModel = chat.model;
+    if (chat.customAgentId) {
+      const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
+      if (agent) {
+        extraInstructions = agent.systemPrompt;
+        effectiveModel = agent.model || chat.model;
+      }
+    }
+
+    const modelContextLength = await resolveModelContextLength(effectiveModel).catch(() => undefined);
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -84,17 +97,9 @@ export async function POST(
             maxMessages: 30,
           });
 
-          // Custom Agent: re-apply its extra instructions so a continued turn
-          // keeps the same persona/system context as the original send.
-          let extraInstructions: string | undefined;
-          if (chat.customAgentId) {
-            const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
-            if (agent) extraInstructions = agent.systemPrompt;
-          }
-
           completion = await streamCompletionWithCallbacks(
             {
-              model: chat.model,
+              model: effectiveModel,
               messages: [
                 {
                   role: "system",
@@ -172,7 +177,7 @@ export async function POST(
         sendSseEvent(controller, "done", {
           assistantMessage: updatedMessage ?? undefined,
           meta: {
-            selectedModel: chat.model,
+            selectedModel: effectiveModel,
             webSearchEnabled: chat.webSearchEnabled,
             providerModel: completion.providerModel,
             usagePromptTokens: completion.usagePromptTokens,

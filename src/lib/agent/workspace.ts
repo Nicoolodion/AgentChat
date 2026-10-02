@@ -22,10 +22,6 @@ import path from "node:path";
 import { env } from "@/lib/env";
 
 const WORKSPACE_ROOT = path.resolve(process.cwd(), env.AGENT_WORKSPACE_DIR);
-// Resolve the workspace root's real path once (symlinks on the root itself are
-// not part of any session's escape vector) so per-session containment checks
-// compare realpath-to-realpath.
-const WORKSPACE_ROOT_REAL = realpathSafeRoot(WORKSPACE_ROOT);
 
 function realpathSafeRoot(root: string): string {
   try {
@@ -50,8 +46,14 @@ function resolveWithinWorkspace(sessionId: string, filePath: string): string {
   const ws = getHostWorkspacePath(sessionId);
   const resolved = path.resolve(ws, filePath);
 
+  // Containment base is the SESSION dir, not the global workspace root —
+  // otherwise `../<other-session>/x` lexically passes against the global root
+  // while escaping this session. Fall back to the lexical path when the session
+  // dir doesn't exist yet (first upload/write).
+  const wsReal = realpathSafeRoot(ws);
+
   // First a cheap lexical check (rejects obvious `..` escapes early).
-  const normalizedWs = WORKSPACE_ROOT_REAL.split(path.sep).join("/").replace(/\/$/, "");
+  const normalizedWs = wsReal.split(path.sep).join("/").replace(/\/$/, "");
   const normalizedResolved = resolved.split(path.sep).join("/");
   if (
     !normalizedResolved.startsWith(normalizedWs + "/") &&

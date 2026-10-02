@@ -56,8 +56,15 @@ export async function resolveMobileAuth(request: Request): Promise<MobileAuthCon
   // SESSION_ENCRYPTION_KEY (exact mirror of the Session.wrappedUserKey pattern).
   // This lets the mobile context carry the same AES key used everywhere else
   // for at-rest decryption, without needing the user's password at request time.
-  const userKeyBase64 = decryptString(record.wrappedUserKeyCipher, getSessionKey());
-  const userKey = decodeKeyFromBase64(userKeyBase64, "mobile wrapped user key");
+  // A corrupt row (bad ciphertext / wrong key) must read as "unauthenticated"
+  // rather than throwing a 500 — mirrors loadSessionByToken in auth.ts.
+  let userKey: Buffer;
+  try {
+    const userKeyBase64 = decryptString(record.wrappedUserKeyCipher, getSessionKey());
+    userKey = decodeKeyFromBase64(userKeyBase64, "mobile wrapped user key");
+  } catch {
+    return null;
+  }
 
   await prisma.userMobileToken.update({
     where: { id: record.id },

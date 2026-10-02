@@ -146,21 +146,56 @@ export async function createChatForUser(input: {
   return chatToListItem(chat, input.userKey);
 }
 
+const DEFAULT_CHAT_PAGE_SIZE = 100;
+const MAX_CHAT_PAGE_SIZE = 200;
+
+/**
+ * Opaque pagination cursor: base64url of `${updatedAt.toISOString()}|${id}`.
+ * Decoding is defensive — any malformed cursor is ignored (treated as the
+ * first page) rather than throwing a 500.
+ */
+function encodeChatCursor(chat: { updatedAt: Date; id: string }): string {
+  return Buffer.from(`${chat.updatedAt.toISOString()}|${chat.id}`, "utf8").toString("base64url");
+}
+
+function decodeChatCursor(cursor: string | undefined): { updatedAt: Date; id: string } | null {
+  if (!cursor) return null;
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf8");
+    const sep = raw.indexOf("|");
+    if (sep < 0) return null;
+    const updatedAt = new Date(raw.slice(0, sep));
+    const id = raw.slice(sep + 1);
+    if (!id || Number.isNaN(updatedAt.getTime())) return null;
+    return { updatedAt, id };
+  } catch {
+    return null;
+  }
+}
+
 export async function listChatsForUser(
   userId: string,
   userKey: Buffer,
-  opts?: { limit?: number; cursorUpdatedAt?: Date },
-): Promise<ChatListItem[]> {
-  // Cap the sidebar list so a heavy user's many chats don't decrypt/sort
-  // unbounded. The client currently loads the first page; a cursor can be
-  // passed for future pagination. Default 100 matches the existing UI.
-  const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 200);
+  opts?: { limit?: number; cursor?: string },
+): Promise<{ chats: ChatListItem[]; hasMore: boolean; nextCursor: string | null }> {
+  // Cap the sidebar page so a heavy user's many chats don't decrypt/sort
+  // unbounded. Default 100 matches the existing UI. Cursor pagination is
+  // keyed on (updatedAt, id) so same-millisecond rows page deterministically.
+  const limit = Math.min(Math.max(opts?.limit ?? DEFAULT_CHAT_PAGE_SIZE, 1), MAX_CHAT_PAGE_SIZE);
+  const cursor = decodeChatCursor(opts?.cursor);
   const chats = await prisma.chat.findMany({
     where: {
       userId,
-      ...(opts?.cursorUpdatedAt ? { updatedAt: { lt: opts.cursorUpdatedAt } } : {}),
+      ...(cursor
+        ? {
+            OR: [
+              { updatedAt: { lt: cursor.updatedAt } },
+              { updatedAt: cursor.updatedAt, id: { lt: cursor.id } },
+            ],
+          }
+        : {}),
     },
-    orderBy: { updatedAt: "desc" },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     take: limit + 1,
     include: {
       messages: {
@@ -173,7 +208,7 @@ export async function listChatsForUser(
   const hasMore = chats.length > limit;
   if (hasMore) chats.pop();
 
-  return chats
+  const items = chats
     .map((chat) => {
       try {
         return chatToListItem(chat, userKey);
@@ -182,6 +217,13 @@ export async function listChatsForUser(
       }
     })
     .filter((c): c is ChatListItem => c !== null);
+
+  // Cursor is derived from the last DB row (the paging key), not the last
+  // successfully-decrypted item, so one bad row can't strand pagination.
+  const last = chats[chats.length - 1];
+  const nextCursor = hasMore && last ? encodeChatCursor(last) : null;
+
+  return { chats: items, hasMore, nextCursor };
 }
 
 export async function getChatDetailForUser(
@@ -193,7 +235,7 @@ export async function getChatDetailForUser(
     where: { id: chatId, userId },
     include: {
       messages: {
-        orderBy: { createdAt: "asc" },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       },
       agentSession: {
         select: { id: true, status: true },
@@ -238,7 +280,7 @@ export async function updateChatSettingsForUser(input: {
 }): Promise<ChatDetail | null> {
   const existing = await prisma.chat.findFirst({
     where: { id: input.chatId, userId: input.userId },
-    include: { messages: { orderBy: { createdAt: "asc" } }, agentSession: { select: { id: true, status: true } } },
+    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } } },
   });
 
   if (!existing) return null;
@@ -261,7 +303,7 @@ export async function updateChatSettingsForUser(input: {
           ? existing.customAgentId
           : input.customAgentId,
     },
-    include: { messages: { orderBy: { createdAt: "asc" } }, agentSession: { select: { id: true, status: true } } },
+    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } } },
   });
 
   return {
@@ -381,7 +423,7 @@ export async function appendMessageToChat(input: {
   if (chatMessageCount - MAX_MESSAGES_PER_CHAT >= PRUNE_INTERVAL) {
     const oldest = await prisma.message.findMany({
       where: { chatId: input.chatId },
-      orderBy: { createdAt: "asc" },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       take: chatMessageCount - MAX_MESSAGES_PER_CHAT,
       select: { id: true },
     });
@@ -496,17 +538,20 @@ export async function getConversationForModel(input: {
   userKey: Buffer;
   maxMessages?: number;
 }): Promise<Array<{ role: "system" | "user" | "assistant"; content: string }>> {
+  // Fetch the NEWEST N rows (desc) then reverse to chronological order. Ordering
+  // ascending with `take` returned the OLDEST N, so a long chat lost all recent
+  // context. `id` is the tiebreaker so same-millisecond rows stay deterministic.
   const rows = await prisma.message.findMany({
     where: {
       chatId: input.chatId,
       chat: { userId: input.userId },
       role: { in: ["system", "user", "assistant"] },
     },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     take: input.maxMessages ?? 30,
   });
 
-  return rows.map((row) => ({
+  return rows.reverse().map((row) => ({
     role: row.role as "system" | "user" | "assistant",
     content: decryptString(row.encryptedContent, input.userKey),
   }));

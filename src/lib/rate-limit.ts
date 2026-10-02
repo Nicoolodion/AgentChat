@@ -33,25 +33,50 @@ export async function enforceRateLimit(
       where: { key, count: { lt: maxRequests }, resetAt: { gt: now } },
       data: { count: { increment: 1 } },
     });
-    if (reincremented.count > 0 || reset.count > 0) {
+    if (reincremented.count > 0) {
       return { ok: true, retryAfterSeconds: 0 };
     }
+    // Someone else already claimed the reset (or the cap is below the claimed
+    // count): reject using the freshly written resetAt.
+    const retryAfterSeconds = Math.max(1, Math.ceil((resetAt.getTime() - Date.now()) / 1000));
+    return { ok: false, retryAfterSeconds };
   }
 
-  // Absent bucket (no expired row to reset): last-resort create. upsert is
-  // acceptable here because the row truly doesn't exist yet.
-  const existing = await prisma.rateLimitBucket.findUnique({ where: { key } });
-  if (!existing) {
-    await prisma.rateLimitBucket.upsert({
-      where: { key },
-      create: { key, count: 1, resetAt },
-      update: { count: 1, resetAt },
-    });
+  // Absent bucket (no expired row to reset): create it atomically. If a
+  // concurrent first request wins the race, our create is rejected by the
+  // unique constraint; re-run the conditional increment instead of resetting
+  // the winner's count (an upsert with `update: { count: 1 }` would under-count
+  // every concurrent first request).
+  try {
+    await prisma.rateLimitBucket.create({ data: { key, count: 1, resetAt } });
+    return { ok: true, retryAfterSeconds: 0 };
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+  }
+
+  const incrementedAfterCreate = await prisma.rateLimitBucket.updateMany({
+    where: { key, count: { lt: maxRequests }, resetAt: { gt: now } },
+    data: { count: { increment: 1 } },
+  });
+  if (incrementedAfterCreate.count > 0) {
     return { ok: true, retryAfterSeconds: 0 };
   }
 
-  const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt.getTime() - Date.now()) / 1000));
+  const existing = await prisma.rateLimitBucket.findUnique({ where: { key } });
+  const retryAfterSeconds = existing
+    ? Math.max(1, Math.ceil((existing.resetAt.getTime() - Date.now()) / 1000))
+    : windowSeconds;
   return { ok: false, retryAfterSeconds };
+}
+
+/** Prisma unique-constraint violation (P2002) raised when a concurrent request
+ *  created the bucket first. */
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "P2002"
+  );
 }
 
 export async function cleanupExpiredBuckets(): Promise<number> {

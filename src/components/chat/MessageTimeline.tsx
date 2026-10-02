@@ -179,6 +179,35 @@ function StepBody({ step, isStreaming }: { step: TimelineStep; isStreaming: bool
   return <TextStep text={step.text} isStreaming={isStreaming} />;
 }
 
+/**
+ * Renders markdown images without auto-loading remote URLs. A model-emitted
+ * `![](https://evil/x)` would otherwise make the browser fetch the image as
+ * soon as the message renders (tracking/leak). Remote sources (an absolute
+ * scheme other than data:/blob:, or a protocol-relative `//host/…`) render as
+ * an inert link/label; local sources (`/…`, `data:`, `blob:`) still render.
+ */
+function SafeImage({ src, alt }: { src?: string | Blob; alt?: string }) {
+  const url = typeof src === "string" ? src.trim() : "";
+  if (!url) return null;
+  const isRemote = /^[a-z][a-z0-9+.-]*:/i.test(url)
+    ? !/^(data|blob):/i.test(url)
+    : url.startsWith("//");
+  if (isRemote) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-accent underline underline-offset-2 hover:text-accent/80"
+      >
+        {alt ? `[image: ${alt}]` : "[remote image]"}
+      </a>
+    );
+  }
+  // eslint-disable-next-line @next/next/no-img-element -- markdown images are user content and cannot use next/image's optimizer
+  return <img src={url} alt={alt ?? ""} className="my-1.5 max-h-96 max-w-full border border-line" />;
+}
+
 function ReasoningStep({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const preview = useMemo(() => buildPreview(text, 140), [text]);
@@ -201,6 +230,12 @@ function ReasoningStep({ text }: { text: string }) {
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
+              a: ({ href, children }) => (
+                <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
+                  {children}
+                </a>
+              ),
+              img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
               pre: ({ children }) => (
                 <CodeBlock
                   preClassName="overflow-x-auto border border-line bg-background p-2 text-[10px] leading-relaxed text-slate-300"
@@ -363,6 +398,7 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
               {children}
             </a>
           ),
+          img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
           blockquote: ({ children }) => (
             <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">
               {children}
