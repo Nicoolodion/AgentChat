@@ -95,12 +95,22 @@ export type ProviderMeta = { id: string; displayName: string; isDefault: boolean
  * The owning user can run a chat "as" one of these instead of picking a bare
  * model; the preset's model + extra instructions + default files then apply.
  */
+/**
+ * Runtime mode a custom agent presets. "undefined" lets the user pick live
+ * (the historical behavior); "chat" forces classical non-agent mode; "agent"
+ * forces agent mode; "character" opens the character-builder experience and is
+ * only selectable/creatable by admin users.
+ */
+export const AGENT_MODES = ["undefined", "chat", "agent", "character"] as const;
+export type AgentMode = (typeof AGENT_MODES)[number];
+
 export type CustomAgent = {
   id: string;
   name: string;
   description: string | null;
   systemPrompt: string;
   model: string;
+  agentMode: AgentMode;
   defaultAttachmentIds: string[];
   createdAt: string;
   updatedAt: string;

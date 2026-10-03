@@ -1,6 +1,10 @@
 import { prisma } from "@/lib/prisma";
 import { normalizeDefaultModel } from "@/lib/providers";
-import type { CustomAgent } from "@/lib/chat-types";
+import { AGENT_MODES, type AgentMode, type CustomAgent } from "@/lib/chat-types";
+
+function coerceAgentMode(value: string | null | undefined): AgentMode {
+  return AGENT_MODES.includes(value as AgentMode) ? (value as AgentMode) : "undefined";
+}
 
 function rowToAgent(row: {
   id: string;
@@ -8,6 +12,7 @@ function rowToAgent(row: {
   description: string | null;
   systemPrompt: string;
   model: string;
+  agentMode: string;
   defaultAttachmentIds: string;
   createdAt: Date;
   updatedAt: Date;
@@ -27,6 +32,7 @@ function rowToAgent(row: {
     description: row.description,
     systemPrompt: row.systemPrompt,
     model: row.model,
+    agentMode: coerceAgentMode(row.agentMode),
     defaultAttachmentIds: ids,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -57,6 +63,7 @@ export type CustomAgentInput = {
   description?: string | null;
   systemPrompt: string;
   model: string;
+  agentMode?: AgentMode;
   defaultAttachmentIds?: string[];
 };
 
@@ -71,6 +78,7 @@ export async function createCustomAgentForUser(
       description: input.description ? input.description.trim().slice(0, 500) : null,
       systemPrompt: input.systemPrompt,
       model: normalizeDefaultModel(input.model),
+      agentMode: coerceAgentMode(input.agentMode),
       defaultAttachmentIds: JSON.stringify((input.defaultAttachmentIds ?? []).slice(0, 50)),
     },
   });
@@ -93,6 +101,7 @@ export async function updateCustomAgentForUser(
     data.description = input.description ? input.description.trim().slice(0, 500) : null;
   if (input.systemPrompt !== undefined) data.systemPrompt = input.systemPrompt;
   if (input.model !== undefined) data.model = normalizeDefaultModel(input.model);
+  if (input.agentMode !== undefined) data.agentMode = coerceAgentMode(input.agentMode);
   if (input.defaultAttachmentIds !== undefined)
     data.defaultAttachmentIds = JSON.stringify(input.defaultAttachmentIds.slice(0, 50));
 

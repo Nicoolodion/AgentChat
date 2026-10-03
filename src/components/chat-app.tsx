@@ -49,9 +49,13 @@ import {
   AgentSidebar,
   useAgent,
 } from "@/components/agent";
+import { CharacterPanel, SectionEditorOverlay } from "@/components/character/CharacterPanel";
+import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
+import type { CharacterSection } from "@/lib/character/card";
 import { useFocusTrap } from "@/components/admin/admin-ui";
 
 import type {
+  AgentMode,
   ChatDetail,
   ChatListItem,
   ChatMessage,
@@ -763,6 +767,15 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // Custom Agents: user-defined presets selectable instead of a bare model.
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
   const [agentsModalOpen, setAgentsModalOpen] = useState(false);
+  // Character experience state: the bottom-right section list re-reads when
+  // `characterRefreshKey` bumps (agent wrote a file / user saved), the editor
+  // overlay tracks the selected section, and the left rail defaults to Chat.
+  const [characterRefreshKey, setCharacterRefreshKey] = useState(0);
+  const [characterEdit, setCharacterEdit] = useState<{
+    filePath: string;
+    section: CharacterSection;
+  } | null>(null);
+  const [characterSidebarTab, setCharacterSidebarTab] = useState<"chat" | "character">("chat");
 
   // ── Resizable composer ────────────────────────────────────────────────────
   // The chat bar at the bottom can be dragged taller/shorter via the grip
@@ -1097,6 +1110,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       if (!agent.isAgentMode) return;
       const forwarded = forwardAgentEvent(event, data);
       if (forwarded) agent.processSseEvent(forwarded.event, forwarded.data);
+      // Character sheets live on disk: re-read the section panel whenever the
+      // agent finishes a file-writing tool (or the run completes), so the user
+      // sees AI edits without a manual refresh.
+      const toolName = (data as { toolName?: string }).toolName;
+      if (
+        event === "done" ||
+        event === "artifact" ||
+        (event === "tool_done" &&
+          (toolName === "file_write" ||
+            toolName === "file_edit" ||
+            toolName === "file_move" ||
+            toolName === "file_delete"))
+      ) {
+        setCharacterRefreshKey((k) => k + 1);
+      }
     },
     onSendError: (text, attachments) => {
       // The send failed before any content streamed (network error, 4xx/5xx,
@@ -1320,26 +1348,78 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     return customAgents.find((a) => a.id === activeChat.customAgentId) ?? null;
   }, [activeChat?.customAgentId, customAgents]);
 
+  // Character mode: active chat is bound to a Custom Agent whose preset mode is
+  // "character". Without an active chat we fall back to whether a character
+  // chat was last opened is not tracked — the layout is purely chat-driven.
+  const isCharacterMode = activeCustomAgent?.agentMode === "character";
+  const characterAgents = useMemo(
+    () => customAgents.filter((a) => a.agentMode === "character"),
+    [customAgents],
+  );
+  const characterAgentIds = useMemo(() => new Set(characterAgents.map((a) => a.id)), [characterAgents]);
+  const characterChats = useMemo(
+    () => chats.filter((c) => c.customAgentId && characterAgentIds.has(c.customAgentId)),
+    [chats, characterAgentIds],
+  );
+  // Outside Character mode the sidebar shows only ordinary chats; Character
+  // chats live exclusively under the Character agent's workspace.
+  const normalChats = useMemo(
+    () => chats.filter((c) => !(c.customAgentId && characterAgentIds.has(c.customAgentId))),
+    [chats, characterAgentIds],
+  );
+
+  // Character chats run in agent mode unconditionally, so make sure the session
+  // (and its workspace with output/) exists as soon as such a chat is opened —
+  // the file explorer and section panel need it before the first message.
+  const activeChatId = activeChat?.id;
+  const { agentSession: currentAgentSession, isInitializing: agentInitializing, ensureAgentSession } = agent;
+  useEffect(() => {
+    if (!isCharacterMode) return;
+    if (!activeChatId || activeChatId === NEW_CHAT_ID) return;
+    if (currentAgentSession || agentInitializing) return;
+    void ensureAgentSession();
+  }, [isCharacterMode, activeChatId, currentAgentSession, agentInitializing, ensureAgentSession]);
+
   async function reloadAgents() {
     const { agents } = await apiFetch<{ agents: CustomAgent[] }>("/api/agents").catch(() => ({ agents: [] as CustomAgent[] }));
     setCustomAgents(agents);
     return agents;
   }
 
+  // Start a fresh chat bound to a Character agent. Character chats need a
+  // persisted id immediately (their workspace output/ holds the sheets), so we
+  // create the chat rather than deferring until the first message.
+  async function startCharacterChat(selected: CustomAgent) {
+    setCharacterSidebarTab("chat");
+    try {
+      const { chat } = await apiFetch<{ chat: ChatListItem }>("/api/chats", {
+        method: "POST",
+        body: JSON.stringify({ customAgentId: selected.id, model: selected.model }),
+      });
+      await openChat(chat.id);
+    } catch {
+      // ignore — the sidebar keeps the previous selection
+    }
+  }
+
   // Bind (or unbind) the active chat to a Custom Agent. Switching agents also
   // sets the chat's model to the agent's model so the runtime uses it.
   async function selectAgent(agentId: string | null) {
     if (!activeChat) return;
-    const agent = agentId ? customAgents.find((a) => a.id === agentId) : null;
+    const selected = agentId ? customAgents.find((a) => a.id === agentId) ?? null : null;
     if (activeChat.id === NEW_CHAT_ID) {
-      setActiveChat((c) => (c ? { ...c, customAgentId: agentId, model: agent?.model ?? c.model } : c));
+      if (selected?.agentMode === "character") {
+        await startCharacterChat(selected);
+        return;
+      }
+      setActiveChat((c) => (c ? { ...c, customAgentId: agentId, model: selected?.model ?? c.model } : c));
       return;
     }
     const { chat } = await apiFetch<{ chat: ChatDetail }>(`/api/chats/${activeChat.id}`, {
       method: "PATCH",
       body: JSON.stringify({
         customAgentId: agentId,
-        model: agent?.model,
+        model: selected?.model,
       }),
     });
     setActiveChat(chat);
@@ -1455,6 +1535,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     setMessageInput("");
     setPendingAttachments([]);
     if (!opts?.skipHistory) pushChatUrl(NEW_CHAT_ID, { replace: opts?.replace });
+  }
+
+  // "New" in the sidebar: in character mode a plain new chat would drop out of
+  // the character layout, so start a fresh chat bound to a Character agent.
+  function handleNewChat() {
+    if (isCharacterMode) {
+      const target =
+        activeCustomAgent?.agentMode === "character" ? activeCustomAgent : characterAgents[0];
+      if (target) {
+        void startCharacterChat(target);
+        return;
+      }
+    }
+    const fallbackModel = activeChat?.model ?? (defaultModelId || models[0]?.id);
+    startNewChat(fallbackModel);
   }
 
   async function reloadChats() {
@@ -1880,6 +1975,11 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // there is no session yet (it is created when the first message is sent), so
   // we must not reserve an empty column for it.
   const showAgentSidebar = agent.isAgentMode && !!agent.agentSession;
+  // Character mode always reserves the right rail (split files + sections) and
+  // keeps it open; the standard agent rail still honors its collapse toggle.
+  const showCharacterRail = isCharacterMode && !!agent.agentSession;
+  const showRightRail = showAgentSidebar || showCharacterRail;
+  const rightRailOpen = isCharacterMode ? true : agent.sidebarOpen;
 
   if (loading) {
     return (
@@ -1911,11 +2011,11 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           // The left grip column only exists while the sidebar is expanded —
           // the grip element is unmounted when collapsed, so the template must
           // drop its column too or `main` would shift into the 6px slot.
-          showAgentSidebar && agent.sidebarOpen
+          showRightRail && rightRailOpen
             ? leftSidebarCollapsed
               ? "xl:grid-cols-[var(--left-w)_minmax(0,1fr)_6px_var(--agent-w)]"
               : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_6px_var(--agent-w)]"
-            : showAgentSidebar
+            : showRightRail
               ? leftSidebarCollapsed
                 ? "xl:grid-cols-[var(--left-w)_minmax(0,1fr)_48px]"
                 : "xl:grid-cols-[var(--left-w)_6px_minmax(0,1fr)_48px]"
@@ -1952,7 +2052,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 onClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                   e.preventDefault();
-                  startNewChat(activeChat?.model ?? (defaultModelId || models[0]?.id));
+                  handleNewChat();
                 }}
                 aria-label="New chat"
                 title="New chat (Ctrl+N)"
@@ -1982,7 +2082,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 onClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                   e.preventDefault();
-                  startNewChat(activeChat?.model ?? (defaultModelId || models[0]?.id));
+                  handleNewChat();
                 }}
                 className="inline-flex items-center gap-1.5 border border-line-strong bg-surface-raised px-2.5 py-1.5 text-xs font-medium text-slate-100 transition hover:border-accent/50 hover:text-accent"
               >
@@ -2004,6 +2104,30 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             <span className="truncate">{me?.user?.username ?? "anonymous"}</span>
           </div>
 
+          {/* Character mode: navbar switching the left rail between the character
+              chat list (default) and the list of Character agents. */}
+          {isCharacterMode && (
+            <div className="mb-3 flex border-b border-line px-3">
+              {(["chat", "character"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  onClick={() => setCharacterSidebarTab(tab)}
+                  className={cn(
+                    "relative px-3 py-2 font-mono text-[11px] uppercase tracking-wide transition",
+                    characterSidebarTab === tab
+                      ? "text-white"
+                      : "text-slate-500 hover:text-slate-300",
+                  )}
+                >
+                  {tab === "chat" ? "Chat" : "Character"}
+                  {characterSidebarTab === tab && (
+                    <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-agent" />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
           {otherActiveRunCount > 0 && (
             <div className="mb-4 flex items-center gap-2 border border-agent/30 bg-agent-dim/25 px-3 py-2 font-mono text-[11px] text-agent">
               <span className="relative flex h-1.5 w-1.5 shrink-0">
@@ -2014,8 +2138,27 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             </div>
           )}
 
+          {isCharacterMode && characterSidebarTab === "character" ? (
+            <div className="max-h-[calc(100vh-212px)] space-y-1 overflow-y-auto px-2 pb-4">
+              {characterAgents.length === 0 && (
+                <p className="px-1 py-6 text-center font-mono text-[11px] text-slate-500">
+                  No Character agents yet. Open Agents, create one, and set its Agent Mode to Character.
+                </p>
+              )}
+              {characterAgents.map((a) => (
+                <button
+                  key={a.id}
+                  onClick={() => void startCharacterChat(a)}
+                  className="block w-full border border-line bg-surface-soft px-3 py-2 text-left transition hover:border-agent/50 hover:bg-surface-raised"
+                >
+                  <div className="truncate text-sm font-medium text-white">{a.name}</div>
+                  <div className="truncate font-mono text-[10px] text-slate-500">{a.description ?? a.model}</div>
+                </button>
+              ))}
+            </div>
+          ) : (
           <div className="max-h-[calc(100vh-212px)] space-y-0.5 overflow-y-auto px-2 pb-4">
-            {chats.map((c) => (
+            {(isCharacterMode ? characterChats : normalChats).map((c) => (
               <a
                 key={c.id}
                 href={`/chat/${c.id}`}
@@ -2154,6 +2297,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               </button>
             )}
           </div>
+          )}
             </>
           )}
         </aside>
@@ -2375,16 +2519,18 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 </label>
               )}
 
-              <AgentModeToggle
-                isOn={agent.isAgentMode}
-                isInitializing={agent.isInitializing}
-                locked={agent.modeLocked}
-                onToggle={() => void agent.toggleAgentMode()}
-              />
+              {!isCharacterMode && (
+                <AgentModeToggle
+                  isOn={agent.isAgentMode}
+                  isInitializing={agent.isInitializing}
+                  locked={agent.modeLocked}
+                  onToggle={() => void agent.toggleAgentMode()}
+                />
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
-              {showAgentSidebar && (
+              {showRightRail && (
                 <button
                   onClick={() => setMobileAgentSidebarOpen(true)}
                   className="inline-flex items-center justify-center border border-line bg-surface p-1.5 text-slate-400 hover:text-slate-200 xl:hidden"
@@ -2761,10 +2907,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               onClose={() => setAgentFilePreview(null)}
             />
           )}
+
+          {/* Character section editor overlay */}
+          {characterEdit && agent.agentSession && (
+            <SectionEditorOverlay
+              sessionId={agent.agentSession.id}
+              filePath={characterEdit.filePath}
+              section={characterEdit.section}
+              onClose={() => setCharacterEdit(null)}
+              onSaved={() => setCharacterRefreshKey((k) => k + 1)}
+            />
+          )}
         </main>
 
         {/* ── Right: agent sidebar ───────────────────────────────────────── */}
-        {showAgentSidebar && agent.sidebarOpen && (
+        {showRightRail && rightRailOpen && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -2799,29 +2956,38 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             />
           </div>
         )}
-        {showAgentSidebar && agent.agentSession && (
+        {showRightRail && agent.agentSession && (
           <div className="hidden xl:block">
-            <AgentSidebar
-              open={agent.sidebarOpen}
-              width={agentWidthDrag ?? agentSidebarWidth}
-              onToggle={agent.sidebarOpen ? agent.closeSidebar : agent.openSidebar}
-              activeTab={agent.activeTab}
-              onSetTab={agent.setActiveTab}
-              sessionId={agent.agentSession.id}
-              artifacts={agent.artifacts}
-              plan={agent.plan}
-              isExecuting={agent.isExecuting}
-              terminalEntries={agent.terminalEntries}
-              onClearTerminal={agent.clearTerminal}
-              onPreviewFile={(f) => setAgentFilePreview(f)}
-            />
+            {isCharacterMode ? (
+              <CharacterRail
+                sessionId={agent.agentSession.id}
+                refreshKey={characterRefreshKey}
+                onEditSection={(filePath, section) => setCharacterEdit({ filePath, section })}
+                onPreviewFile={(f) => setAgentFilePreview(f)}
+              />
+            ) : (
+              <AgentSidebar
+                open={agent.sidebarOpen}
+                width={agentWidthDrag ?? agentSidebarWidth}
+                onToggle={agent.sidebarOpen ? agent.closeSidebar : agent.openSidebar}
+                activeTab={agent.activeTab}
+                onSetTab={agent.setActiveTab}
+                sessionId={agent.agentSession.id}
+                artifacts={agent.artifacts}
+                plan={agent.plan}
+                isExecuting={agent.isExecuting}
+                terminalEntries={agent.terminalEntries}
+                onClearTerminal={agent.clearTerminal}
+                onPreviewFile={(f) => setAgentFilePreview(f)}
+              />
+            )}
           </div>
         )}
       </div>
 
       {/* Mobile agent sidebar drawer: the right rail is grid-only above xl, so
           on phones/tablets we surface it as a slide-in overlay instead. */}
-      {showAgentSidebar && agent.agentSession && mobileAgentSidebarOpen && (
+      {showRightRail && agent.agentSession && mobileAgentSidebarOpen && (
         <div className="animate-overlay-in fixed inset-0 z-50 flex justify-end xl:hidden">
           <div
             className="absolute inset-0 bg-background/70 backdrop-blur-sm"
@@ -2829,7 +2995,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           />
           <div className="animate-panel-in relative h-full w-[88vw] max-w-[380px] border-l border-line-strong bg-surface">
             <div className="flex items-center justify-between border-b border-line px-3 py-2">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-agent">Agent Panel</span>
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-agent">
+                {isCharacterMode ? "Character" : "Agent Panel"}
+              </span>
               <button
                 onClick={() => setMobileAgentSidebarOpen(false)}
                 className="rounded-sm border border-line bg-surface-soft p-1.5 text-slate-400 transition hover:text-white"
@@ -2839,19 +3007,30 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               </button>
             </div>
             <div className="h-[calc(100%-41px)]">
-              <AgentSidebar
-                open
-                onToggle={() => setMobileAgentSidebarOpen(false)}
-                activeTab={agent.activeTab}
-                onSetTab={agent.setActiveTab}
-                sessionId={agent.agentSession.id}
-                artifacts={agent.artifacts}
-                plan={agent.plan}
-                isExecuting={agent.isExecuting}
-                terminalEntries={agent.terminalEntries}
-                onClearTerminal={agent.clearTerminal}
-                onPreviewFile={(f) => { setAgentFilePreview(f); }}
-              />
+              {isCharacterMode ? (
+                <CharacterRail
+                  sessionId={agent.agentSession.id}
+                  refreshKey={characterRefreshKey}
+                  onEditSection={(filePath, section) => setCharacterEdit({ filePath, section })}
+                  onPreviewFile={(f) => {
+                    setAgentFilePreview(f);
+                  }}
+                />
+              ) : (
+                <AgentSidebar
+                  open
+                  onToggle={() => setMobileAgentSidebarOpen(false)}
+                  activeTab={agent.activeTab}
+                  onSetTab={agent.setActiveTab}
+                  sessionId={agent.agentSession.id}
+                  artifacts={agent.artifacts}
+                  plan={agent.plan}
+                  isExecuting={agent.isExecuting}
+                  terminalEntries={agent.terminalEntries}
+                  onClearTerminal={agent.clearTerminal}
+                  onPreviewFile={(f) => { setAgentFilePreview(f); }}
+                />
+              )}
             </div>
           </div>
         </div>
@@ -2872,10 +3051,40 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           providerMeta={providerMeta}
           defaultModelId={defaultModelId}
           agents={customAgents}
+          isAdmin={me?.isAdmin ?? false}
           onChange={reloadAgents}
           onClose={() => setAgentsModalOpen(false)}
         />
       )}
+    </div>
+  );
+}
+
+// ── Character rail (files on top, sections on the bottom) ────────────────────
+
+function CharacterRail({
+  sessionId,
+  refreshKey,
+  onEditSection,
+  onPreviewFile,
+}: {
+  sessionId: string;
+  refreshKey: number;
+  onEditSection: (filePath: string, section: CharacterSection) => void;
+  onPreviewFile: (file: { path: string; name: string; mimeType: string }) => void;
+}) {
+  return (
+    <div className="flex h-full w-full flex-col border-l border-line bg-surface">
+      <div className="flex h-1/2 min-h-0 flex-col border-b border-line">
+        <AgentFileExplorer sessionId={sessionId} onPreview={onPreviewFile} />
+      </div>
+      <div className="flex h-1/2 min-h-0 flex-col">
+        <CharacterPanel
+          sessionId={sessionId}
+          refreshKey={refreshKey}
+          onEditSection={onEditSection}
+        />
+      </div>
     </div>
   );
 }
@@ -3364,11 +3573,12 @@ type DraftAgent = {
   description: string;
   systemPrompt: string;
   model: string;
+  agentMode: AgentMode;
   defaultFiles: UploadedAttachment[];
 };
 
 function emptyDraft(modelId: string): DraftAgent {
-  return { name: "", description: "", systemPrompt: "", model: modelId, defaultFiles: [] };
+  return { name: "", description: "", systemPrompt: "", model: modelId, agentMode: "undefined", defaultFiles: [] };
 }
 
 function CustomAgentsModal({
@@ -3376,6 +3586,7 @@ function CustomAgentsModal({
   providerMeta,
   defaultModelId,
   agents,
+  isAdmin,
   onChange,
   onClose,
 }: {
@@ -3383,6 +3594,7 @@ function CustomAgentsModal({
   providerMeta: ProviderMeta[];
   defaultModelId: string;
   agents: CustomAgent[];
+  isAdmin: boolean;
   onChange: () => Promise<CustomAgent[]>;
   onClose: () => void;
 }) {
@@ -3451,6 +3663,7 @@ function CustomAgentsModal({
         description: draft.description || null,
         systemPrompt: draft.systemPrompt,
         model: draft.model,
+        agentMode: draft.agentMode,
         defaultAttachmentIds: draft.defaultFiles.map((f) => f.id),
       };
       if (draft.id) {
@@ -3486,6 +3699,7 @@ function CustomAgentsModal({
       description: agent.description ?? "",
       systemPrompt: agent.systemPrompt,
       model: agent.model,
+      agentMode: isAdmin || agent.agentMode !== "character" ? agent.agentMode : "undefined",
       // We don't fetch the stored attachment metadata back (ids are enough for
       // persistence); show a count placeholder.
       defaultFiles: agent.defaultAttachmentIds.map((id, i) => ({
@@ -3616,6 +3830,26 @@ function CustomAgentsModal({
                   disabled={saving}
                 />
               </div>
+
+              <label className="mb-1 block font-mono text-[11px] text-slate-500">Agent Mode</label>
+              <select
+                value={draft.agentMode}
+                onChange={(e) => setDraft({ ...draft, agentMode: e.target.value as AgentMode })}
+                disabled={saving}
+                className="mb-1 w-full cursor-pointer border border-line bg-background px-2.5 py-1.5 text-sm text-white outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-agent focus-visible:outline-offset-1 sm:text-base"
+              >
+                <option className="bg-surface" value="undefined">Undefined (choose live)</option>
+                <option className="bg-surface" value="chat">Chat (classical, non-agent)</option>
+                <option className="bg-surface" value="agent">Agent</option>
+                {isAdmin && (
+                  <option className="bg-surface" value="character">Character</option>
+                )}
+              </select>
+              <p className="mb-3 text-[11px] text-slate-500">
+                {draft.agentMode === "character"
+                  ? "Character opens the character-builder workspace (sheets in output/, section editor, lorebooks)."
+                  : "Undefined lets the user toggle agent mode live; Chat/Agent force the mode for every chat using this agent."}
+              </p>
 
               <label className="mb-1 block font-mono text-[11px] text-slate-500">Extra instructions</label>
               <textarea

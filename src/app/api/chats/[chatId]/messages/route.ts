@@ -24,6 +24,7 @@ import {
 } from "@/lib/chat-store";
 import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
+import { buildCharacterInstructions } from "@/lib/agent/character-prompt";
 import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength, describeCompletionError } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
@@ -41,6 +42,23 @@ const schema = z.object({
 const encoder = new TextEncoder();
 
 const agentLaunchLock = new Map<string, true>();
+
+/**
+ * Fold a bound Custom Agent's instructions into the system prompt. Character
+ * agents additionally receive the character-builder guidance (JSON schema +
+ * formatting rules) so the model knows how to collaborate on character sheets.
+ */
+function buildCustomAgentSystemPrompt(agent: {
+  systemPrompt: string;
+  agentMode: string;
+}): string {
+  if (agent.agentMode === "character") {
+    return [agent.systemPrompt.trim(), buildCharacterInstructions()]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  return agent.systemPrompt;
+}
 
 function sendSseEvent(controller: ReadableStreamDefaultController, event: string, data: unknown) {
   const encoded = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -82,9 +100,29 @@ export async function POST(
     // If this is the first message, lock the mode to whatever the client sent.
     let agentEnabled = parsed.data.agentEnabled ?? false;
 
+    // A bound Custom Agent with an explicit agentMode presets the runtime mode
+    // and overrides the client's live choice (that is the point of the Agent
+    // Mode dropdown). "undefined" keeps the historical live behavior.
+    let boundAgentMode: string | undefined;
+    if (chat.customAgentId) {
+      const boundAgent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
+      if (boundAgent) boundAgentMode = boundAgent.agentMode;
+    }
+    if (boundAgentMode === "agent" || boundAgentMode === "character") {
+      agentEnabled = true;
+    } else if (boundAgentMode === "chat") {
+      agentEnabled = false;
+    }
+
     if (chat.agentModeLocked !== null) {
-      // Chat is already locked — respect the stored mode
+      // Chat is already locked — respect the stored mode, unless an explicit
+      // preset overrides it (see above).
       agentEnabled = chat.agentModeLocked;
+      if (boundAgentMode === "agent" || boundAgentMode === "character") {
+        agentEnabled = true;
+      } else if (boundAgentMode === "chat") {
+        agentEnabled = false;
+      }
     } else {
       // No mode locked yet — lock it now before proceeding
       await prisma.chat.update({
@@ -119,7 +157,7 @@ export async function POST(
       if (chat.customAgentId) {
         const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
         if (agent) {
-          customAgentSystemPrompt = agent.systemPrompt;
+          customAgentSystemPrompt = buildCustomAgentSystemPrompt(agent);
           customAgentModel = agent.model || undefined;
           defaultAttachmentIds = agent.defaultAttachmentIds;
         } else {
@@ -177,7 +215,7 @@ export async function POST(
     if (chat.customAgentId) {
       const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
       if (agent) {
-        customAgentSystemPrompt = agent.systemPrompt;
+        customAgentSystemPrompt = buildCustomAgentSystemPrompt(agent);
         effectiveModel = agent.model || chat.model;
         if (agent.defaultAttachmentIds.length > 0) {
           const defaultAtts = await prepareAttachmentsTolerant({

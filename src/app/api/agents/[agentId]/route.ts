@@ -7,13 +7,16 @@ import {
   updateCustomAgentForUser,
 } from "@/lib/custom-agents";
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { AGENT_MODES } from "@/lib/chat-types";
 
 const updateSchema = z.object({
   name: z.string().min(1).max(80).optional(),
   description: z.string().max(500).optional().nullable(),
   systemPrompt: z.string().max(20000).optional(),
   model: z.string().min(1).max(150).regex(/^[a-zA-Z0-9/._:-]+$/).optional(),
+  agentMode: z.enum(AGENT_MODES).optional(),
   defaultAttachmentIds: z.array(z.string().min(1).max(120)).max(50).optional(),
 });
 
@@ -51,6 +54,13 @@ export async function PATCH(
   }
 
   const { agentId } = await context.params;
+
+  // The "character" mode is admin-only (fails closed to avoid leaking that the
+  // feature exists to non-admins).
+  if (parsed.data.agentMode === "character" && !isAdminIdentity(auth)) {
+    return NextResponse.json({ error: "Agent not found" }, { status: 404 });
+  }
+
   const updated = await updateCustomAgentForUser(auth.userId, agentId, parsed.data);
   if (!updated) {
     return NextResponse.json({ error: "Agent not found" }, { status: 404 });

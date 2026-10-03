@@ -113,10 +113,49 @@ export function useAgent(chatId: string | undefined) {
     }
   }, [chatId, state.isAgentMode, state.modeLocked]);
 
+  // Eagerly create the agent session (and its workspace) for a chat that must
+  // run in agent mode regardless of the first message — used by the Character
+  // experience so the file explorer and character sheets are available before
+  // the user sends anything.
+  const ensureAgentSession = useCallback(async () => {
+    if (!chatId || chatId === NEW_CHAT_ID) return;
+    if (state.agentSession || state.isInitializing) return;
+    setState((s) => ({
+      ...s,
+      isInitializing: true,
+      isAgentMode: true,
+      modeLocked: true,
+      sidebarOpen: true,
+      error: null,
+    }));
+    try {
+      const res = await fetch("/api/agent/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+        body: JSON.stringify({ chatId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { session?: AgentSession; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Failed to initialize agent");
+      setState((s) => ({
+        ...s,
+        agentSession: data.session ?? null,
+        isInitializing: false,
+        isAgentMode: true,
+        modeLocked: true,
+        sidebarOpen: true,
+      }));
+    } catch (err) {
+      setState((s) => ({
+        ...s,
+        isInitializing: false,
+        error: err instanceof Error ? err.message : "Agent initialization failed",
+      }));
+    }
+  }, [chatId, state.agentSession, state.isInitializing]);
+
   const setActiveTab = useCallback((tab: AgentUIState["activeTab"]) => {
     setState((s) => ({ ...s, activeTab: tab }));
   }, []);
-
   const openSidebar = useCallback(() => setState((s) => ({ ...s, sidebarOpen: true })), []);
   const closeSidebar = useCallback(() => setState((s) => ({ ...s, sidebarOpen: false })), []);
 
@@ -544,6 +583,7 @@ export function useAgent(chatId: string | undefined) {
   return {
     ...state,
     toggleAgentMode,
+    ensureAgentSession,
     setActiveTab,
     openSidebar,
     closeSidebar,

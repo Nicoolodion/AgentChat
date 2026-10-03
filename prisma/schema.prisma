@@ -248,6 +248,10 @@ model CustomAgent {
   // Extra instructions appended to the base default system prompt.
   systemPrompt         String
   model                String
+  // Which runtime mode this agent presets: "undefined" (user picks live),
+  // "chat" (classical non-agent), "agent" (forced agent), or "character"
+  // (the character-builder experience; admin-only).
+  agentMode            String   @default("undefined")
   // JSON array of uploaded attachment ids to inject automatically.
   defaultAttachmentIds String   @default("[]")
   createdAt            DateTime @default(now())

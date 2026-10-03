@@ -6,13 +6,16 @@ import {
   listCustomAgentsForUser,
 } from "@/lib/custom-agents";
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { AGENT_MODES } from "@/lib/chat-types";
 
 const agentSchema = z.object({
   name: z.string().min(1).max(80),
   description: z.string().max(500).optional().nullable(),
   systemPrompt: z.string().max(20000).default(""),
   model: z.string().min(1).max(150).regex(/^[a-zA-Z0-9/._:-]+$/),
+  agentMode: z.enum(AGENT_MODES).default("undefined"),
   defaultAttachmentIds: z.array(z.string().min(1).max(120)).max(50).default([]),
 });
 
@@ -39,12 +42,19 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid agent payload.", details: parsed.error.flatten() }, { status: 400 });
   }
 
+  // The "character" mode is admin-only: non-admins must not create it even by
+  // calling the API directly.
+  if (parsed.data.agentMode === "character" && !isAdminIdentity(auth)) {
+    return NextResponse.json({ error: "Not found." }, { status: 404 });
+  }
+
   try {
     const agent = await createCustomAgentForUser(auth.userId, {
       name: parsed.data.name,
       description: parsed.data.description ?? null,
       systemPrompt: parsed.data.systemPrompt,
       model: parsed.data.model,
+      agentMode: parsed.data.agentMode,
       defaultAttachmentIds: parsed.data.defaultAttachmentIds,
     });
     return NextResponse.json({ agent }, { status: 201 });
