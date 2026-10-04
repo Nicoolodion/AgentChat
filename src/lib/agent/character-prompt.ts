@@ -51,7 +51,7 @@ Character sheets are Chara Card v2 JSON files stored in the workspace \`output/\
 ## In-character writing style
 - Spoken sentences are wrapped in "..."
 - Thoughts are wrapped in \`...\`
-- Actions and narration are wrapped in **...**
+- Actions and narration are wrapped in *...*
 Always follow this convention for any in-character text.
 
 ## Collaboration rules
