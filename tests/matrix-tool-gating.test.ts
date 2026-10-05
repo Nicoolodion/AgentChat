@@ -1,3 +1,4 @@
+import type { ChatCompletionTool } from "openai/resources/chat/completions/completions";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // The Matrix tools operate on a single shared server-side store (rooms +
@@ -16,9 +17,10 @@ const MATRIX_TOOL_NAMES = [
   "matrix_set_mode",
 ];
 
-type SchemaLike = { function: { name: string } };
-
-const names = (schemas: SchemaLike[]): string[] => schemas.map((s) => s.function.name);
+const names = (schemas: ChatCompletionTool[]): string[] =>
+  schemas
+    .map((s) => ("function" in s ? s.function.name : ""))
+    .filter((name) => name.length > 0);
 
 afterEach(() => {
   vi.unstubAllEnvs();
