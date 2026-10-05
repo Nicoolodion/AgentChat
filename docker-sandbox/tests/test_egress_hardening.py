@@ -10,8 +10,11 @@ DNS is exercised by monkeypatching ``socket.getaddrinfo``, so no network access
 is required. ``sandbox_server`` itself is not imported: its top-level
 ``fcntl``/heavy imports are Linux/sandbox-only.
 """
+import os
 import socket
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -117,3 +120,78 @@ def test_generated_wrapper_compiles(tmp_path):
     compile(wrapper, "<sandbox-wrapper>", "exec")
     assert "socket.socket.connect" in wrapper
     assert "host/gluetun firewall" in wrapper
+
+
+# ── Raw connect() to an allowlisted LAN host's resolved IP (regression) ───────
+#
+# web_search reaches SearXNG at http://searxng:8080. urllib resolves the
+# hostname and then connect()s to the numeric bridge IP (e.g. 172.24.0.7),
+# which is private. The socket.connect hook must not re-block that numeric
+# connect when an allowed lookup for the allowlisted hostname produced it.
+
+def _run_wrapper_subprocess(user_code: str, tmp_path: Path) -> str:
+    """Run the generated sandbox wrapper in a child process with a fake
+    ``searxng`` DNS entry returning a private bridge IP (no real network)."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(textwrap.dedent(
+        """
+        import socket
+        _real = socket.getaddrinfo
+        def _fake(host, *a, **kw):
+            if host == "searxng":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.24.0.7", 0))]
+            return _real(host, *a, **kw)
+        socket.getaddrinfo = _fake
+        """
+    ))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    wrapper_path = tmp_path / "wrapper.py"
+    wrapper_path.write_text(python_exec._build_wrapper(user_code, ws), encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(site) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, str(wrapper_path)],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    return proc.stdout + proc.stderr
+
+
+def test_wrapper_allows_numeric_connect_to_allowlisted_lan_ip(tmp_path):
+    out = _run_wrapper_subprocess(textwrap.dedent(
+        """
+        import socket
+        socket.getaddrinfo("searxng", 8080)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect_ex(("172.24.0.7", 8080))
+            print("GUARD_PASSED")
+        except PermissionError as e:
+            print("BLOCKED:" + str(e))
+        finally:
+            s.close()
+        """
+    ), tmp_path)
+    assert "GUARD_PASSED" in out
+    assert "BLOCKED" not in out
+
+
+def test_wrapper_still_blocks_direct_private_literal_connect(tmp_path):
+    out = _run_wrapper_subprocess(textwrap.dedent(
+        """
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect_ex(("172.24.0.7", 8080))
+            print("UNEXPECTED_PASS")
+        except PermissionError:
+            print("CONTROL_BLOCKED")
+        finally:
+            s.close()
+        """
+    ), tmp_path)
+    assert "CONTROL_BLOCKED" in out
+    assert "UNEXPECTED_PASS" not in out

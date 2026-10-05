@@ -241,6 +241,13 @@ try:
         if family not in (_socket.AF_INET, _socket.AF_INET6):
             return
         if isinstance(address, tuple) and len(address) >= 2:
+            # connect() receives the post-DNS numeric address, not the original
+            # hostname. For an allowlisted LAN service (searxng) the resolved
+            # bridge IP is private, so a bare re-check would reject it even
+            # though the hostname lookup already passed. Let connect() through
+            # to any IP that an allowed lookup returned.
+            if address[0] in getattr(_egress_tls, "allowed_ips", ()):
+                return
             _guard_host_port(address[0], address[1])
 
     _orig_create_connection = _socket.create_connection
@@ -282,6 +289,20 @@ try:
                     _egress.assert_egress_allowed(host, port)
                 finally:
                     _egress_tls.checking = False
+                # Lookup passed the policy: remember the resolved IPs so the
+                # subsequent numeric connect() to one of them (the normal
+                # create_connection path) is not re-blocked. Only IPs from an
+                # allowed lookup are added, so a direct connect() to a private
+                # IP literal stays blocked.
+                allowed = getattr(_egress_tls, "allowed_ips", None)
+                if allowed is None:
+                    allowed = set()
+                    _egress_tls.allowed_ips = allowed
+                for info in infos:
+                    try:
+                        allowed.add(info[4][0])
+                    except (IndexError, TypeError):
+                        pass
         return infos
     _socket.getaddrinfo = _guarded_getaddrinfo
 
