@@ -7,10 +7,13 @@
  * ChatCompletionTool[]; the executor is dispatched by the orchestrator when the
  * matrix tool is enabled (MATRIX_HOMESERVER_URL set).
  *
- * Wiring: tool-schemas.ts appends `MATRIX_TOOL_SCHEMAS` via getAgentToolSchemas
- * when matrix is enabled; orchestrator.ts routes the `matrix_*` cases to
- * executeMatrixTool(). This keeps the existing sandbox/exec dispatch untouched
- * for non-matrix deployments.
+ * Wiring: tool-schemas.ts appends the matrix schemas via getAgentToolSchemas
+ * only when the caller opts in (a Matrix-bot/persona run). Being *configured*
+ * (MATRIX_HOMESERVER_URL set) is not enough: the shared Matrix store is global,
+ * so advertising these tools to an arbitrary web/mobile/email agent run would
+ * expose other rooms, their history, and the scheduled-task store. The
+ * orchestrator routes the `matrix_*` cases to executeMatrixTool(), gated by the
+ * same per-run opt-in.
  */
 import type { ChatCompletionTool } from "openai/resources/chat/completions/completions";
 
@@ -152,8 +155,14 @@ const SCHEMAS: ChatCompletionTool[] = [
   },
 ];
 
-export function getMatrixToolSchemas(): ChatCompletionTool[] {
-  return matrixToolEnabled() ? SCHEMAS : [];
+/**
+ * Return the matrix tool schemas only when BOTH the integration is configured
+ * AND the current run explicitly opted in (a Matrix agent/persona run). The
+ * opt-in is required so a normal web/mobile/email agent session can never see
+ * the shared Matrix rooms or scheduled-task store.
+ */
+export function getMatrixToolSchemas(enabled = false): ChatCompletionTool[] {
+  return enabled && matrixToolEnabled() ? SCHEMAS : [];
 }
 
 /** Documentation line appended to the agent system prompt when enabled. */

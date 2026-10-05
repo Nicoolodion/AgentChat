@@ -320,6 +320,9 @@ async function runAgentMode(
       sendEvent,
       signal: ac.signal,
       customAgentInstructions,
+      // Matrix agent/persona runs are the only place the Matrix transport tools
+      // are legitimate. Ordinary agent sessions must never receive them.
+      matrixToolsEnabled: true,
     });
 
     await appendMessageToChat({

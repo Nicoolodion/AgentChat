@@ -712,6 +712,10 @@ export async function runAgentExecution(input: {
   extraToolSchemas?: import("openai/resources/chat/completions/completions").ChatCompletionTool[];
   /** Extra section appended to the system prompt (e.g. persona memory tool docs). */
   extraPromptSection?: string;
+  /** Opt the run into the Matrix transport tools. Only Matrix agent/persona
+   *  runs set this; ordinary web/mobile/email/desktop runs must NOT, so they
+   *  can never read the shared Matrix rooms/history or scheduled-task store. */
+  matrixToolsEnabled?: boolean;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -734,6 +738,10 @@ export async function runAgentExecution(input: {
   runDurationMs?: number;
 }> {
   const { sessionId, userMessage, priorConversation, model: inputModel, sendEvent, signal, reasoningEffort, modelContextLength } = input;
+  // Per-run opt-in for the Matrix transport tools. Default false: only the
+  // Matrix agent/persona pipeline turns it on, so no ordinary agent session can
+  // see the shared Matrix rooms/history or the scheduled-task store.
+  const matrixToolsEnabled = input.matrixToolsEnabled === true;
 
   // Pick up admin settings changes (vision models) without a restart.
   await reloadAppSettings();
@@ -835,6 +843,7 @@ export async function runAgentExecution(input: {
     userProfile: await loadUserProfileSafe(input.sessionId),
     customAgentInstructions: input.customAgentInstructions,
     notes,
+    matrixToolsEnabled,
   }) + (input.extraPromptSection ? `\n\n${input.extraPromptSection}` : "");
 
   const messages: ChatCompletionMessageParam[] = [
@@ -974,7 +983,7 @@ export async function runAgentExecution(input: {
   // descriptions reflect whether the engine is live or deactivated.
   const whisperStatus = await getWhisperStatus();
   const whisperActive = whisperStatus.active === true;
-  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive), ...(input.extraToolSchemas ?? [])];
+  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive, matrixToolsEnabled), ...(input.extraToolSchemas ?? [])];
 
   for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
@@ -1372,7 +1381,7 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          }, signal);
+          }, signal, matrixToolsEnabled);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
@@ -1681,6 +1690,10 @@ async function executeSandboxTool(
   model: string,
   streamCtx?: { sendEvent: (event: AgentSseEvent) => void; toolCallId: string },
   signal?: AbortSignal,
+  /** Per-run Matrix transport opt-in. Matrix tools are only dispatched when
+   *  true (a Matrix agent/persona run); all other runs are rejected here even if
+   *  a model somehow emits a matrix_* tool call. */
+  matrixToolsEnabled = false,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
   switch (toolName) {
     // ── File Tools ──────────────────────────────────────────────────────────
@@ -3479,6 +3492,11 @@ print(json.dumps(out))
     case "matrix_list_tasks":
     case "matrix_task_control":
     case "matrix_set_mode": {
+      // Defense in depth: the schemas are only advertised for Matrix runs, but
+      // never execute a matrix tool for a run that did not opt in.
+      if (!matrixToolsEnabled) {
+        return { ok: false, error: "Matrix tools are not available in this session." };
+      }
       const { executeMatrixTool } = await import("@/lib/matrix/matrix-tool");
       const res = await executeMatrixTool(toolName, args);
       return {

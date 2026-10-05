@@ -752,15 +752,22 @@ export function buildVideoToolSchema(active: boolean): ChatCompletionTool {
 /**
  * The full tool list passed to the model. The OCR + audio/video tools are
  * appended; their descriptions reflect whether their local sandbox engine is
- * live (active) or deactivated (banner shown only then).
+ * live (active) or deactivated (banner shown only then). The matrix_* tools are
+ * appended only when `matrixToolsEnabled` is true (a Matrix agent/persona run):
+ * the Matrix store is shared server state, so exposing it to ordinary agent
+ * sessions would leak other rooms/history and the scheduled-task store.
  */
-export function getAgentToolSchemas(ocrActive: boolean, whisperActive = true): ChatCompletionTool[] {
+export function getAgentToolSchemas(
+  ocrActive: boolean,
+  whisperActive = true,
+  matrixToolsEnabled = false,
+): ChatCompletionTool[] {
   return [
     ...AGENT_TOOL_SCHEMAS,
     buildOcrToolSchema(ocrActive),
     buildAudioToolSchema(whisperActive),
     buildVideoToolSchema(whisperActive),
-    ...getMatrixToolSchemas(),
+    ...getMatrixToolSchemas(matrixToolsEnabled),
   ];
 }
 
@@ -869,6 +876,10 @@ export function buildSystemPrompt(
     customAgentInstructions?: string;
     /** Existing scratchpad notes from earlier runs (temp/notes.md). */
     notes?: string;
+    /** Only advertise the matrix_* transport tools for a Matrix agent/persona
+     *  run. Defaults to false so ordinary agent sessions never receive the
+     *  shared Matrix room/task state. */
+    matrixToolsEnabled?: boolean;
   },
 ): string {
   let prompt = AGENT_SYSTEM_PROMPT_BASE;
@@ -924,9 +935,11 @@ export function buildSystemPrompt(
       `assume ${country} unless the message explicitly says otherwise.`;
   }
 
-  // Matrix-as-a-tool: when the Matrix integration is enabled, advertise the
-  // matrix_* tools + their usage in the system prompt (spec §11).
-  if (matrixToolEnabled()) {
+  // Matrix-as-a-tool: advertise the matrix_* tools + their usage only when the
+  // run explicitly opts in (a Matrix agent/persona run) AND the integration is
+  // configured. Advertising them to an ordinary agent session would leak the
+  // shared Matrix rooms/history and scheduled-task store (spec §11).
+  if (context?.matrixToolsEnabled && matrixToolEnabled()) {
     prompt += `\n\n---\n\n# Matrix Transport\n\nThe server has a private Matrix homeserver you can message through.${MATRIX_TOOL_PROMPT}`;
   }
 

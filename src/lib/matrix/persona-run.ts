@@ -90,6 +90,9 @@ export async function runPersonaMessage(
       customAgentInstructions,
       extraToolSchemas: PERSONA_TOOL_SCHEMAS,
       extraPromptSection: PERSONA_TOOL_PROMPT,
+      // Persona runs are Matrix transport runs — they may message rooms and
+      // manage the bot's scheduled tasks. No other entrypoint opts in.
+      matrixToolsEnabled: true,
     });
 
     await appendMessageToChat({
