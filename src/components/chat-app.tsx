@@ -78,6 +78,10 @@ type MePayload = {
   authRequired: boolean;
   registrationEnabled: boolean;
   isAdmin: boolean;
+  agentEnabled?: boolean;
+  sandboxOnline?: boolean;
+  /** Server-resolved default model, so boot can start a chat before /api/models. */
+  defaultModel?: string;
   user: {
     id: string;
     username: string;
@@ -229,13 +233,18 @@ const viewportStore = {
   },
 };
 
-async function apiFetch<T>(input: string, init?: RequestInit): Promise<T> {
+async function apiFetch<T>(input: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const { timeoutMs, signal, ...rest } = init ?? {};
   const response = await fetch(input, {
-    ...init,
+    ...rest,
+    // A hard client-side deadline so a slow or hung dependency can never leave
+    // the workspace stuck at "booting workspace" forever. Callers that pass
+    // their own signal keep control of cancellation.
+    signal: signal ?? (timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined),
     headers: {
       "Content-Type": "application/json",
       "X-Requested-With": "ChatInterface",
-      ...(init?.headers ?? {}),
+      ...(rest.headers ?? {}),
     },
   });
 
@@ -1159,48 +1168,91 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     }
   }
 
-  // Boot: load identity + model list + chat list, then resolve whatever chat the
-  // URL points at (a real id, or the "new-chat" sentinel for a fresh chat).
+  // Network-bound model catalog (every active provider's /models). Kept OFF the
+  // boot gate: a slow or unreachable provider must never leave the workspace at
+  // "booting workspace". Retries once; the picker falls back to the server
+  // default until it lands.
+  const loadModels = useCallback(async (retry = true) => {
+    try {
+      const { models: modelRows, providers: providerRows, defaultModel: serverDefaultModel } =
+        await apiFetch<{ models: ModelInfo[]; providers?: ProviderMeta[]; defaultModel?: string }>(
+          "/api/models",
+          { timeoutMs: 20_000 },
+        );
+      setModels(modelRows);
+      setProviderMeta(providerRows ?? []);
+      setDefaultModelId((prev) => serverDefaultModel || prev || modelRows[0]?.id || "");
+    } catch (err) {
+      console.error("Model catalog load failed", err);
+      if (retry) setTimeout(() => void loadModels(false), 3_000);
+    }
+  }, []);
+
+  // Boot: load identity + chat list first (local, fast), render the workspace,
+  // then load the model catalog in the background. Non-critical failures are
+  // tolerated so the UI can never be held at "booting workspace" by a slow or
+  // hanging dependency.
   useEffect(() => {
     const boot = async () => {
+      let started = false;
+      let redirecting = false;
+      let resolvedDefault = "";
       try {
         setLoading(true);
-        const meResult = await apiFetch<MePayload>("/api/auth/me");
+        const meResult = await apiFetch<MePayload>("/api/auth/me", { timeoutMs: 15_000 });
         setMe(meResult);
         if (meResult.authRequired && !meResult.authenticated) {
+          redirecting = true;
           router.replace("/login");
           return;
         }
-        const [{ models: modelRows, providers: providerRows, defaultModel: serverDefaultModel }, chatsPage, { agents: agentRows }] = await Promise.all([
-          apiFetch<{ models: ModelInfo[]; providers?: ProviderMeta[]; defaultModel?: string }>("/api/models"),
-          apiFetch<ChatsPage>("/api/chats"),
-          apiFetch<{ agents: CustomAgent[] }>("/api/agents").catch(() => ({ agents: [] as CustomAgent[] })),
+        // Server-resolved default model lets a new chat start before the
+        // provider catalog has loaded.
+        resolvedDefault = meResult.defaultModel || "";
+        if (resolvedDefault) setDefaultModelId(resolvedDefault);
+
+        const [chatsResult, agentsResult] = await Promise.allSettled([
+          apiFetch<ChatsPage>("/api/chats", { timeoutMs: 15_000 }),
+          apiFetch<{ agents: CustomAgent[] }>("/api/agents", { timeoutMs: 15_000 }),
         ]);
-        setModels(modelRows);
-        setProviderMeta(providerRows ?? []);
-        if (serverDefaultModel) setDefaultModelId(serverDefaultModel);
+        const chatsPage: ChatsPage =
+          chatsResult.status === "fulfilled"
+            ? chatsResult.value
+            : { chats: [], hasMore: false, nextCursor: null };
+        const agentRows =
+          agentsResult.status === "fulfilled" ? agentsResult.value.agents : [];
+        if (chatsResult.status === "rejected") console.error(chatsResult.reason);
         setChats(chatsPage.chats);
         setChatsHasMore(Boolean(chatsPage.hasMore));
         setChatsNextCursor(chatsPage.nextCursor ?? null);
         setCustomAgents(agentRows);
 
-        const pickDefault = serverDefaultModel || modelRows[0]?.id || "";
+        const pickDefault = resolvedDefault;
         const targetId = chatIdFromPath(pathname) ?? initialChatId;
         if (targetId && targetId !== NEW_CHAT_ID) {
           const ok = await openChat(targetId, { skipHistory: true });
+          started = ok;
           if (!ok) {
             // Unknown chat id — fall back to a fresh new chat.
             startNewChat(pickDefault, { skipHistory: true, replace: true });
+            started = true;
           }
         } else {
           startNewChat(pickDefault, { skipHistory: true, replace: true });
+          started = true;
         }
         interactiveRef.current = true;
       } catch (err) {
         console.error(err);
       } finally {
         setLoading(false);
+        // A rejected/timed-out critical fetch still needs a usable workspace.
+        if (!redirecting && !started) {
+          startNewChat(resolvedDefault || undefined, { skipHistory: true, replace: true });
+        }
       }
+      // Fire-and-forget: updates models/providerMeta/defaultModelId when ready.
+      void loadModels();
     };
     void boot();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1582,7 +1634,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   async function openChat(chatId: string, opts?: { skipHistory?: boolean }): Promise<boolean> {
     try {
-      const { chat } = await apiFetch<{ chat: ChatDetail }>(`/api/chats/${chatId}`);
+      const { chat } = await apiFetch<{ chat: ChatDetail }>(`/api/chats/${chatId}`, {
+        timeoutMs: 20_000,
+      });
       // NOTE: intentionally NOT calling stream.adoptChatId() here — we want the
       // hook's resync effect to fire so the freshly-loaded chat's messages are
       // populated (and any in-flight send from the previous chat is aborted).

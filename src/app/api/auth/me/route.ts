@@ -5,9 +5,26 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { resolveAuthContext } from "@/lib/auth";
 import { sandboxHealthCheck } from "@/lib/agent/sandbox";
+import { normalizeDefaultModel } from "@/lib/providers";
 
 let sandboxHealthCache: { ts: number; online: boolean } | null = null;
 const SANDBOX_HEALTH_TTL_MS = 30_000;
+
+/**
+ * Refresh the sandbox-health cache without blocking the caller. `/api/auth/me`
+ * is the first request the workspace fires on boot, so it must never wait on a
+ * slow/unreachable sandbox — the UI renders immediately and picks up the real
+ * status on a later call.
+ */
+function refreshSandboxHealthInBackground(): void {
+  void sandboxHealthCheck()
+    .then((online) => {
+      sandboxHealthCache = { ts: Date.now(), online };
+    })
+    .catch(() => {
+      sandboxHealthCache = { ts: Date.now(), online: false };
+    });
+}
 
 export async function GET(request: Request) {
   const auth = await resolveAuthContext(request);
@@ -17,10 +34,15 @@ export async function GET(request: Request) {
   if (auth && env.AGENT_ENABLED) {
     const now = Date.now();
     if (sandboxHealthCache && now - sandboxHealthCache.ts < SANDBOX_HEALTH_TTL_MS) {
+      // Fresh enough: serve it.
       sandboxOnline = sandboxHealthCache.online;
+    } else if (sandboxHealthCache) {
+      // Stale: serve the last known value and refresh in the background.
+      sandboxOnline = sandboxHealthCache.online;
+      refreshSandboxHealthInBackground();
     } else {
-      sandboxOnline = await sandboxHealthCheck().catch(() => false);
-      sandboxHealthCache = { ts: now, online: sandboxOnline };
+      // Cold: report offline for now; the next call has the real value.
+      refreshSandboxHealthInBackground();
     }
   }
 
@@ -31,6 +53,10 @@ export async function GET(request: Request) {
     agentEnabled: env.AGENT_ENABLED,
     sandboxOnline,
     isAdmin: isAdminIdentity(auth),
+    // The configured default model, resolved server-side. Boot uses this to
+    // start a new chat before the (network-bound) provider catalog loads, so
+    // the workspace is never held at "booting workspace" by /api/models.
+    defaultModel: normalizeDefaultModel(getAppSettings().models.default),
     user: auth
       ? {
           id: auth.userId,

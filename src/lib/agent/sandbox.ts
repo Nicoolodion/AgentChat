@@ -177,9 +177,9 @@ export type SandboxFileEntry = {
 /**
  * Ensure the sandbox container is reachable.
  */
-export async function sandboxHealthCheck(): Promise<boolean> {
+export async function sandboxHealthCheck(timeoutMs = 5_000): Promise<boolean> {
   try {
-    const res = (await sandboxFetch("/health", { timeout: 5_000 })) as {
+    const res = (await sandboxFetch("/health", { timeout: timeoutMs })) as {
       status: string;
     };
     return res.status === "ok" || res.status === "degraded";
