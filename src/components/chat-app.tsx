@@ -256,6 +256,50 @@ async function apiFetch<T>(input: string, init?: RequestInit & { timeoutMs?: num
   return json;
 }
 
+// ── Model catalog cache (stale-while-revalidate) ─────────────────────────────
+// The provider catalog is network-bound and changes rarely, so the last good
+// response is persisted per browser and painted immediately on the next load;
+// loadModels() always refetches and overwrites it, so freshness is never
+// trusted over the live response. Purely a paint-first optimization.
+const MODELS_CACHE_KEY = "chatinterface:modelsCache";
+const MODELS_CACHE_VERSION = 1;
+// localStorage is ~5MB/origin; skip anything absurd so we never wedge it.
+const MODELS_CACHE_MAX_CHARS = 2_000_000;
+
+type ModelsCache = {
+  v: number;
+  ts: number;
+  models: ModelInfo[];
+  providers?: ProviderMeta[];
+  defaultModel?: string;
+};
+
+function readModelsCache(): ModelsCache | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(MODELS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ModelsCache;
+    if (!parsed || parsed.v !== MODELS_CACHE_VERSION || !Array.isArray(parsed.models)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeModelsCache(cache: ModelsCache): void {
+  if (typeof window === "undefined") return;
+  try {
+    const serialized = JSON.stringify(cache);
+    if (serialized.length > MODELS_CACHE_MAX_CHARS) return;
+    window.localStorage.setItem(MODELS_CACHE_KEY, serialized);
+  } catch {
+    // Quota exceeded / storage unavailable (private mode) — caching is optional.
+  }
+}
+
 function prettyDate(iso: string): string {
   return new Intl.DateTimeFormat(undefined, {
     month: "short",
@@ -263,6 +307,18 @@ function prettyDate(iso: string): string {
     hour: "2-digit",
     minute: "2-digit",
   }).format(new Date(iso));
+}
+
+/** Compact "time since" label for the model-catalog sync footer. */
+function relativeTime(ts: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
 }
 
 function formatBytes(bytes: number): string {
@@ -728,6 +784,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const [models, setModels] = useState<ModelInfo[]>([]);
   // Picker section metadata (one entry per configured provider, config order).
   const [providerMeta, setProviderMeta] = useState<ProviderMeta[]>([]);
+  // Background model-catalog refresh state (drives the picker's sync footer).
+  const [modelsSyncing, setModelsSyncing] = useState(false);
+  const [modelsSyncedAt, setModelsSyncedAt] = useState<number | null>(null);
   // The server-normalized configured DEFAULT_MODEL, used as the preselected
   // model for new chats instead of blindly taking models[0] (which, with only a
   // Neuralwatt key, used to be a non-routable bare NanoGPT placeholder).
@@ -1173,18 +1232,36 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // "booting workspace". Retries once; the picker falls back to the server
   // default until it lands.
   const loadModels = useCallback(async (retry = true) => {
+    setModelsSyncing(true);
     try {
-      const { models: modelRows, providers: providerRows, defaultModel: serverDefaultModel } =
-        await apiFetch<{ models: ModelInfo[]; providers?: ProviderMeta[]; defaultModel?: string }>(
-          "/api/models",
-          { timeoutMs: 20_000 },
-        );
+      const {
+        models: modelRows,
+        providers: providerRows,
+        defaultModel: serverDefaultModel,
+        cachedAt,
+      } = await apiFetch<{
+        models: ModelInfo[];
+        providers?: ProviderMeta[];
+        defaultModel?: string;
+        cachedAt?: number;
+      }>("/api/models", { timeoutMs: 20_000 });
       setModels(modelRows);
       setProviderMeta(providerRows ?? []);
       setDefaultModelId((prev) => serverDefaultModel || prev || modelRows[0]?.id || "");
+      const syncedAt = cachedAt && cachedAt > 0 ? cachedAt : Date.now();
+      setModelsSyncedAt(syncedAt);
+      writeModelsCache({
+        v: MODELS_CACHE_VERSION,
+        ts: syncedAt,
+        models: modelRows,
+        providers: providerRows,
+        defaultModel: serverDefaultModel,
+      });
     } catch (err) {
       console.error("Model catalog load failed", err);
       if (retry) setTimeout(() => void loadModels(false), 3_000);
+    } finally {
+      setModelsSyncing(false);
     }
   }, []);
 
@@ -1199,6 +1276,15 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       let resolvedDefault = "";
       try {
         setLoading(true);
+        // Paint-first: show the last known catalog immediately so the picker is
+        // never empty; the live response replaces it when it arrives.
+        const cachedModels = readModelsCache();
+        if (cachedModels) {
+          setModels(cachedModels.models);
+          setProviderMeta(cachedModels.providers ?? []);
+          if (cachedModels.defaultModel) setDefaultModelId(cachedModels.defaultModel);
+          if (cachedModels.ts) setModelsSyncedAt(cachedModels.ts);
+        }
         const meResult = await apiFetch<MePayload>("/api/auth/me", { timeoutMs: 15_000 });
         setMe(meResult);
         if (meResult.authRequired && !meResult.authenticated) {
@@ -1207,8 +1293,8 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           return;
         }
         // Server-resolved default model lets a new chat start before the
-        // provider catalog has loaded.
-        resolvedDefault = meResult.defaultModel || "";
+        // provider catalog has loaded; fall back to the cached one.
+        resolvedDefault = meResult.defaultModel || cachedModels?.defaultModel || "";
         if (resolvedDefault) setDefaultModelId(resolvedDefault);
 
         const [chatsResult, agentsResult] = await Promise.allSettled([
@@ -2550,6 +2636,16 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                       {groupedModels.length === 0 && (
                         <div className="px-3 py-4 text-center font-mono text-[11px] text-slate-600">no models found</div>
                       )}
+                    </div>
+                    <div className="flex items-center justify-between border-t border-line px-3 py-1.5 font-mono text-[9px] text-slate-600">
+                      <span>
+                        {modelsSyncing
+                          ? "refreshing models…"
+                          : modelsSyncedAt
+                            ? `models synced ${relativeTime(modelsSyncedAt)}`
+                            : "no model list cached yet"}
+                      </span>
+                      {modelsSyncing && <Loader2 className="h-3 w-3 animate-spin text-accent" />}
                     </div>
                   </div>
                 )}

@@ -11,8 +11,12 @@
  * so repeated/filtered searches do not refetch every provider on every call;
  * a provider-config change invalidates the cache immediately.
  */
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
 import type { ModelInfo, ReasoningEffort } from "@/lib/chat-types";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
+import { env } from "@/lib/env";
 import { filterModelsByQuery } from "@/lib/model-search";
 
 import { getProvidersSnapshot, reloadProviders } from "./config";
@@ -218,7 +222,14 @@ export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
   return filterModelsByQuery(catalog, filter ?? "");
 }
 
-// ── Combined catalog cache (server-side, short TTL) ──────────────────────────
+// ── Combined catalog cache (memory + disk, stale-while-revalidate) ───────────
+//
+// Two tiers so /api/models is effectively never blocked on provider latency:
+//   1. memory — instant, keyed to the provider snapshot
+//   2. disk   — survives restarts, so a cold process still paints immediately
+// When the memory entry is missing/stale we serve the best available snapshot
+// right away and revalidate every active provider in the background (single
+// flight). Freshness is a background concern, not a request-blocking one.
 
 let catalogCache: {
   ts: number;
@@ -232,30 +243,114 @@ let catalogCache: {
 } | null = null;
 const CATALOG_TTL_MS = 60_000;
 
-/** Cached combined catalog — used by /api/models and the capability lookups. */
+let diskLoadPromise: Promise<void> | null = null;
+let revalidateInFlight: Promise<void> | null = null;
+
+function catalogCachePath(): string {
+  return join(env.DATA_DIR, "models-cache.json");
+}
+
+/** Disk persistence is a production optimization; tests stay hermetic. */
+function diskCacheEnabled(): boolean {
+  return process.env.NODE_ENV !== "test";
+}
+
+/**
+ * Load the persisted catalog once per process (single flight). Never throws: a
+ * missing or corrupt file just means "no stale snapshot available".
+ */
+function ensureDiskCatalogLoaded(): Promise<void> {
+  if (!diskCacheEnabled()) return Promise.resolve();
+  if (!diskLoadPromise) diskLoadPromise = loadDiskCatalogOnce();
+  return diskLoadPromise;
+}
+
+async function loadDiskCatalogOnce(): Promise<void> {
+  try {
+    const raw = await readFile(catalogCachePath(), "utf8");
+    const parsed = JSON.parse(raw) as { v?: number; ts?: number; models?: ModelInfo[] };
+    if (parsed?.v === 1 && Array.isArray(parsed.models) && parsed.models.length > 0) {
+      // Prefer anything already fetched live during this process; the disk copy
+      // is only a cold-start paint.
+      if (!catalogCache) {
+        catalogCache = {
+          ts: typeof parsed.ts === "number" ? parsed.ts : 0,
+          models: parsed.models,
+          providersRef: getProvidersSnapshot(),
+        };
+      }
+    }
+  } catch {
+    // absent / unreadable / malformed — ignore
+  }
+}
+
+/** Best-effort atomic write; failures must never break the request path. */
+function persistCatalog(models: ModelInfo[], ts: number): void {
+  if (!diskCacheEnabled() || models.length === 0) return;
+  const file = catalogCachePath();
+  void (async () => {
+    try {
+      await mkdir(dirname(file), { recursive: true });
+      const tmp = `${file}.tmp-${process.pid}`;
+      await writeFile(tmp, `${JSON.stringify({ v: 1, ts, models })}\n`, "utf8");
+      await rename(tmp, file);
+    } catch {
+      // disk full / read-only volume — memory cache still serves.
+    }
+  })();
+}
+
+/** Revalidate every provider once, in the background, and republish the result. */
+function revalidateCatalog(providersRef: ResolvedProvider[]): void {
+  if (revalidateInFlight) return;
+  revalidateInFlight = (async () => {
+    try {
+      const models = await fetchCombinedCatalogUncached();
+      if (models.length > 0) {
+        const ts = Date.now();
+        catalogCache = { ts, models, providersRef };
+        persistCatalog(models, ts);
+      }
+    } catch {
+      // keep serving the stale snapshot
+    } finally {
+      revalidateInFlight = null;
+    }
+  })();
+}
+
+/**
+ * Cached combined catalog — used by /api/models and the capability lookups.
+ * Serves the freshest available snapshot immediately and revalidates in the
+ * background; only a truly cold cache (no memory, no disk) awaits the network.
+ */
 export async function fetchModelCatalog(): Promise<ModelInfo[]> {
   await reloadProviders();
   const providersRef = getProvidersSnapshot();
   const now = Date.now();
-  if (
+  const fresh =
     catalogCache &&
     catalogCache.providersRef === providersRef &&
-    now - catalogCache.ts < CATALOG_TTL_MS
-  ) {
+    now - catalogCache.ts < CATALOG_TTL_MS;
+  if (fresh) {
+    return catalogCache!.models;
+  }
+
+  await ensureDiskCatalogLoaded();
+  if (catalogCache) {
+    // Stale snapshot (memory or disk): serve now, refresh behind the request.
+    revalidateCatalog(providersRef);
     return catalogCache.models;
   }
 
+  // Cold start with nothing cached: the one case we must await.
   const models = await fetchCombinedCatalogUncached();
-  // Only cache non-empty results; an all-providers-down blip keeps serving
-  // the stale list instead of wiping capability metadata. Re-binding it to the
-  // current snapshot keeps that behavior from refetching on every call.
   if (models.length > 0) {
-    catalogCache = { ts: now, models, providersRef };
+    const ts = Date.now();
+    catalogCache = { ts, models, providersRef };
+    persistCatalog(models, ts);
     return models;
-  }
-  if (catalogCache) {
-    catalogCache = { ...catalogCache, providersRef };
-    return catalogCache.models;
   }
   return models;
 }
@@ -264,6 +359,14 @@ export async function fetchModelCatalog(): Promise<ModelInfo[]> {
 export function lookupCachedModel(modelId: string): ModelInfo | undefined {
   if (!catalogCache) return undefined;
   return catalogCache.models.find((m) => m.id === modelId);
+}
+
+/**
+ * Epoch ms of the snapshot currently being served (0 when nothing is cached).
+ * Lets callers surface how stale the served catalog is.
+ */
+export function getCatalogCachedAt(): number {
+  return catalogCache?.ts ?? 0;
 }
 
 /** Resolve the context window (in tokens) for a model id, best-effort. */
