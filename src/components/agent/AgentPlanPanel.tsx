@@ -3,6 +3,8 @@
 import { ListChecks, Loader2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 
 /**
  * Renders the agent's working plan (temp/plan.md) surfaced via plan_update SSE
@@ -46,7 +48,8 @@ export function AgentPlanPanel({ plan, isExecuting }: { plan: { content: string;
         )}
         <div className="text-[11px] leading-relaxed text-slate-300">
           <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
+            remarkPlugins={[remarkGfm, remarkMath]}
+            rehypePlugins={[[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]]}
             components={{
               p: ({ children }) => <p className="mb-1.5 last:mb-0">{children}</p>,
               h1: ({ children }) => <p className="mb-1 mt-2 font-semibold text-slate-100 first:mt-0">{children}</p>,

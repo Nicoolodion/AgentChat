@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import type { Pluggable } from "unified";
 
 import {
@@ -343,7 +345,11 @@ function formatContext(length?: number): string {
 
 // remarkBreaks preserves single newlines typed in the composer as <br> so
 // multi-line prompts aren't collapsed by CommonMark's soft-wrap rule.
-const REMARK_PLUGINS_USER: Pluggable[] = [remarkGfm, remarkBreaks];
+// remarkMath + rehypeKatex render LaTeX ($inline$ / $$display$$).
+const REMARK_PLUGINS_USER: Pluggable[] = [remarkGfm, remarkBreaks, remarkMath];
+// throwOnError:false renders malformed LaTeX in red instead of throwing, so a
+// bad formula in model output can never break the whole message render.
+const REHYPE_PLUGINS_MATH: Pluggable[] = [[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]];
 
 function UserBubble({
   message,
@@ -408,6 +414,7 @@ function UserBubble({
         <div className="max-w-none text-slate-100">
           <ReactMarkdown
             remarkPlugins={REMARK_PLUGINS_USER}
+            rehypePlugins={REHYPE_PLUGINS_MATH}
             components={{
               p: ({ children }) => <p className="mb-1.5 text-sm leading-relaxed last:mb-0">{children}</p>,
               ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc text-sm last:mb-0">{children}</ul>,
@@ -459,7 +466,8 @@ function ChatPreview({ text }: { text: string }) {
   return (
     <div className="min-w-0 flex-1 line-clamp-2 text-xs leading-relaxed text-slate-400">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={REHYPE_PLUGINS_MATH}
         components={{
           p: ({ children }) => <p className="m-0">{children}</p>,
           h1: ({ children }) => <p className="m-0 font-semibold text-slate-100">{children}</p>,
@@ -3352,7 +3360,8 @@ function FilePreviewDialog({
               <div className="text-sm leading-relaxed text-slate-200">
                 {isMarkdown ? (
                   <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
+                    remarkPlugins={[remarkGfm, remarkMath]}
+                    rehypePlugins={REHYPE_PLUGINS_MATH}
                     components={{
                       h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
                       h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,

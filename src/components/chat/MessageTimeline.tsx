@@ -22,6 +22,9 @@
 import { memo, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import type { Pluggable } from "unified";
 import {
   AlertTriangle,
   Brain,
@@ -38,6 +41,11 @@ import {
 import { cn } from "@/lib/ui";
 import type { ChatMessage, ChatToolCall } from "@/lib/chat-types";
 import { CodeBlock } from "./copy-button";
+
+// remarkMath parses $inline$ / $$display$$; rehypeKatex renders it with KaTeX
+// (styles imported globally in app/layout.tsx). throwOnError:false keeps a
+// malformed formula from throwing and blanking the whole message.
+const REHYPE_PLUGINS_MATH: Pluggable[] = [[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]];
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -228,7 +236,8 @@ function ReasoningStep({ text }: { text: string }) {
       {open && (
         <div className="animate-rise-in border-t border-agent/10 px-2.5 py-2 text-[11px] leading-relaxed text-slate-300">
           <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
+            remarkPlugins={[remarkGfm, remarkMath]}
+            rehypePlugins={REHYPE_PLUGINS_MATH}
             components={{
               a: ({ href, children }) => (
                 <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
@@ -384,7 +393,8 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
   return (
     <div className="border border-line/60 bg-surface-soft/40 px-3 py-2 text-sm leading-relaxed text-slate-100">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={REHYPE_PLUGINS_MATH}
         components={{
           h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
           h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,

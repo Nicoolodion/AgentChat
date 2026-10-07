@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { IBM_Plex_Mono, Space_Grotesk } from "next/font/google";
 import "./globals.css";
+import "katex/dist/katex.min.css";
 import { APP_VERSION } from "@/lib/version";
 
 const spaceGrotesk = Space_Grotesk({

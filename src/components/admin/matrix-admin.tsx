@@ -27,6 +27,8 @@ import {
 import { cn } from "@/lib/ui";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -661,7 +663,8 @@ function FilePreviewModal({ file, agentSessionId, onClose }: {
             ) : isMarkdown ? (
               <div className="text-sm leading-relaxed text-slate-200">
                 <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
+                  remarkPlugins={[remarkGfm, remarkMath]}
+                  rehypePlugins={[[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]]}
                   components={{
                     h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
                     h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
