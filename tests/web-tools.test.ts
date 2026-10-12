@@ -19,10 +19,13 @@ import {
   isHtmlBody,
   isPrivateHost,
   parseRedditThreadUrl,
+  resolveWebFetchMaxChars,
   sanitizeVisionError,
   stripNonContent,
   truncateForOutput,
   validateFetchUrl,
+  WEB_FETCH_DEFAULT_OUTPUT_CHARS,
+  WEB_FETCH_MAX_OUTPUT_CHARS,
   type RedditArchiveComment,
   type RedditArchivePost,
 } from "@/lib/agent/web-tools";
@@ -446,6 +449,31 @@ describe("web-tools: truncateForOutput", () => {
     const out = truncateForOutput(big, 100);
     expect(out.length).toBeLessThan(big.length);
     expect(out).toContain("truncated");
+  });
+  it("marks the cut with the total length and points at max_chars", () => {
+    const out = truncateForOutput("x".repeat(1000), 100);
+    expect(out).toContain("1000 chars");
+    expect(out).toContain("max_chars");
+  });
+  it("defaults to the web_fetch output cap", () => {
+    expect(truncateForOutput("x".repeat(WEB_FETCH_DEFAULT_OUTPUT_CHARS + 1)))
+      .toContain(`${WEB_FETCH_DEFAULT_OUTPUT_CHARS} of`);
+  });
+});
+
+describe("web-tools: resolveWebFetchMaxChars", () => {
+  it("defaults when absent or invalid", () => {
+    expect(resolveWebFetchMaxChars(undefined)).toBe(WEB_FETCH_DEFAULT_OUTPUT_CHARS);
+    expect(resolveWebFetchMaxChars(0)).toBe(WEB_FETCH_DEFAULT_OUTPUT_CHARS);
+    expect(resolveWebFetchMaxChars("nope")).toBe(WEB_FETCH_DEFAULT_OUTPUT_CHARS);
+  });
+  it("clamps to the allowed range", () => {
+    expect(resolveWebFetchMaxChars(1)).toBe(5_000);
+    expect(resolveWebFetchMaxChars(1_000_000)).toBe(WEB_FETCH_MAX_OUTPUT_CHARS);
+    expect(resolveWebFetchMaxChars(120_000)).toBe(120_000);
+  });
+  it("accepts numeric strings", () => {
+    expect(resolveWebFetchMaxChars("80000")).toBe(80_000);
   });
 });
 

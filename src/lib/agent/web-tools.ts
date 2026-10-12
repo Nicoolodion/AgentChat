@@ -838,9 +838,31 @@ export function describeBinaryResponse(input: {
   );
 }
 
-export function truncateForOutput(text: string, max = 50000): string {
+/** Default number of characters a `web_fetch` result returns before it is cut. */
+export const WEB_FETCH_DEFAULT_OUTPUT_CHARS = 50_000;
+
+/** Hard ceiling for `web_fetch` output when the agent asks for more via
+ *  `max_chars`. Kept in sync with the sandbox fetch's raw-body read cap
+ *  (see the Python fetch in the orchestrator): output can't exceed what the
+ *  fetch is willing to read. */
+export const WEB_FETCH_MAX_OUTPUT_CHARS = 250_000;
+
+/** Clamp a caller-supplied `max_chars` into the allowed range. A missing /
+ *  non-numeric / non-positive value falls back to the default. */
+export function resolveWebFetchMaxChars(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return WEB_FETCH_DEFAULT_OUTPUT_CHARS;
+  return Math.min(Math.max(Math.floor(n), 5_000), WEB_FETCH_MAX_OUTPUT_CHARS);
+}
+
+export function truncateForOutput(text: string, max = WEB_FETCH_DEFAULT_OUTPUT_CHARS): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}\n\n[...truncated ${text.length - max} chars]`;
+  return (
+    `${text.slice(0, max)}\n\n` +
+    `[…truncated: showing the first ${max} of ${text.length} chars. ` +
+    `Re-call web_fetch with a larger \`max_chars\` (up to ${WEB_FETCH_MAX_OUTPUT_CHARS}) ` +
+    `to receive more of this page.]`
+  );
 }
 
 /** Minimal HTML sanitizer for model-originated outbound email bodies: strips

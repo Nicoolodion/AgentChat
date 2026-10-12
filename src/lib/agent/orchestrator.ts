@@ -56,9 +56,11 @@ import {
   htmlToText,
   isHtmlBody,
   parseRedditThreadUrl,
+  resolveWebFetchMaxChars,
   sanitizeVisionError,
   stripNonContent,
   truncateForOutput,
+  WEB_FETCH_MAX_OUTPUT_CHARS,
   validateFetchUrl,
   type FetchFormat,
   type RedditArchiveComment,
@@ -116,6 +118,12 @@ const MAX_TOOL_RESULT_CHARS = 16_000;
 // tool results, and the conversation compactor (COMPACT_KEEP_ROUNDS) still
 // reclaims older rounds.
 const MAX_FILE_TOOL_RESULT_CHARS = 80_000;
+
+// web_fetch can legitimately return up to WEB_FETCH_MAX_OUTPUT_CHARS of page
+// text when the agent opts in via `max_chars`. Give the fed-back tool result
+// headroom over the file-tool cap so an explicit large fetch is not silently
+// re-truncated here (the cap includes JSON wrapper + truncation-marker slack).
+const MAX_WEB_FETCH_TOOL_RESULT_CHARS = WEB_FETCH_MAX_OUTPUT_CHARS + 40_000;
 
 // Cap on how many recent full tool-call rounds are kept verbatim after a
 // compaction pass. Older rounds are reduced to a one-line digest.
@@ -1442,9 +1450,12 @@ export async function runAgentExecution(input: {
       // to `grep` to recover the tail — blocked by the /app/skills policy).
       const isFileLike =
         typeof (result as { content?: unknown })?.content === "string";
-      const cap = isFileLike
-        ? MAX_FILE_TOOL_RESULT_CHARS
-        : MAX_TOOL_RESULT_CHARS;
+      const cap =
+        toolName === "web_fetch"
+          ? MAX_WEB_FETCH_TOOL_RESULT_CHARS
+          : isFileLike
+            ? MAX_FILE_TOOL_RESULT_CHARS
+            : MAX_TOOL_RESULT_CHARS;
       let cappedResult: string;
       if (resultStr.length <= cap) {
         cappedResult = resultStr;
@@ -1454,14 +1465,15 @@ export async function runAgentExecution(input: {
         // couldn't parse it back. Keep the wrapper + metadata intact and add
         // an explicit, agent-readable truncation marker with the cut offset so
         // the agent knows exactly how much it has seen and can request the rest
-        // (e.g. via ipython reading the file from `offset` onward).
+        // (e.g. via ipython reading the file from `offset` onward, or for
+        // web_fetch by re-calling with a larger `max_chars`).
         const r = result as { content?: string; size?: number; path?: string } & Record<string, unknown>;
         const fullContent = r.content ?? "";
         // Reserve room for the truncation marker + JSON overhead.
         const marker =
-          `\n…[truncated: file_read returned ${fullContent.length} chars ` +
-          `but only the first N were kept. Use ipython or file_read with a ` +
-          `smaller slice to read beyond the cut.]`;
+          `\n…[truncated: ${toolName} returned ${fullContent.length} chars ` +
+          `but only the first N were kept. Read further in smaller slices ` +
+          `(web_fetch: re-call with a larger \`max_chars\`).]`;
         const keep = Math.max(0, cap - marker.length - 2048);
         const trimmed = { ...r, content: fullContent.slice(0, keep) + marker };
         cappedResult = JSON.stringify(trimmed);
@@ -2238,6 +2250,13 @@ print(json.dumps({"results": results[:max_results], "error": error}))
       const cookies: SandboxCookie[] = Array.isArray(args.cookies)
         ? args.cookies.filter((c): c is SandboxCookie => typeof c === "object" && c !== null && typeof (c as { name?: unknown }).name === "string" && typeof (c as { value?: unknown }).value === "string")
         : [];
+      // How many characters of extracted content to return. Defaults to 50k;
+      // the agent can raise it (up to 250k) when a page was cut off — the
+      // truncation marker tells it to. The sandbox raw-body read is scaled to
+      // the request so a larger ask actually has enough input to satisfy
+      // (HTML→text extraction shrinks the body, hence the multiplier).
+      const maxChars = resolveWebFetchMaxChars(args.max_chars);
+      const bodyReadCap = Math.min(Math.max(maxChars * 3, 250_000), 4_000_000);
       // SSRF guard: reject non-http(s) and private/loopback/internal hosts
       // before issuing the request.
       const urlValidation = validateFetchUrl(url);
@@ -2261,7 +2280,7 @@ print(json.dumps({"results": results[:max_results], "error": error}))
           if (reddit) {
             const md = truncateForOutput(
               formatRedditThreadMarkdown(reddit.post, reddit.comments),
-              100_000,
+              Math.max(maxChars, 100_000),
             );
             return {
               ok: true,
@@ -2327,7 +2346,7 @@ try:
                     body = raw.decode(charset, errors="replace")
                 except LookupError:
                     body = raw.decode("utf-8", errors="replace")
-                out["body"] = body[:250000]
+                out["body"] = body[:${bodyReadCap}]
             else:
                 out["body"] = None
     out["ok"] = True if not out["error"] else False
@@ -2343,7 +2362,7 @@ except urllib.error.HTTPError as e:
         out["size"] = len(raw)
         cl = ct.lower()
         if cl.startswith("text/") or "json" in cl or "xml" in cl:
-            out["body"] = raw.decode("utf-8", errors="replace")[:250000]
+            out["body"] = raw.decode("utf-8", errors="replace")[:${bodyReadCap}]
     except Exception:
         pass
 except Exception as e:
@@ -2409,14 +2428,14 @@ print(json.dumps(out))
       let displayUrl = finalUrl;
       let content: string;
       if (format === "html") {
-        content = truncateForOutput(stripNonContent(rawBody));
+        content = truncateForOutput(stripNonContent(rawBody), maxChars);
       } else if (format === "markdown" && htmlBody) {
-        content = truncateForOutput(htmlToMarkdown(stripNonContent(rawBody), finalUrl));
+        content = truncateForOutput(htmlToMarkdown(stripNonContent(rawBody), finalUrl), maxChars);
       } else if (format === "text" && htmlBody) {
-        content = truncateForOutput(htmlToText(rawBody));
+        content = truncateForOutput(htmlToText(rawBody), maxChars);
       } else {
         // Already text/json/xml — return as-is.
-        content = truncateForOutput(rawBody);
+        content = truncateForOutput(rawBody, maxChars);
       }
 
       // JS-driven pages (SPAs, interactive CYOAs, Next.js apps, ...) embed
@@ -2447,11 +2466,11 @@ print(json.dumps(out))
               displayTitle = rendered.title || meta.title;
               // Re-derive content from the rendered DOM.
               if (format === "html") {
-                content = truncateForOutput(stripNonContent(workingBody));
+                content = truncateForOutput(stripNonContent(workingBody), maxChars);
               } else if (format === "markdown") {
-                content = truncateForOutput(htmlToMarkdown(stripNonContent(workingBody), displayUrl));
+                content = truncateForOutput(htmlToMarkdown(stripNonContent(workingBody), displayUrl), maxChars);
               } else {
-                content = truncateForOutput(htmlToText(workingBody));
+                content = truncateForOutput(htmlToText(workingBody), maxChars);
               }
             }
           } catch {
@@ -2462,7 +2481,7 @@ print(json.dumps(out))
 
         const scriptData = extractScriptData(workingBody, { includeJsAssignments: thin });
         if (scriptData.length > 0) {
-          content = truncateForOutput(content + formatScriptData(scriptData), 100_000);
+          content = truncateForOutput(content + formatScriptData(scriptData), Math.max(maxChars, 100_000));
         } else if (thin) {
           // No inline data but the body is an empty shell → the page likely
           // keeps its data in a same-origin external JS bundle (e.g. Vue SPAs
@@ -2525,7 +2544,7 @@ print(json.dumps(out))
             if (fromJs.length > 0) {
               content = truncateForOutput(
                 content + formatScriptData(fromJs, `external script: ${src.url}`),
-                100_000,
+                Math.max(maxChars, 100_000),
               );
               break;
             }

@@ -428,7 +428,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "web_fetch",
-      description: "Fetch a URL and return its content as text, HTML, or markdown. Returns text/HTML/JSON only — for binary assets (images, video, archives, PDFs) use web_download instead. For JavaScript-driven pages (SPAs, interactive sites) whose visible body is an empty shell, inline JSON/data embedded in <script> tags (including JSON-LD and JS-object literals) is automatically extracted and appended. Set render_js=true to force a headless-browser render (Chromium) which is the most reliable way to capture SPA content that only exists after JS executes. Pass cookies for authenticated browsing of user-specified sites. Reddit thread URLs (…/comments/<id>) are special-cased: the post and the full comment tree are served from the Reddit archive as markdown — no render_js or workarounds needed.",
+      description: "Fetch a URL and return its content as text, HTML, or markdown. Returns text/HTML/JSON only — for binary assets (images, video, archives, PDFs) use web_download instead. For JavaScript-driven pages (SPAs, interactive sites) whose visible body is an empty shell, inline JSON/data embedded in <script> tags (including JSON-LD and JS-object literals) is automatically extracted and appended. Set render_js=true to force a headless-browser render (Chromium) which is the most reliable way to capture SPA content that only exists after JS executes. Pass cookies for authenticated browsing of user-specified sites. Reddit thread URLs (…/comments/<id>) are special-cased: the post and the full comment tree are served from the Reddit archive as markdown — no render_js or workarounds needed. Output is capped at max_chars characters (default 50000); when the page is cut off the returned text ends with a truncation marker telling you the total length. Re-call with a larger max_chars (up to 250000) to get more.",
       parameters: {
         type: "object",
         properties: {
@@ -436,6 +436,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
           format: { type: "string", enum: ["html", "text", "markdown"], default: "text" },
           render_js: { type: "boolean", default: false, description: "Force a headless-browser (Chromium) render instead of a static fetch. Use for SPAs / pages whose content is built by JavaScript." },
           wait_for: { type: "string", description: "CSS selector to wait for before capturing (only with render_js). Useful when content loads via XHR after initial paint." },
+          max_chars: { type: "number", default: 50000, description: "Maximum characters of extracted content to return (5000–250000). Raise this when a page was truncated and you need the rest of it. The truncation marker at the end of the output tells you the full length. Default 50000." },
           cookies: {
             type: "array",
             description: "Cookies to send with the request, for authenticated access to user-specified sites.",
@@ -821,7 +822,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 
 ### Web & Search
 - web_search(query, max_results?) — search the web (SearXNG or DuckDuckGo)
-- web_fetch(url, format?, render_js?, wait_for?, cookies?) — fetch a webpage as html, text, or markdown. Text/HTML/JSON only; do NOT use it for binaries. Inline <script> JSON (incl. JSON-LD and JS-object literals) is automatically extracted and appended. Set render_js=true to force a headless Chromium render — the most reliable way to capture SPA content that only exists after JS runs. Pass cookies=[{name,value,…}] for authenticated browsing of user-specified sites. Reddit thread URLs work out of the box (post + comments come from the Reddit archive) — do NOT curl/old.reddit/Pushshift your way around Reddit blocks manually.
+- web_fetch(url, format?, render_js?, wait_for?, max_chars?, cookies?) — fetch a webpage as html, text, or markdown. Text/HTML/JSON only; do NOT use it for binaries. Inline <script> JSON (incl. JSON-LD and JS-object literals) is automatically extracted and appended. Set render_js=true to force a headless Chromium render — the most reliable way to capture SPA content that only exists after JS runs. Pass cookies=[{name,value,…}] for authenticated browsing of user-specified sites. Reddit thread URLs work out of the box (post + comments come from the Reddit archive) — do NOT curl/old.reddit/Pushshift your way around Reddit blocks manually. Output is capped at max_chars (default 50000); when a page is cut off the result ends with a truncation marker stating the total length. Re-call with a larger max_chars (up to 250000) to read the rest instead of shell/curl workarounds.
 - web_download(url, output_path, filename?) — download any binary asset (image, video, PDF, archive) directly into the workspace. Prefer this over \`web_fetch\` + \`shell curl\` for every download.
 
 ### Charts & Images
