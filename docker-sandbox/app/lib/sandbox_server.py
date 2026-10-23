@@ -2672,16 +2672,33 @@ def _build_pptx_result(
     return result
 
 
+_PPTD_VENV_PYTHON = Path("/opt/pptd-venv/bin/python")
+
+
+def _pptx_argv(
+    binary: Path, action: str, in_file: Path, argv_tail: list[str], py_module: bool = False
+) -> list[str]:
+    """Build the argv for a kimi_pptd run.
+
+    For ``check`` (``py_module``) the command is
+    ``<venv-python> -m kimi_pptd <action> <input> ...``; otherwise it is the
+    compiled binary ``<binary> <action> <input> ...``.
+    """
+    if py_module:
+        return [str(binary), "-m", "kimi_pptd", action, str(in_file)] + argv_tail
+    return [str(binary), action, str(in_file)] + argv_tail
+
+
 def _prepare_pptx_run(
     session_id: str,
     action: str,
     input_path: str,
     output_path: str,
     pages: str,
-) -> tuple[Path, Optional[Path], Path, Path, list[str], str]:
+) -> tuple[Path, Optional[Path], Path, Path, list[str], str, bool]:
     """Validate + resolve paths and build the argv/env for a kimi_pptd run.
 
-    Returns ``(in_file, out_file, binary, runtime_dir, argv_tail, work_dir)``.
+    Returns ``(in_file, out_file, binary, runtime_dir, argv_tail, env, py_module)``.
     Raises ``ValueError`` for client-side input errors (bad paths), and bubbles
     up ``FileNotFoundError`` if the kimi_pptd binary is unavailable. Split out so
     both the JSON and streaming routes share identical preparation."""
@@ -2714,6 +2731,16 @@ def _prepare_pptx_run(
         needs_certifi=action in ("convert", "screenshot")
     )
 
+    # `check` runs the reconstructed, human-readable Python implementation shipped
+    # under scripts/runtime/py/ in a dedicated venv; `convert`/`screenshot` keep
+    # using the compiled binary. Falls back to the binary when the venv or the
+    # Python package is not present, so this is safe to ship ahead of the image.
+    py_module = False
+    if action == "check":
+        if (runtime_dir / "py" / "kimi_pptd.py").exists() and _PPTD_VENV_PYTHON.exists():
+            binary = _PPTD_VENV_PYTHON
+            py_module = True
+
     argv_tail: list[str] = []
     if action in ("convert", "screenshot") and out_file is not None:
         argv_tail += ["-o", str(out_file)]
@@ -2721,6 +2748,9 @@ def _prepare_pptx_run(
         argv_tail += ["-p", str(pages)]
 
     env = _alloc_run_env(session_id, base=os.environ.copy())
+    if py_module:
+        env["PYTHONPATH"] = str(runtime_dir / "py") + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     env.setdefault("LC_ALL", "C.UTF-8")
     env.setdefault("LANG", "C.UTF-8")
@@ -2728,7 +2758,7 @@ def _prepare_pptx_run(
         str(runtime_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     )
 
-    return in_file, out_file, binary, runtime_dir, argv_tail, env
+    return in_file, out_file, binary, runtime_dir, argv_tail, env, py_module
 
 
 @app.route("/pptx/run", methods=["POST"])
@@ -2743,7 +2773,7 @@ def pptx_run() -> Response:
     pages = data.get("pages", "")
 
     try:
-        in_file, _out_file, binary, _runtime_dir, argv_tail, env = _prepare_pptx_run(
+        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module = _prepare_pptx_run(
             session_id, action, input_path, output_path, pages
         )
     except ValueError as e:
@@ -2752,7 +2782,7 @@ def pptx_run() -> Response:
         status = 404 if str(e).startswith("Input file not found") else 500
         return make_error(str(e), status)
 
-    argv = [str(binary), action, str(in_file)] + argv_tail
+    argv = _pptx_argv(binary, action, in_file, argv_tail, py_module)
     start = time.time()
     try:
         jr = _run_as_alloc(session_id, argv, env, str(in_file.parent), 300)
@@ -2794,7 +2824,7 @@ def pptx_run_stream():
     pages = data.get("pages", "")
 
     try:
-        in_file, _out_file, binary, _runtime_dir, argv_tail, env = _prepare_pptx_run(
+        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module = _prepare_pptx_run(
             session_id, action, input_path, output_path, pages
         )
     except ValueError as e:
@@ -2803,7 +2833,7 @@ def pptx_run_stream():
         status = 404 if str(e).startswith("Input file not found") else 500
         return make_error(str(e), status)
 
-    argv = [str(binary), action, str(in_file)] + argv_tail
+    argv = _pptx_argv(binary, action, in_file, argv_tail, py_module)
 
     def generate():
         import queue as _q

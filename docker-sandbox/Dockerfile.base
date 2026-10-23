@@ -144,6 +144,14 @@ RUN pip install --no-cache-dir \
     faster-whisper \
     playwright
 
+# pptd skill `check`: the reconstructed, human-readable Python implementation
+# (skills/pptx/scripts/runtime/py) runs in an isolated venv so its dependencies
+# — notably Pillow pinned to the compiled binary's bundled version — never
+# collide with the sandbox's own. `convert`/`screenshot` keep using the binary.
+RUN python -m venv /opt/pptd-venv \
+    && /opt/pptd-venv/bin/pip install --no-cache-dir \
+        "ruamel.yaml==0.19.1" "Pillow==12.1.0" "python-pptx==1.0.2"
+
 # ── Playwright browsers & deps ────────────────────────────────────────────────
 # Drive browser install through the pip-installed `playwright` package itself,
 # NOT `npx playwright`: npx fetches the npm `latest` tag, which can resolve to a
