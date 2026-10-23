@@ -1731,7 +1731,7 @@ GENERIC_READ_DEFAULT_CHARS = 50_000
 GENERIC_READ_MAX_CHARS = 60_000
 # Bump whenever converter behavior changes so on-disk caches from an older
 # sandbox image are not served after a deploy.
-GENERIC_READ_CACHE_VERSION = "v4"
+GENERIC_READ_CACHE_VERSION = "v5"
 
 GENERIC_READ_ALIASES = {
     "auto": "auto",
@@ -2146,10 +2146,9 @@ def _pdf_page_text_outside_tables(
 ) -> str:
     """Extract page text while excluding characters already covered by tables.
 
-    pdfplumber's text pass includes cell contents inline; appending a Markdown
-    table on top of that duplicates every table (and doubles token cost).
-    Dropping chars whose center lies inside a detected table bbox keeps the
-    prose and avoids the duplicate.
+    Used only for overlapping-table layouts, where interleaving by vertical
+    position is not possible. Dropping chars whose center lies inside a table
+    bbox keeps the prose and avoids duplicating table cell text.
     """
     if not table_bboxes:
         return (page.extract_text() or "").strip()
@@ -2170,6 +2169,99 @@ def _pdf_page_text_outside_tables(
         return (page.extract_text() or "").strip()
 
 
+def _pdf_table_markdown(table_obj: Any) -> str:
+    try:
+        table_rows = table_obj.extract() or []
+    except Exception:
+        table_rows = []
+    if not table_rows:
+        return ""
+    rows = [
+        [
+            "" if cell is None else str(cell).replace("\r", " ").replace("\n", " ")
+            for cell in row
+        ]
+        for row in table_rows
+    ]
+    if not any(any(cell.strip() for cell in row) for row in rows):
+        return ""
+    return _rows_to_markdown_table(rows)
+
+
+def _pdf_page_markdown(page: Any, table_strategy: str) -> tuple[str, bool]:
+    """Render one PDF page as Markdown with tables in reading order.
+
+    Text is extracted from vertical bands between table bboxes, so a table that
+    sits mid-page stays between the prose before and after it. If tables overlap
+    vertically (side-by-side layout), interleaving is ambiguous; those pages
+    fall back to text-then-tables and report ``overlap=True``.
+    """
+    found_tables = _find_pdf_tables(page, table_strategy)
+    entries: list[tuple[float, float, float, float, Any]] = []
+    for table_obj in found_tables:
+        bbox = getattr(table_obj, "bbox", None)
+        if not bbox:
+            continue
+        try:
+            x0, top, x1, bottom = (float(value) for value in bbox)
+        except Exception:
+            continue
+        entries.append((top, bottom, x0, x1, table_obj))
+
+    if not entries:
+        return (page.extract_text() or "").strip(), False
+
+    entries.sort(key=lambda entry: (entry[0], entry[2]))
+    max_bottom = float("-inf")
+    overlap = False
+    for top, bottom, _x0, _x1, _table_obj in entries:
+        if top < max_bottom - 0.5:
+            overlap = True
+            break
+        max_bottom = max(max_bottom, bottom)
+
+    if overlap:
+        table_bboxes = [
+            (x0, top, x1, bottom)
+            for top, bottom, x0, x1, _table_obj in entries
+        ]
+        text = _pdf_page_text_outside_tables(page, table_bboxes)
+        chunks = [text] if text else []
+        for _top, _bottom, _x0, _x1, table_obj in entries:
+            table_md = _pdf_table_markdown(table_obj)
+            if table_md:
+                chunks.append(table_md)
+        return "\n\n".join(chunks).strip(), True
+
+    page_x0, page_top, page_x1, page_bottom = page.bbox
+    cursor = page_top
+    chunks: list[str] = []
+    for top, bottom, _x0, _x1, table_obj in entries:
+        if top > cursor + 0.5:
+            try:
+                band_text = (
+                    page.crop((page_x0, cursor, page_x1, top)).extract_text() or ""
+                ).strip()
+            except Exception:
+                band_text = ""
+            if band_text:
+                chunks.append(band_text)
+        table_md = _pdf_table_markdown(table_obj)
+        if table_md:
+            chunks.append(table_md)
+        cursor = max(cursor, bottom)
+    if cursor < page_bottom - 0.5:
+        try:
+            tail_text = (
+                page.crop((page_x0, cursor, page_x1, page_bottom)).extract_text() or ""
+            ).strip()
+        except Exception:
+            tail_text = ""
+        if tail_text:
+            chunks.append(tail_text)
+    return "\n\n".join(chunks).strip(), False
+
+
 def _pdf_to_markdown(
     session_id: str,
     source: Path,
@@ -2179,6 +2271,7 @@ def _pdf_to_markdown(
     warnings: list[str] = []
     total = 0
     selected: list[int] = []
+    overlap_pages: list[int] = []
     markdown = ""
     try:
         import pdfplumber
@@ -2192,47 +2285,27 @@ def _pdf_to_markdown(
                 for page_no in selected:
                     page = pdf.pages[page_no - 1]
                     parts.append(f"## Page {page_no}")
-                    found_tables = _find_pdf_tables(page, table_strategy)
-                    table_bboxes: list[tuple[float, float, float, float]] = []
-                    for table_obj in found_tables:
-                        bbox = getattr(table_obj, "bbox", None)
-                        if not bbox:
-                            continue
-                        try:
-                            table_bboxes.append(
-                                tuple(float(value) for value in bbox)  # type: ignore[arg-type]
-                            )
-                        except Exception:
-                            continue
-                    text = _pdf_page_text_outside_tables(page, table_bboxes)
-                    if text:
-                        parts.append(text)
-                    elif not found_tables:
+                    page_markdown, had_overlap = _pdf_page_markdown(
+                        page, table_strategy
+                    )
+                    if page_markdown:
+                        parts.append(page_markdown)
+                    else:
                         empty_pages += 1
-                    for table_idx, table_obj in enumerate(found_tables):
-                        try:
-                            table_rows = table_obj.extract() or []
-                        except Exception:
-                            table_rows = []
-                        if not table_rows:
-                            continue
-                        rows = [
-                            [
-                                "" if cell is None else str(cell).replace("\r", " ").replace("\n", " ")
-                                for cell in row
-                            ]
-                            for row in table_rows
-                        ]
-                        if any(any(cell.strip() for cell in row) for row in rows):
-                            parts.append(
-                                f"**Table {page_no}.{table_idx + 1}**\n\n"
-                                + _rows_to_markdown_table(rows)
-                            )
+                    if had_overlap:
+                        overlap_pages.append(page_no)
                 markdown = "\n\n".join(parts).strip()
                 if empty_pages:
                     warnings.append(
                         f"{empty_pages} selected page(s) had no extractable text "
                         "(likely scanned). Use ocr_file for OCR."
+                    )
+                if overlap_pages:
+                    warnings.append(
+                        "Overlapping tables on page(s) "
+                        + ", ".join(str(page_no) for page_no in overlap_pages)
+                        + " could not be interleaved in reading order; those tables "
+                        "are appended after the respective page text."
                     )
     except Exception as exc:
         warnings.append(

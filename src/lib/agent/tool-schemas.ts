@@ -252,7 +252,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
         "While `has_more` is true, call generic_read again with offset=next_offset (same path/format) to continue; repeat until false. " +
         "`max_chars` defaults to 50000 (max 60000). PDFs accept `pages` (e.g. '1-5,8'); spreadsheets accept `sheets`. " +
         "Spreadsheet formula cells use cached values; formulas without a cached result are shown as `=FORMULA`. " +
-        "PDF tables are rebuilt when layout lines are detectable (relaxed for rect borders); if a borderless table flattens, retry with pdf_table_strategy='text'.",
+        "PDF tables are rebuilt in reading order when layout lines are detectable (relaxed for rect borders); if a borderless table flattens, retry with pdf_table_strategy='text'.",
       parameters: {
         type: "object",
         properties: {
