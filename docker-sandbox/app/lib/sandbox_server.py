@@ -1729,6 +1729,9 @@ GENERIC_READ_DEFAULT_CHARS = 50_000
 # reaches the model intact; the `offset`/`next_offset` pair pages through the
 # rest. A larger explicit request is clamped server-side.
 GENERIC_READ_MAX_CHARS = 60_000
+# Bump whenever converter behavior changes so on-disk caches from an older
+# sandbox image are not served after a deploy.
+GENERIC_READ_CACHE_VERSION = "v2"
 
 GENERIC_READ_ALIASES = {
     "auto": "auto",
@@ -2186,10 +2189,28 @@ def _xlsx_to_markdown(
     warnings: list[str] = []
     parts: list[str] = []
     used_sheets: list[str] = []
+    formula_count = 0
+    uncached_formula_count = 0
+    all_sheets: list[str] = []
     with as_session_uid(session_id):
         workbook = load_workbook(filename=str(source), read_only=True, data_only=True)
+        formula_workbook = None
         try:
+            try:
+                # A second read-only handle with data_only=False exposes the
+                # formula text. openpyxl cannot return cached values and
+                # formulas from one handle, so both are joined cell by cell.
+                formula_workbook = load_workbook(
+                    filename=str(source), read_only=True, data_only=False
+                )
+            except Exception as exc:
+                warnings.append(
+                    f"Could not read formulas ({exc}); only cached values are available."
+                )
             all_sheets = list(workbook.sheetnames)
+            formula_sheets = (
+                set(formula_workbook.sheetnames) if formula_workbook else set()
+            )
             wanted = [
                 name
                 for name in all_sheets
@@ -2200,9 +2221,41 @@ def _xlsx_to_markdown(
                     warnings.append(f"Sheet not found: {name}")
             for name in wanted:
                 sheet = workbook[name]
+                formula_sheet = (
+                    formula_workbook[name]
+                    if formula_workbook is not None and name in formula_sheets
+                    else None
+                )
+                formula_rows = (
+                    formula_sheet.iter_rows(values_only=True)
+                    if formula_sheet is not None
+                    else None
+                )
                 rows: list[list[str]] = []
                 for raw_row in sheet.iter_rows(values_only=True):
-                    values = ["" if cell is None else str(cell) for cell in raw_row]
+                    formula_row = next(formula_rows, None) if formula_rows is not None else None
+                    width = max(
+                        len(raw_row),
+                        len(formula_row) if formula_row is not None else 0,
+                    )
+                    values: list[str] = []
+                    for index in range(width):
+                        cached = raw_row[index] if index < len(raw_row) else None
+                        formula = (
+                            formula_row[index]
+                            if formula_row is not None and index < len(formula_row)
+                            else None
+                        )
+                        is_formula = isinstance(formula, str) and (
+                            formula.startswith("=") or formula.startswith("{=")
+                        )
+                        if is_formula:
+                            formula_count += 1
+                            if cached is None:
+                                uncached_formula_count += 1
+                                values.append(formula)
+                                continue
+                        values.append("" if cached is None else str(cached))
                     while values and values[-1] == "":
                         values.pop()
                     if any(value.strip() for value in values):
@@ -2214,9 +2267,19 @@ def _xlsx_to_markdown(
                 used_sheets.append(name)
         finally:
             workbook.close()
+            if formula_workbook is not None:
+                formula_workbook.close()
+    if uncached_formula_count:
+        warnings.append(
+            f"{uncached_formula_count} formula cell(s) had no cached value; their "
+            "formulas are shown instead. Recalculate the workbook in Excel or "
+            "LibreOffice to get computed values."
+        )
     metadata = {
         "sheet_count": len(all_sheets),
         "sheets_included": used_sheets,
+        "formula_count": formula_count,
+        "uncached_formula_count": uncached_formula_count,
     }
     return "\n\n".join(parts).strip() or "_(empty workbook)_", metadata, warnings
 
@@ -2514,8 +2577,9 @@ def document_read() -> Response:
         cache_dir = workspace_root / "temp" / ".read_cache"
         cache_key = hashlib.sha256(
             (
-                f"{target}|{stat.st_mtime_ns}|{stat.st_size}|{fmt}|"
-                f"{pages_spec}|{','.join(sheets_filter)}|{int(include_images)}"
+                f"{GENERIC_READ_CACHE_VERSION}|{target}|{stat.st_mtime_ns}|"
+                f"{stat.st_size}|{fmt}|{pages_spec}|"
+                f"{','.join(sheets_filter)}|{int(include_images)}"
             ).encode("utf-8")
         ).hexdigest()[:32]
         md_path = cache_dir / f"{cache_key}.md"

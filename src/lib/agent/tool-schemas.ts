@@ -250,7 +250,9 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
         "Use this instead of file_read or ipython for binary documents.\n\n" +
         "Large documents are paginated, never silently cut off: the result has `content`, `content_length`, `offset`, `next_offset`, `has_more`. " +
         "While `has_more` is true, call generic_read again with offset=next_offset (same path/format) to continue; repeat until false. " +
-        "`max_chars` defaults to 50000 (max 60000). PDFs accept `pages` (e.g. '1-5,8'); spreadsheets accept `sheets`.",
+        "`max_chars` defaults to 50000 (max 60000). PDFs accept `pages` (e.g. '1-5,8'); spreadsheets accept `sheets`. " +
+        "Spreadsheet formula cells use cached values; formulas without a cached result are shown as `=FORMULA`. " +
+        "PDF tables are rebuilt when layout lines are detectable; borderless tables may flatten to plain text.",
       parameters: {
         type: "object",
         properties: {
