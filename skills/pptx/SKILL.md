@@ -24,7 +24,7 @@ The pptx skill is responsible for generating, creating, or editing PPTX presenta
 
 # Reading User-Uploaded PPTs
 If you only want to read a PPT and loaded this skill by mistake, you can read user-uploaded .pptx files through the following three methods to obtain different levels of information:
-1. read_file tool: Parses the .pptx file into markdown text, suitable for quickly obtaining the text content and basic structure of the PPT.
+1. `generic_read` tool: Converts the .pptx file into Markdown text (titles, body text, tables, notes), suitable for quickly obtaining the text content and basic structure of the PPT. Large decks are paginated via `offset`/`next_offset`.
 2. screenshot script: Generates screenshots of .pptx pages, suitable for obtaining the visual design and layout information of the PPT.
 ```bash
 scripts/screenshot.sh path/input.pptx -o screenshot/

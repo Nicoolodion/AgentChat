@@ -7,7 +7,8 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "file_read",
-      description: "Read content of a file in the workspace.",
+      description:
+        "Read a text/code file in the workspace. For binary documents (docx, pdf, xlsx, pptx, odt, epub, …) use `generic_read` instead.",
       parameters: {
         type: "object",
         properties: {
@@ -241,13 +242,53 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
-      name: "docx_read",
-      description: "Read and parse a .docx file, returning structured content (paragraphs with styles, tables, images). Use this instead of ipython or file_read for .docx files. Returns a text_summary plus structured data.",
+      name: "generic_read",
+      description:
+        "Read any supported document and convert it to Markdown. Auto-detects the workflow from the file content/extension unless `format` is given. " +
+        "Supported: docx/doc/odt/rtf/epub (Word & document formats), pdf, xlsx/xlsm/xlsb/xls/ods/csv/tsv (spreadsheets), " +
+        "pptx/ppt/odp (presentations), html, markdown, text, json, xml, yaml, toml, ipynb, eml. " +
+        "Use this instead of file_read or ipython for binary documents.\n\n" +
+        "Large documents are paginated, never silently cut off: the result has `content`, `content_length`, `offset`, `next_offset`, `has_more`. " +
+        "While `has_more` is true, call generic_read again with offset=next_offset (same path/format) to continue; repeat until false. " +
+        "`max_chars` defaults to 50000 (max 60000). PDFs accept `pages` (e.g. '1-5,8'); spreadsheets accept `sheets`.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Path to the .docx file (e.g. 'upload/template.docx')" },
-          include_images: { type: "boolean", default: true, description: "Whether to include image metadata" },
+          path: {
+            type: "string",
+            description: "Path to the document (e.g. 'upload/report.pdf')",
+          },
+          format: {
+            type: "string",
+            default: "auto",
+            description:
+              "Conversion workflow. 'auto' detects it. Force one of: docx, doc, odt, rtf, epub, pdf, xlsx, xlsb, xls, ods, csv, tsv, pptx, ppt, odp, html, markdown, text, json, xml, yaml, toml, ipynb, eml.",
+          },
+          offset: {
+            type: "number",
+            default: 0,
+            description: "Character offset to start reading from (use next_offset from a previous call).",
+          },
+          max_chars: {
+            type: "number",
+            default: 50000,
+            description: "Maximum characters to return in this call (1000-60000).",
+          },
+          pages: {
+            type: "string",
+            description: "PDF only: page selection such as '1-5,8'. Omit for all pages.",
+          },
+          sheets: {
+            type: "array",
+            items: { type: "string" },
+            description: "Spreadsheets only: limit extraction to these sheet names. Omit for all sheets.",
+          },
+          include_images: {
+            type: "boolean",
+            default: true,
+            description:
+              "Extract embedded images to temp/read_media/<name>/ and reference them in the Markdown (docx/odt/rtf/epub/html/pptx).",
+          },
         },
         required: ["path"],
       },
@@ -792,7 +833,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 
 ## Available Tools
 ### File I/O
-- file_read(path, encoding?) — read a file
+- file_read(path, encoding?) — read a text/code file (use generic_read for binary documents)
 - file_write(path, content, encoding?) — write a whole file (creates/overwrites)
 - file_edit(path, old_string?, new_string?, replace_all?, expected_replacements?, edits?) — edit an existing file by EXACT string replacement. PREFER this over file_write for changes: old_string must match exactly (whitespace included); if it matches more than once add context or pass replace_all=true; the edits array applies several replacements atomically. Preserves line endings.
 - file_list(path?) — list directory contents
@@ -810,7 +851,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 ### Document Generation
 - pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright
 - docx_to_pdf(input_path, output_path) — convert DOCX to PDF via LibreOffice
-- docx_read(path) — read and parse a .docx file (returns structured content: paragraphs, tables, images). Use this instead of file_read for .docx files.
+- generic_read(path, format?, offset?, max_chars?, pages?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
 - docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.
 - docx_create(output_path, python_code) — create Word doc using python-docx
 - docx_build(output_path, program_cs_path?, program_cs?) — build high-quality Word doc using C# + OpenXML SDK. IMPORTANT: write Program.cs via file_write first, then pass the path in program_cs_path.

@@ -5,7 +5,7 @@ description: "Create and edit Word documents (.docx) — Template Fill for templ
 
 # Part 1: Routing
 
-Use `docx_read` (not `file_read` or `ipython`) to read .docx files — it returns structured content with styles, tables, and images.
+Use `generic_read` (not `file_read` or `ipython`) to read .docx files — it converts them to Markdown with styles, tables, and image references. Large documents are paginated: follow `next_offset` while `has_more` is true.
 
 ## Route = What You Have
 
@@ -99,7 +99,7 @@ docx/
 4. Name output files by topic and match the user's language (e.g., Chinese query → `储能电站分析报告.docx`, English query → `Energy_Storage_Report.docx`). Never `output.docx`.
 5. Language consistency — user's conversation language across all elements (body, headings, headers/footers, TOC, chart labels, filenames).
 6. Default to the skill's own toolchain; avoid external libraries unless necessary.
-7. Use `docx_read` to read .docx files — never use `ipython` or `file_read` for .docx.
+7. Use `generic_read` to read .docx files — never use `ipython` or `file_read` for .docx.
 8. After choosing a route, read the corresponding reference file **in full** before writing any code. Do not skim or skip sections — traps and required patterns appear throughout.
 
 ## Quality Standards

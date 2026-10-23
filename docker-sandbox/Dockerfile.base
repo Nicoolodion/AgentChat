@@ -40,7 +40,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # libgomp1: OpenMP runtime — used by the CPU torch/opencv/onnxruntime stacks
     # pulled in for the in-sandbox PP-OCRv6 OCR engine.
     libgomp1 \
-    libreoffice-writer libreoffice-impress \
+    # calc is required by generic_read to normalize legacy/ODF spreadsheets
+    # (.xls, .xlsb, .ods) to .xlsx before openpyxl reads them.
+    libreoffice-writer libreoffice-impress libreoffice-calc \
     fonts-liberation fonts-noto fonts-noto-cjk \
     libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev \
     # WeasyPrint native deps: it loads libpango via ctypes. Without these the

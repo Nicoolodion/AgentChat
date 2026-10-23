@@ -5,7 +5,9 @@ Provides isolated code execution, file operations, and document conversion.
 
 import argparse
 import base64
+import csv
 import fcntl
+import hashlib
 import io
 import json
 import logging
@@ -22,6 +24,7 @@ import threading
 import time
 import traceback
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -1718,170 +1721,978 @@ def web_render() -> Response:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# DOCX Read (extract structured content from .docx files)
+# Generic document read (convert any supported document to Markdown)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@app.route("/docx/read", methods=["POST"])
-def docx_read() -> Response:
-    """Parse a .docx file and return structured content (paragraphs, tables, images, styles)."""
+GENERIC_READ_DEFAULT_CHARS = 50_000
+# Keep this below the app's MAX_FILE_TOOL_RESULT_CHARS (80k) so the first page
+# reaches the model intact; the `offset`/`next_offset` pair pages through the
+# rest. A larger explicit request is clamped server-side.
+GENERIC_READ_MAX_CHARS = 60_000
+
+GENERIC_READ_ALIASES = {
+    "auto": "auto",
+    "docx": "docx",
+    "doc": "doc",
+    "word": "docx",
+    "odt": "odt",
+    "rtf": "rtf",
+    "epub": "epub",
+    "pdf": "pdf",
+    "xlsx": "xlsx",
+    "xlsm": "xlsx",
+    "xlsb": "xlsb",
+    "xls": "xls",
+    "excel": "xlsx",
+    "ods": "ods",
+    "csv": "csv",
+    "tsv": "tsv",
+    "pptx": "pptx",
+    "ppt": "ppt",
+    "odp": "odp",
+    "powerpoint": "pptx",
+    "html": "html",
+    "htm": "html",
+    "xhtml": "html",
+    "md": "markdown",
+    "markdown": "markdown",
+    "txt": "text",
+    "text": "text",
+    "log": "text",
+    "ini": "text",
+    "cfg": "text",
+    "json": "json",
+    "xml": "xml",
+    "yaml": "yaml",
+    "yml": "yaml",
+    "toml": "toml",
+    "ipynb": "ipynb",
+    "notebook": "ipynb",
+    "eml": "eml",
+    "email": "eml",
+}
+
+GENERIC_READ_EXTENSIONS = {
+    ".docx": "docx",
+    ".doc": "doc",
+    ".odt": "odt",
+    ".rtf": "rtf",
+    ".epub": "epub",
+    ".pdf": "pdf",
+    ".xlsx": "xlsx",
+    ".xlsm": "xlsx",
+    ".xlsb": "xlsb",
+    ".xls": "xls",
+    ".ods": "ods",
+    ".csv": "csv",
+    ".tsv": "tsv",
+    ".pptx": "pptx",
+    ".ppt": "ppt",
+    ".odp": "odp",
+    ".html": "html",
+    ".htm": "html",
+    ".xhtml": "html",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".txt": "text",
+    ".log": "text",
+    ".ini": "text",
+    ".cfg": "text",
+    ".json": "json",
+    ".xml": "xml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".ipynb": "ipynb",
+    ".eml": "eml",
+}
+
+GENERIC_READ_TEXT_LIKE = {
+    "html",
+    "markdown",
+    "text",
+    "json",
+    "xml",
+    "yaml",
+    "toml",
+    "csv",
+    "tsv",
+    "ipynb",
+    "eml",
+}
+
+GENERIC_READ_IMAGE_FORMATS = {"docx", "odt", "rtf", "epub", "html", "pptx", "ppt", "odp"}
+
+GENERIC_READ_SUPPORTED_LABEL = (
+    "docx/doc/odt/rtf/epub, pdf, xlsx/xlsm/xlsb/xls/ods/csv/tsv, "
+    "pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml"
+)
+
+# Legacy/ODF containers LibreOffice can normalize into a format the Python or
+# pandoc converters understand.
+GENERIC_READ_LEGACY_TARGETS = {
+    "doc": "docx",
+    "xls": "xlsx",
+    "ppt": "pptx",
+    "ods": "xlsx",
+    "xlsb": "xlsx",
+    "odp": "pptx",
+}
+
+
+def _md_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", "<br>")
+        .strip()
+    )
+
+
+def _rows_to_markdown_table(rows: list[list[str]]) -> str:
+    """Render rows as a GFM pipe table. The first row is used as the header."""
+    if not rows:
+        return "_(empty)_"
+    width = max((len(row) for row in rows), default=0)
+    if width == 0:
+        return "_(empty)_"
+    padded = [list(row) + [""] * (width - len(row)) for row in rows]
+    lines = [
+        "| " + " | ".join(_md_cell(cell) for cell in padded[0]) + " |",
+        "| " + " | ".join("---" for _ in range(width)) + " |",
+    ]
+    for row in padded[1:]:
+        lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
+    return "\n".join(lines)
+
+
+def _read_text_as_session(session_id: str, path: Path) -> str:
+    with as_session_uid(session_id):
+        raw = path.read_bytes()
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_bytes_as_session(session_id: str, path: Path) -> bytes:
+    with as_session_uid(session_id):
+        return path.read_bytes()
+
+
+def _read_head_as_session(session_id: str, path: Path, limit: int = 8192) -> bytes:
+    with as_session_uid(session_id):
+        with path.open("rb") as fh:
+            return fh.read(limit)
+
+
+def _write_text_as_session(session_id: str, path: Path, text: str) -> None:
+    with as_session_uid(session_id):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def _sniff_document_format(target: Path) -> Optional[str]:
+    """Strong content-based detection for binary/zip/markup containers."""
+    try:
+        with target.open("rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return None
+    if not head:
+        return None
+    if head.startswith(b"%PDF"):
+        return "pdf"
+    zip_magic = head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06")
+    if zip_magic:
+        try:
+            with zipfile.ZipFile(target) as zf:
+                names = set(zf.namelist())
+                if "word/document.xml" in names:
+                    return "docx"
+                if "xl/workbook.xml" in names:
+                    return "xlsx"
+                if "ppt/presentation.xml" in names:
+                    return "pptx"
+                if "mimetype" in names:
+                    mime = zf.read("mimetype").decode("ascii", "ignore").strip()
+                    if "opendocument.text" in mime:
+                        return "odt"
+                    if "opendocument.spreadsheet" in mime:
+                        return "ods"
+                    if "opendocument.presentation" in mime:
+                        return "odp"
+        except Exception:
+            pass
+    if head.startswith(b"{\\rtf"):
+        return "rtf"
+    stripped = head.lstrip()
+    lowered = stripped[:512].lower()
+    if (
+        lowered.startswith(b"<!doctype html")
+        or lowered.startswith(b"<html")
+        or b"<html" in lowered[:200]
+    ):
+        return "html"
+    return None
+
+
+def _resolve_document_format(
+    session_id: str, target: Path, requested: str
+) -> tuple[str, str]:
+    """Resolve the conversion workflow from an explicit name or the file itself."""
+    requested = (requested or "auto").strip().lower()
+    if requested and requested != "auto":
+        fmt = GENERIC_READ_ALIASES.get(requested)
+        if not fmt:
+            raise ValueError(
+                f"Unknown format {requested!r}. Supported: auto, {GENERIC_READ_SUPPORTED_LABEL}"
+            )
+        return fmt, "explicit"
+
+    ext_fmt = GENERIC_READ_EXTENSIONS.get(target.suffix.lower())
+    # Text-ish formats are trustworthy from the extension alone (a CSV body can
+    # start with arbitrary characters, so content sniffing must not override it).
+    if ext_fmt in GENERIC_READ_TEXT_LIKE:
+        return ext_fmt, "extension"
+
+    sniffed = _sniff_document_format(target)
+    if sniffed:
+        return sniffed, "content"
+    if ext_fmt:
+        return ext_fmt, "extension"
+
+    # Last resort: a UTF-8 text file with no useful extension.
+    try:
+        head = _read_head_as_session(session_id, target)
+    except Exception:
+        head = b""
+    if head and b"\x00" not in head:
+        try:
+            head.decode("utf-8")
+            return "text", "content"
+        except UnicodeDecodeError:
+            pass
+    raise ValueError(
+        f"Unsupported document format for {target.name!r}. Supported: "
+        f"{GENERIC_READ_SUPPORTED_LABEL}"
+    )
+
+
+def _pandoc_to_file(
+    session_id: str,
+    source: Path,
+    output: Path,
+    media_dir: Optional[Path],
+    workspace_root: Path,
+) -> None:
+    """Convert source to GFM Markdown with pandoc, written to ``output``."""
+    cmd = [
+        "pandoc",
+        str(source),
+        "-t",
+        "gfm",
+        "--wrap=none",
+        "--resource-path",
+        str(source.parent),
+        "-o",
+        str(output),
+    ]
+    if media_dir is not None:
+        media_rel = os.path.relpath(media_dir, workspace_root)
+        cmd.append(f"--extract-media={media_rel}")
+    jr = _run_as_alloc(
+        session_id,
+        cmd,
+        _alloc_run_env(session_id),
+        str(workspace_root),
+        120,
+    )
+    if jr.get("timed_out"):
+        raise RuntimeError("pandoc conversion timed out")
+    if jr.get("exit_code") != 0:
+        detail = (jr.get("stderr") or jr.get("stdout") or "").strip()
+        raise RuntimeError(f"pandoc conversion failed: {detail[:800] or 'unknown error'}")
+
+
+def _libreoffice_convert(
+    session_id: str, source: Path, target_ext: str, out_dir: Path
+) -> Path:
+    """Normalize a legacy/ODF document via headless LibreOffice."""
+    home_uri = "file://" + str(_session_home(session_id))
+    cmd = [
+        "libreoffice",
+        "--headless",
+        "--nologo",
+        "-env:UserInstallation=" + home_uri,
+        "--convert-to",
+        target_ext,
+        "--outdir",
+        str(out_dir),
+        str(source),
+    ]
+    jr = _run_as_alloc(
+        session_id,
+        cmd,
+        _alloc_run_env(session_id),
+        str(source.parent),
+        120,
+    )
+    if jr.get("timed_out"):
+        raise RuntimeError(f"LibreOffice conversion to .{target_ext} timed out")
+    if jr.get("exit_code") != 0:
+        detail = (jr.get("stderr") or jr.get("stdout") or "").strip()
+        raise RuntimeError(
+            f"LibreOffice conversion to .{target_ext} failed: "
+            f"{detail[:800] or 'unknown error'}"
+        )
+    expected = out_dir / f"{source.stem}.{target_ext}"
+    if expected.exists():
+        return expected
+    matches = sorted(out_dir.glob(f"*.{target_ext}"))
+    if matches:
+        return matches[0]
+    raise RuntimeError(f"LibreOffice produced no .{target_ext} output")
+
+
+def _parse_pages_spec(spec: str, total_pages: int) -> list[int]:
+    if not spec.strip():
+        return list(range(1, total_pages + 1))
+    selected: list[int] = []
+    for raw in spec.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            if "-" in raw:
+                start_s, end_s = raw.split("-", 1)
+                start = int(start_s)
+                end = int(end_s) if end_s.strip() else total_pages
+            else:
+                start = end = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid pages expression: {raw!r}") from exc
+        if start < 1 or end < start:
+            raise ValueError(f"Invalid page range: {raw!r}")
+        for page in range(start, min(end, total_pages) + 1):
+            if page not in selected:
+                selected.append(page)
+    if not selected:
+        raise ValueError(f"No pages selected by {spec!r}")
+    return selected
+
+
+def _pdf_to_markdown(
+    session_id: str, source: Path, pages_spec: str
+) -> tuple[str, dict[str, Any], list[str]]:
+    warnings: list[str] = []
+    total = 0
+    selected: list[int] = []
+    markdown = ""
+    try:
+        import pdfplumber
+
+        with as_session_uid(session_id):
+            with pdfplumber.open(str(source)) as pdf:
+                total = len(pdf.pages)
+                selected = _parse_pages_spec(pages_spec, total)
+                parts: list[str] = []
+                empty_pages = 0
+                for page_no in selected:
+                    page = pdf.pages[page_no - 1]
+                    parts.append(f"## Page {page_no}")
+                    text = (page.extract_text() or "").strip()
+                    if text:
+                        parts.append(text)
+                    else:
+                        empty_pages += 1
+                    try:
+                        tables = page.extract_tables() or []
+                    except Exception:
+                        tables = []
+                    for table_idx, table in enumerate(tables):
+                        if not table:
+                            continue
+                        rows = [
+                            [
+                                "" if cell is None else str(cell).replace("\r", " ").replace("\n", " ")
+                                for cell in row
+                            ]
+                            for row in table
+                        ]
+                        if any(any(cell.strip() for cell in row) for row in rows):
+                            parts.append(
+                                f"**Table {page_no}.{table_idx + 1}**\n\n"
+                                + _rows_to_markdown_table(rows)
+                            )
+                markdown = "\n\n".join(parts).strip()
+                if empty_pages:
+                    warnings.append(
+                        f"{empty_pages} selected page(s) had no extractable text "
+                        "(likely scanned). Use ocr_file for OCR."
+                    )
+    except Exception as exc:
+        warnings.append(
+            f"pdfplumber failed ({exc}); used pypdf text extraction instead"
+        )
+
+    # If pdfplumber yielded no real text (scanned PDF / parser failure), try
+    # pypdf as a second opinion and keep whichever produced more content.
+    if not markdown.replace("## Page", "").strip() or not markdown:
+        try:
+            from pypdf import PdfReader
+
+            with as_session_uid(session_id):
+                reader = PdfReader(str(source))
+                total = len(reader.pages)
+                selected = _parse_pages_spec(pages_spec, total)
+                fallback_parts: list[str] = []
+                for page_no in selected:
+                    text = (reader.pages[page_no - 1].extract_text() or "").strip()
+                    fallback_parts.append(
+                        f"## Page {page_no}\n\n" + (text or "_(no extractable text)_")
+                    )
+                fallback = "\n\n".join(fallback_parts).strip()
+            if len(fallback) > len(markdown):
+                markdown = fallback
+        except Exception as exc:
+            if not markdown:
+                raise RuntimeError(f"PDF parse failed: {exc}") from exc
+            warnings.append(f"pypdf fallback failed ({exc})")
+
+    if not markdown.replace("## Page", "").strip():
+        warnings.append(
+            "No extractable text found in the PDF. It is probably scanned — use "
+            "ocr_file (or image_analyze) for OCR."
+        )
+    metadata: dict[str, Any] = {
+        "page_count": total,
+        "pages_included_count": len(selected),
+    }
+    if pages_spec:
+        metadata["pages_requested"] = pages_spec
+    return markdown or "_(no extractable text)_", metadata, warnings
+
+
+def _xlsx_to_markdown(
+    session_id: str, source: Path, sheets_filter: list[str]
+) -> tuple[str, dict[str, Any], list[str]]:
+    from openpyxl import load_workbook
+
+    warnings: list[str] = []
+    parts: list[str] = []
+    used_sheets: list[str] = []
+    with as_session_uid(session_id):
+        workbook = load_workbook(filename=str(source), read_only=True, data_only=True)
+        try:
+            all_sheets = list(workbook.sheetnames)
+            wanted = [
+                name
+                for name in all_sheets
+                if not sheets_filter or name in sheets_filter
+            ]
+            for name in sheets_filter:
+                if name not in all_sheets:
+                    warnings.append(f"Sheet not found: {name}")
+            for name in wanted:
+                sheet = workbook[name]
+                rows: list[list[str]] = []
+                for raw_row in sheet.iter_rows(values_only=True):
+                    values = ["" if cell is None else str(cell) for cell in raw_row]
+                    while values and values[-1] == "":
+                        values.pop()
+                    if any(value.strip() for value in values):
+                        rows.append(values)
+                parts.append(
+                    f"## Sheet: {name}\n\n"
+                    + (_rows_to_markdown_table(rows) if rows else "_(empty sheet)_")
+                )
+                used_sheets.append(name)
+        finally:
+            workbook.close()
+    metadata = {
+        "sheet_count": len(all_sheets),
+        "sheets_included": used_sheets,
+    }
+    return "\n\n".join(parts).strip() or "_(empty workbook)_", metadata, warnings
+
+
+def _csv_to_markdown(
+    session_id: str, source: Path, delimiter: str
+) -> tuple[str, dict[str, Any], list[str]]:
+    text = _read_text_as_session(session_id, source)
+    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    return (
+        _rows_to_markdown_table(rows),
+        {"row_count": len(rows)},
+        [],
+    )
+
+
+def _pptx_to_markdown(
+    session_id: str,
+    source: Path,
+    include_images: bool,
+    media_dir: Optional[Path],
+    media_rel: str,
+) -> tuple[str, dict[str, Any], list[str]]:
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    warnings: list[str] = []
+    parts: list[str] = []
+    image_count = 0
+    slide_count = 0
+
+    with as_session_uid(session_id):
+        presentation = Presentation(str(source))
+        slide_count = len(presentation.slides)
+        for slide_no, slide in enumerate(presentation.slides, start=1):
+            title = ""
+            try:
+                if slide.shapes.title is not None and slide.shapes.title.has_text_frame:
+                    title = slide.shapes.title.text.strip()
+            except Exception:
+                title = ""
+            parts.append(f"## Slide {slide_no}" + (f" — {title}" if title else ""))
+
+            def walk(shapes: Any) -> None:
+                nonlocal image_count
+                for shape in shapes:
+                    shape_type = getattr(shape, "shape_type", None)
+                    if shape_type == MSO_SHAPE_TYPE.GROUP:
+                        walk(shape.shapes)
+                        continue
+                    if getattr(shape, "has_text_frame", False):
+                        try:
+                            is_title = slide.shapes.title is not None and shape == slide.shapes.title
+                            text = shape.text_frame.text.strip()
+                        except Exception:
+                            is_title = False
+                            text = ""
+                        if text and not is_title:
+                            parts.append(text)
+                    if getattr(shape, "has_table", False):
+                        try:
+                            rows = [
+                                [cell.text.replace("\n", " ") for cell in row.cells]
+                                for row in shape.table.rows
+                            ]
+                            parts.append(_rows_to_markdown_table(rows))
+                        except Exception:
+                            pass
+                    if include_images and hasattr(shape, "image"):
+                        try:
+                            image = shape.image
+                            ext = (image.ext or "png").lower()
+                            image_count += 1
+                            if media_dir is not None:
+                                media_dir.mkdir(parents=True, exist_ok=True)
+                                filename = f"slide{slide_no}_img{image_count}.{ext}"
+                                (media_dir / filename).write_bytes(image.blob)
+                                parts.append(
+                                    f"![Slide {slide_no} image]({media_rel}/{filename})"
+                                )
+                            else:
+                                parts.append(f"_[Image on slide {slide_no}]_")
+                        except Exception:
+                            pass
+
+            walk(slide.shapes)
+            try:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    parts.append(
+                        "> **Notes:** " + notes.replace("\r", " ").replace("\n", " ")
+                    )
+            except Exception:
+                pass
+
+    if include_images and image_count:
+        warnings.append(f"Extracted {image_count} slide image(s) to {media_rel}.")
+    metadata = {
+        "slide_count": slide_count,
+        "image_count": image_count,
+    }
+    return "\n\n".join(parts).strip() or "_(no slide content)_", metadata, warnings
+
+
+def _eml_to_markdown(
+    session_id: str, source: Path, work_dir: Path, workspace_root: Path
+) -> tuple[str, dict[str, Any], list[str]]:
+    from email import policy
+    from email.parser import BytesParser
+
+    raw = _read_bytes_as_session(session_id, source)
+    message = BytesParser(policy=policy.default).parsebytes(raw)
+    parts: list[str] = ["## Email"]
+    for label, header in (
+        ("From", "From"),
+        ("To", "To"),
+        ("Cc", "Cc"),
+        ("Date", "Date"),
+        ("Subject", "Subject"),
+    ):
+        value = message.get(header)
+        if value:
+            parts.append(f"- **{label}:** {value}")
+
+    body = message.get_body(preferencelist=("plain",))
+    if body is not None:
+        try:
+            parts.append(body.get_content().strip())
+        except Exception:
+            pass
+    else:
+        html_body = message.get_body(preferencelist=("html",))
+        if html_body is not None:
+            try:
+                html_text = html_body.get_content()
+                html_path = work_dir / "email_body.html"
+                md_path = work_dir / "email_body.md"
+                _write_text_as_session(session_id, html_path, html_text)
+                _pandoc_to_file(session_id, html_path, md_path, None, workspace_root)
+                parts.append(_read_text_as_session(session_id, md_path).strip())
+            except Exception as exc:
+                parts.append(f"_(HTML body could not be converted: {exc})_")
+
+    attachments = [
+        part.get_filename()
+        for part in message.iter_attachments()
+        if part.get_filename()
+    ]
+    if attachments:
+        parts.append(
+            "### Attachments\n" + "\n".join(f"- {name}" for name in attachments)
+        )
+    metadata = {"attachment_count": len(attachments)}
+    return "\n\n".join(parts).strip() or "_(empty email)_", metadata, []
+
+
+def _ipynb_to_markdown(
+    session_id: str, source: Path
+) -> tuple[str, dict[str, Any], list[str]]:
+    notebook = json.loads(_read_text_as_session(session_id, source))
+    parts: list[str] = []
+    code_cells = 0
+    for index, cell in enumerate(notebook.get("cells", []), start=1):
+        cell_type = cell.get("cell_type", "")
+        source_value = cell.get("source", [])
+        if isinstance(source_value, list):
+            source_text = "".join(str(item) for item in source_value)
+        else:
+            source_text = str(source_value)
+        if cell_type == "markdown":
+            if source_text.strip():
+                parts.append(source_text.strip())
+        elif cell_type == "code":
+            code_cells += 1
+            parts.append(f"```python\n{source_text.rstrip()}\n```")
+            for output in cell.get("outputs", []) or []:
+                output_text = ""
+                if "text" in output:
+                    text_value = output["text"]
+                    output_text = (
+                        "".join(str(item) for item in text_value)
+                        if isinstance(text_value, list)
+                        else str(text_value)
+                    )
+                elif "data" in output:
+                    data = output["data"]
+                    plain = data.get("text/plain")
+                    if plain is not None:
+                        output_text = (
+                            "".join(str(item) for item in plain)
+                            if isinstance(plain, list)
+                            else str(plain)
+                        )
+                if output_text.strip():
+                    parts.append(
+                        f"**Output {index}:**\n```\n{output_text.strip()}\n```"
+                    )
+        elif cell_type == "raw" and source_text.strip():
+            parts.append(source_text.strip())
+    metadata = {
+        "cell_count": len(notebook.get("cells", [])),
+        "code_cell_count": code_cells,
+    }
+    return "\n\n".join(part for part in parts if part.strip()) or "_(empty notebook)_", metadata, []
+
+
+def _prune_read_cache(session_id: str, cache_dir: Path) -> None:
+    cutoff = time.time() - 7 * 24 * 3600
+    try:
+        with as_session_uid(session_id):
+            for path in cache_dir.iterdir():
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass
+            media_root = cache_dir.parent / "read_media"
+            if media_root.exists():
+                for entry in media_root.iterdir():
+                    try:
+                        if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                            shutil.rmtree(entry, ignore_errors=True)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+
+@app.route("/document/read", methods=["POST"])
+def document_read() -> Response:
+    """Convert any supported document to Markdown with paginated output.
+
+    Auto-detects the workflow from the file's magic bytes/extension, or honors
+    an explicit ``format``. The full converted text is cached per source file
+    and served in ``max_chars`` slices via ``offset``/``next_offset`` so
+    arbitrarily long documents are never silently cut off.
+    """
     data = request.get_json(force=True) or {}
-    file_path = data.get("path", "")
+    file_path = str(data.get("path", "") or "").strip()
     session_id = data.get("session_id", "default")
-    include_images = data.get("include_images", True)
+    requested_format = str(data.get("format", "auto") or "auto")
+    include_images = data.get("include_images", True) is not False
+    pages_spec = str(data.get("pages", "") or "").strip()
+
+    raw_sheets = data.get("sheets")
+    if isinstance(raw_sheets, str):
+        sheets_filter = [part.strip() for part in raw_sheets.split(",") if part.strip()]
+    elif isinstance(raw_sheets, list):
+        sheets_filter = [str(part).strip() for part in raw_sheets if str(part).strip()]
+    else:
+        sheets_filter = []
+
+    try:
+        offset = max(0, int(data.get("offset", 0) or 0))
+    except (TypeError, ValueError):
+        return make_error("`offset` must be a non-negative integer", 400)
+    try:
+        max_chars = int(
+            data.get("max_chars", GENERIC_READ_DEFAULT_CHARS)
+            or GENERIC_READ_DEFAULT_CHARS
+        )
+    except (TypeError, ValueError):
+        return make_error("`max_chars` must be an integer", 400)
+    max_chars = max(1000, min(max_chars, GENERIC_READ_MAX_CHARS))
 
     if not file_path:
         return make_error("Missing 'path' field", 400)
 
     ensure_session_dirs(session_id)
     _fix_alloc_ownership(session_id, file_path)
+    work_dir: Optional[Path] = None
     try:
         with as_session_uid(session_id):
             target = resolve_workspace_path(session_id, file_path)
             if not target.exists():
                 return make_error(f"File not found: {file_path}", 404)
-            if not str(target).lower().endswith((".docx", ".doc")):
-                return make_error("File must be a .docx or .doc file", 400)
-            from docx import Document
-            from docx.enum.text import WD_ALIGN_PARAGRAPH
-            from docx.oxml.ns import qn
+            if target.is_dir():
+                return make_error(f"Not a file: {file_path}", 400)
+            stat = target.stat()
+            fmt, detected_from = _resolve_document_format(
+                session_id, target, requested_format
+            )
 
-            doc = Document(str(target))
+        workspace_root = resolve_workspace_path(session_id, "")
+        safe_stem = (
+            re.sub(r"[^A-Za-z0-9._-]+", "_", target.stem)[:50] or "document"
+        ) + "_" + hashlib.sha1(str(target).encode("utf-8")).hexdigest()[:8]
+        media_dir: Optional[Path] = None
+        media_rel = ""
+        if include_images and fmt in GENERIC_READ_IMAGE_FORMATS:
+            media_dir = workspace_root / "temp" / "read_media" / safe_stem
+            media_rel = f"temp/read_media/{safe_stem}"
 
-            paragraphs = []
-        tables = []
-        images = []
-        image_idx = 0
+        cache_dir = workspace_root / "temp" / ".read_cache"
+        cache_key = hashlib.sha256(
+            (
+                f"{target}|{stat.st_mtime_ns}|{stat.st_size}|{fmt}|"
+                f"{pages_spec}|{','.join(sheets_filter)}|{int(include_images)}"
+            ).encode("utf-8")
+        ).hexdigest()[:32]
+        md_path = cache_dir / f"{cache_key}.md"
+        meta_path = cache_dir / f"{cache_key}.json"
 
-        # Extract paragraphs with style info
-        for i, p in enumerate(doc.paragraphs):
-            style_name = p.style.name if p.style else ""
-            alignment = ""
+        with as_session_uid(session_id):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+        media_missing = (
+            media_dir is not None
+            and not media_dir.exists()
+        )
+        cache_hit = md_path.exists() and meta_path.exists() and not media_missing
+        metadata: dict[str, Any] = {}
+        warnings: list[str] = []
+        converter = "cache"
+        if cache_hit:
             try:
-                if p.alignment is not None:
-                    alignment_map = {
-                        WD_ALIGN_PARAGRAPH.LEFT: "left",
-                        WD_ALIGN_PARAGRAPH.CENTER: "center",
-                        WD_ALIGN_PARAGRAPH.RIGHT: "right",
-                        WD_ALIGN_PARAGRAPH.JUSTIFY: "justify",
-                    }
-                    alignment = alignment_map.get(p.alignment, "")
+                metadata = json.loads(_read_text_as_session(session_id, meta_path))
+                warnings = list(metadata.get("warnings", []))
+                converter = str(metadata.get("converter", "cache"))
             except Exception:
-                jc_map = {"left": "left", "start": "left", "center": "center",
-                          "right": "right", "end": "right", "justify": "justify",
-                          "both": "justify", "distribute": "justify"}
-                try:
-                    pPr = p._element.find(qn('w:pPr'))
-                    if pPr is not None:
-                        jc = pPr.find(qn('w:jc'))
-                        if jc is not None:
-                            val = jc.get(qn('w:val'), '')
-                            alignment = jc_map.get(val, val)
-                except Exception:
-                    alignment = ""
-            
-            is_heading = style_name.startswith("Heading")
-            heading_level = int(style_name.replace("Heading ", "").replace("Heading", "1") or "0") if is_heading else 0
-            
-            text = p.text.strip()
-            
-            # Check for inline images in this paragraph
-            has_image = False
-            for run in p.runs:
-                if run._element.xml.find("blip") != -1:
-                    has_image = True
-                    break
-            
-            if text or has_image:
-                entry = {
-                    "index": i,
-                    "text": text,
-                    "style": style_name,
-                    "alignment": alignment,
-                    "is_heading": is_heading,
-                    "heading_level": heading_level,
-                    "has_image": has_image,
+                cache_hit = False
+                metadata = {}
+                warnings = []
+
+        if not cache_hit:
+            work_dir = workspace_root / "temp" / f".read_{uuid.uuid4().hex[:12]}"
+            with as_session_uid(session_id):
+                work_dir.mkdir(parents=True, exist_ok=True)
+                if media_dir is not None:
+                    if media_dir.exists():
+                        shutil.rmtree(media_dir, ignore_errors=True)
+                    media_dir.mkdir(parents=True, exist_ok=True)
+
+            original_format = fmt
+            modern_format = fmt
+            source = target
+            legacy_target = GENERIC_READ_LEGACY_TARGETS.get(fmt)
+            if legacy_target:
+                source = _libreoffice_convert(
+                    session_id, target, legacy_target, work_dir
+                )
+                modern_format = legacy_target
+                warnings.append(
+                    f"Converted {fmt} to {legacy_target} via LibreOffice before extraction."
+                )
+
+            if modern_format in {"docx", "odt", "rtf", "epub", "html"}:
+                _pandoc_to_file(session_id, source, md_path, media_dir, workspace_root)
+                converter = "pandoc" if not legacy_target else "libreoffice+pandoc"
+                metadata = {"format": original_format}
+            elif modern_format == "xlsx":
+                markdown, extra, extra_warnings = _xlsx_to_markdown(
+                    session_id, source, sheets_filter
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "openpyxl" if not legacy_target else "libreoffice+openpyxl"
+            elif modern_format == "pdf":
+                markdown, extra, extra_warnings = _pdf_to_markdown(
+                    session_id, source, pages_spec
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "pdfplumber"
+            elif modern_format == "pptx":
+                markdown, extra, extra_warnings = _pptx_to_markdown(
+                    session_id, source, include_images, media_dir, media_rel
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "python-pptx" if not legacy_target else "libreoffice+python-pptx"
+            elif modern_format in {"csv", "tsv"}:
+                markdown, extra, extra_warnings = _csv_to_markdown(
+                    session_id, source, "\t" if modern_format == "tsv" else ","
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "csv"
+            elif modern_format == "ipynb":
+                markdown, extra, extra_warnings = _ipynb_to_markdown(
+                    session_id, source
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "notebook"
+            elif modern_format == "eml":
+                markdown, extra, extra_warnings = _eml_to_markdown(
+                    session_id, source, work_dir, workspace_root
+                )
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format, **extra}
+                warnings.extend(extra_warnings)
+                converter = "email"
+            elif modern_format in {"json", "xml", "yaml", "toml"}:
+                raw_text = _read_text_as_session(session_id, source)
+                if modern_format == "json":
+                    try:
+                        raw_text = json.dumps(
+                            json.loads(raw_text), indent=2, ensure_ascii=False
+                        )
+                    except Exception:
+                        pass
+                markdown = f"```{modern_format}\n{raw_text.rstrip()}\n```"
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format}
+                converter = "text"
+            else:  # markdown / text
+                markdown = _read_text_as_session(session_id, source)
+                _write_text_as_session(session_id, md_path, markdown)
+                metadata = {"format": original_format}
+                converter = "text"
+
+            metadata.update(
+                {
+                    "format": original_format,
+                    "converter": converter,
+                    "detected_from": detected_from,
+                    "file_size": stat.st_size,
+                    "warnings": warnings,
                 }
-                paragraphs.append(entry)
+            )
+            _write_text_as_session(
+                session_id,
+                meta_path,
+                json.dumps(metadata, ensure_ascii=False),
+            )
 
-        # Extract tables
-        for t_idx, table in enumerate(doc.tables):
-            rows = []
-            for row in table.rows:
-                cells = [cell.text.strip() for cell in row.cells]
-                rows.append(cells)
-            tables.append({
-                "index": t_idx,
-                "rows": len(rows),
-                "columns": len(rows[0]) if rows else 0,
-                "data": rows,
-            })
+        full_text = _read_text_as_session(session_id, md_path)
+        total_chars = len(full_text)
+        start = min(offset, total_chars) if total_chars else 0
+        end = min(total_chars, start + max_chars)
+        content = full_text[start:end]
+        has_more = end < total_chars
 
-        # Extract images
-        if include_images:
+        result = {
+            "path": file_path,
+            "format": metadata.get("format", fmt),
+            "converter": metadata.get("converter", converter),
+            "content": content,
+            "content_length": total_chars,
+            "offset": start,
+            "next_offset": end,
+            "has_more": has_more,
+            "max_chars": max_chars,
+            "detected_from": metadata.get("detected_from", detected_from),
+            "metadata": {
+                key: value
+                for key, value in metadata.items()
+                if key not in {"warnings"}
+            },
+            "warnings": metadata.get("warnings", warnings),
+        }
+
+        _prune_read_cache(session_id, cache_dir)
+        return make_success(result)
+
+    except ValueError as exc:
+        return make_error(str(exc), 400)
+    except RuntimeError as exc:
+        return make_error(str(exc), 500)
+    except Exception as exc:  # pragma: no cover
+        logger.exception("document_read error")
+        return make_error(f"Failed to read document: {exc}", 500)
+    finally:
+        if work_dir is not None:
             try:
-                from docx.opc.constants import RELATIONSHIP_TYPE as RT
-                import base64
-                
-                for rel in doc.part.rels.values():
-                    if "image" in rel.reltype:
-                        try:
-                            image_data = rel.target_part.blob
-                            ext = rel.target_part.partname.split(".")[-1] if "." in str(rel.target_part.partname) else "png"
-                            mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "bmp": "image/bmp", "webp": "image/webp", "tiff": "image/tiff", "emf": "image/x-emf", "wmf": "image/x-wmf"}
-                            mime = mime_map.get(ext.lower(), "image/png")
-                            
-                            # Skip EMF/WMF as they can't be displayed in browser
-                            if ext.lower() in ("emf", "wmf"):
-                                images.append({
-                                    "index": image_idx,
-                                    "mime_type": mime,
-                                    "size": len(image_data),
-                                    "extension": ext,
-                                    "note": "EMF/WMF format - not displayable as base64",
-                                })
-                                image_idx += 1
-                                continue
-                            
-                            b64 = base64.b64encode(image_data).decode("ascii")
-                            images.append({
-                                "index": image_idx,
-                                "mime_type": mime,
-                                "size": len(image_data),
-                                "extension": ext,
-                                "data_url": f"data:{mime};base64,{b64[:100]}...",
-                            })
-                            image_idx += 1
-                        except Exception:
-                            pass
+                with as_session_uid(session_id):
+                    shutil.rmtree(work_dir, ignore_errors=True)
             except Exception:
                 pass
-
-        # Build a readable text summary
-        text_parts = []
-        for p in paragraphs:
-            prefix = "#" * p["heading_level"] + " " if p["is_heading"] else ""
-            text_parts.append(f"{prefix}{p['text']}")
-        for t in tables:
-            text_parts.append(f"\n[Table {t['index']}: {t['rows']}x{t['columns']}]")
-            for row in t["data"]:
-                text_parts.append(" | ".join(row))
-        text_summary = "\n".join(text_parts)
-
-        return make_success({
-            "path": file_path,
-            "paragraphs": paragraphs,
-            "tables": tables,
-            "images": images,
-            "paragraph_count": len(paragraphs),
-            "table_count": len(tables),
-            "image_count": len(images),
-            "text_summary": text_summary,
-        })
-
-    except ValueError:
-        return make_error("Invalid path", 400)
-    except Exception as e:
-        return make_error(f"Failed to parse .docx: {e}", 500)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
