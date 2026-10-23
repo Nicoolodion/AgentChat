@@ -20,7 +20,7 @@
  */
 
 import { memo, useMemo, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -46,6 +46,7 @@ import { CodeBlock } from "./copy-button";
 // (styles imported globally in app/layout.tsx). throwOnError:false keeps a
 // malformed formula from throwing and blanking the whole message.
 const REHYPE_PLUGINS_MATH: Pluggable[] = [[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]];
+const REMARK_PLUGINS: Pluggable[] = [remarkGfm, remarkMath];
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -83,59 +84,77 @@ export function filterOutputsForMessage(
   return toolOutputs.filter((o) => ids.has(o.toolCallId));
 }
 
-export const MessageTimeline = memo(function MessageTimeline({
-  message,
-  toolOutputs,
-  toolArguments,
-  isStreaming,
-}: Props) {
-  const messageOutputs = useMemo(
-    () => filterOutputsForMessage(message, toolOutputs),
-    [message, toolOutputs],
-  );
-  const steps = useMemo(
-    () => buildSteps(message, messageOutputs, toolArguments),
-    [message, messageOutputs, toolArguments],
-  );
-  return (
-    <div className="relative pl-7">
-      {/* Vertical rail */}
-      <div className="pointer-events-none absolute left-2 top-3 bottom-3 w-px bg-gradient-to-b from-accent/50 via-line to-line/40" />
-      <ol className="space-y-3">
-        {steps.map((step, idx) => (
-          <li key={step.id} className="relative">
-            <StepDot step={step} />
-            <div className="ml-4">
-              <StepBody step={step} isStreaming={isStreaming && idx === steps.length - 1} />
-            </div>
-          </li>
-        ))}
+export const MessageTimeline = memo(
+  function MessageTimeline({ message, toolOutputs, toolArguments, isStreaming }: Props) {
+    const messageOutputs = useMemo(
+      () => filterOutputsForMessage(message, toolOutputs),
+      [message, toolOutputs],
+    );
+    const steps = useMemo(
+      () => buildSteps(message, messageOutputs, toolArguments),
+      [message, messageOutputs, toolArguments],
+    );
+    return (
+      <div className="relative pl-7">
+        {/* Vertical rail */}
+        <div className="pointer-events-none absolute left-2 top-3 bottom-3 w-px bg-gradient-to-b from-accent/50 via-line to-line/40" />
+        <ol className="space-y-3">
+          {steps.map((step, idx) => (
+            <li key={step.id} className="relative">
+              <StepDot step={step} />
+              <div className="ml-4">
+                <StepBody step={step} isStreaming={isStreaming && idx === steps.length - 1} />
+              </div>
+            </li>
+          ))}
 
-        {isStreaming && steps.length === 0 && (
-          <li className="relative">
-            <span className="absolute -left-4 top-2 h-1.5 w-1.5 animate-pulse bg-accent" />
-            <span className="ml-2 font-mono text-xs text-slate-500">thinking…</span>
-          </li>
-        )}
-        {isStreaming &&
-          steps.length > 0 &&
-          (() => {
-            const last = steps[steps.length - 1]!;
-            if (last.kind === "reasoning") return true;
-            if (last.kind === "tool" && last.call.status === "running") return true;
-            return false;
-          })() && (
+          {isStreaming && steps.length === 0 && (
             <li className="relative">
-              <span className="absolute -left-4 top-2 flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full animate-ping bg-accent opacity-60" />
-                <span className="relative inline-flex h-1.5 w-1.5 bg-accent" />
-              </span>
+              <span className="absolute -left-4 top-2 h-1.5 w-1.5 animate-pulse bg-accent" />
+              <span className="ml-2 font-mono text-xs text-slate-500">thinking…</span>
             </li>
           )}
-      </ol>
-    </div>
-  );
-});
+          {isStreaming &&
+            steps.length > 0 &&
+            (() => {
+              const last = steps[steps.length - 1]!;
+              if (last.kind === "reasoning") return true;
+              if (last.kind === "tool" && last.call.status === "running") return true;
+              return false;
+            })() && (
+              <li className="relative">
+                <span className="absolute -left-4 top-2 flex h-1.5 w-1.5">
+                  <span className="absolute inline-flex h-full w-full animate-ping bg-accent opacity-60" />
+                  <span className="relative inline-flex h-1.5 w-1.5 bg-accent" />
+                </span>
+              </li>
+            )}
+        </ol>
+      </div>
+    );
+  },
+  /**
+   * Old messages keep their identity while a new one streams, but the parent
+   * re-creates `toolOutputs` (and the flattened argument map) on every token.
+   * Compare only the outputs that belong to THIS message so completed bubbles
+   * bail out instead of re-parsing their whole markdown on every chunk.
+   */
+  (prev, next) =>
+    prev.message === next.message &&
+    prev.isStreaming === next.isStreaming &&
+    prev.toolArguments === next.toolArguments &&
+    sameOutputs(
+      filterOutputsForMessage(prev.message, prev.toolOutputs),
+      filterOutputsForMessage(next.message, next.toolOutputs),
+    ),
+);
+
+function sameOutputs(a: ToolOutputEntry[], b: ToolOutputEntry[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 function StepDot({ step }: { step: TimelineStep }) {
   if (step.kind === "reasoning") {
@@ -378,7 +397,164 @@ function ToolStep({
   );
 }
 
+/**
+ * Static element renderers for assistant markdown. Hoisted (and therefore
+ * identity-stable) so ReactMarkdown is not handed a fresh `components` object
+ * on every render.
+ */
+const ASSISTANT_MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
+  h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
+  h3: ({ children }) => <h3 className="mb-1 mt-1 font-display text-sm font-semibold text-white">{children}</h3>,
+  p: ({ children }) => <p className="mb-1.5 leading-relaxed">{children}</p>,
+  ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
+  ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
+  li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
+  a: ({ href, children }) => (
+    <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
+      {children}
+    </a>
+  ),
+  img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
+  blockquote: ({ children }) => (
+    <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-2 border-line" />,
+  table: ({ children }) => (
+    <div className="my-2 overflow-x-auto">
+      <table className="min-w-full border-collapse border border-line text-sm text-slate-100">{children}</table>
+    </div>
+  ),
+  th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
+  td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
+  pre: ({ children }) => (
+    <CodeBlock
+      preClassName="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300"
+    >
+      {children}
+    </CodeBlock>
+  ),
+  code: ({ className, children }) => {
+    const isBlock = className?.includes("language-");
+    if (isBlock) return <>{children}</>;
+    return (
+      <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-accent">
+        {children}
+      </code>
+    );
+  },
+};
+
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const LIST_ITEM_RE = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/;
+const REF_DEF_RE = /^ {0,3}\[[^\]]+\]:/;
+
+/**
+ * Split streaming markdown into an already-complete `head` and a still-growing
+ * `tail`.
+ *
+ * Every SSE token replaces the message content, and react-markdown re-parses
+ * the whole accumulated string. Re-rendering the *whole* message on each token
+ * makes the browser drop an in-progress text selection (e.g. a code block the
+ * user is trying to copy). Splitting at a safe block boundary lets the head be
+ * memoised by its source string, so finished code blocks are untouched while
+ * the tail keeps streaming.
+ *
+ * Boundaries are only taken where a split cannot change how the surrounding
+ * markdown parses: right after a closed code fence, or at a blank line that
+ * terminates a top-level block (never inside fences/`$$` math, lists,
+ * indented continuations or link-reference definitions).
+ */
+export function splitStableMarkdown(text: string): { head: string; tail: string } {
+  const lines = text.split("\n");
+  let headEnd = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceTopLevel = false;
+  let inMath = false;
+  let prevNonBlank = "";
+  let prevIndented = false;
+  let hasRefDef = false;
+  let offset = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const lineEnd = offset + line.length;
+    const fence = FENCE_RE.exec(line);
+    const wasInFence = inFence;
+    const wasInMath = inMath;
+
+    if (inFence) {
+      if (fence && fence[1]![0] === fenceChar && fence[1]!.length >= fenceLen && fence[2]!.trim() === "") {
+        inFence = false;
+        // Only top-level fences are safe to split after: an indented fence
+        // lives inside a list item, so the tail would lose that context.
+        if (fenceTopLevel) {
+          headEnd = Math.max(headEnd, Math.min(lineEnd + 1, text.length));
+        }
+      }
+    } else if (inMath) {
+      if (line.trim().startsWith("$$")) inMath = false;
+    } else if (fence && !(fence[1]![0] === "`" && fence[2]!.includes("`"))) {
+      inFence = true;
+      fenceChar = fence[1]![0]!;
+      fenceLen = fence[1]!.length;
+      fenceTopLevel = fence[0].length === fence[1]!.length;
+    } else if (/^ {0,3}\$\$/.test(line)) {
+      const trimmed = line.trim();
+      if (!(trimmed.length > 2 && trimmed.endsWith("$$"))) inMath = true;
+    }
+
+    const blank = line.trim().length === 0;
+    if (!inFence && !inMath && !wasInFence && !wasInMath && blank && i < lines.length - 1) {
+      if (
+        prevNonBlank.length > 0 &&
+        !prevIndented &&
+        !LIST_ITEM_RE.test(prevNonBlank) &&
+        !REF_DEF_RE.test(prevNonBlank)
+      ) {
+        headEnd = Math.max(headEnd, offset);
+      }
+    }
+
+    if (!blank && !inFence && !inMath) {
+      if (REF_DEF_RE.test(line)) hasRefDef = true;
+      prevNonBlank = line;
+      prevIndented = /^\s/.test(line);
+    }
+
+    offset = lineEnd + 1;
+  }
+
+  // A reference definition can be used anywhere in the same document, so a
+  // split would break links that resolve across the boundary.
+  if (hasRefDef || headEnd <= 0) return { head: "", tail: text };
+  return { head: text.slice(0, headEnd), tail: text.slice(headEnd) };
+}
+
+/**
+ * Memoised on `source`: once a chunk of markdown is complete it is never
+ * re-parsed or re-rendered again, which keeps DOM text nodes (and therefore
+ * any active selection) stable while the rest of the answer streams in.
+ */
+const FrozenMarkdown = memo(function FrozenMarkdown({ source }: { source: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS_MATH}
+      components={ASSISTANT_MARKDOWN_COMPONENTS}
+    >
+      {source}
+    </ReactMarkdown>
+  );
+});
+
 function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean }) {
+  const { head, tail } = useMemo(() => splitStableMarkdown(text), [text]);
+
   if (!text.trim()) {
     if (isStreaming) {
       return (
@@ -392,56 +568,16 @@ function TextStep({ text, isStreaming }: { text: string; isStreaming: boolean })
   }
   return (
     <div className="border border-line/60 bg-surface-soft/40 px-3 py-2 text-sm leading-relaxed text-slate-100">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={REHYPE_PLUGINS_MATH}
-        components={{
-          h1: ({ children }) => <h1 className="mb-2 mt-1 font-display text-base font-semibold text-white">{children}</h1>,
-          h2: ({ children }) => <h2 className="mb-2 mt-1 font-display text-sm font-semibold text-white">{children}</h2>,
-          h3: ({ children }) => <h3 className="mb-1 mt-1 font-display text-sm font-semibold text-white">{children}</h3>,
-          p: ({ children }) => <p className="mb-1.5 leading-relaxed">{children}</p>,
-          ul: ({ children }) => <ul className="mb-1.5 ml-4 list-disc">{children}</ul>,
-          ol: ({ children }) => <ol className="mb-1.5 ml-4 list-decimal">{children}</ol>,
-          li: ({ children }) => <li className="mb-0.5 leading-relaxed">{children}</li>,
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline underline-offset-2 hover:text-accent/80">
-              {children}
-            </a>
-          ),
-          img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
-          blockquote: ({ children }) => (
-            <blockquote className="mb-1.5 border-l-2 border-accent/40 pl-2 italic text-slate-400">
-              {children}
-            </blockquote>
-          ),
-          hr: () => <hr className="my-2 border-line" />,
-          table: ({ children }) => (
-            <div className="my-2 overflow-x-auto">
-              <table className="min-w-full border-collapse border border-line text-sm text-slate-100">{children}</table>
-            </div>
-          ),
-          th: ({ children }) => <th className="border border-line bg-surface px-2 py-1 font-semibold">{children}</th>,
-          td: ({ children }) => <td className="border border-line px-2 py-1">{children}</td>,
-          pre: ({ children }) => (
-            <CodeBlock
-              preClassName="my-1.5 overflow-x-auto border border-line bg-background p-2 font-mono text-[11px] leading-relaxed text-slate-300"
-            >
-              {children}
-            </CodeBlock>
-          ),
-          code: ({ className, children }) => {
-            const isBlock = className?.includes("language-");
-            if (isBlock) return <>{children}</>;
-            return (
-              <code className="bg-surface-raised px-1 py-0.5 font-mono text-[11px] text-accent">
-                {children}
-              </code>
-            );
-          },
-        }}
-      >
-        {text}
-      </ReactMarkdown>
+      {head.length > 0 && <FrozenMarkdown source={head} />}
+      {tail.trim().length > 0 && (
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS_MATH}
+          components={ASSISTANT_MARKDOWN_COMPONENTS}
+        >
+          {tail}
+        </ReactMarkdown>
+      )}
     </div>
   );
 }
@@ -557,7 +693,7 @@ function toolCallLabel(toolName: string, args?: Record<string, unknown>): string
     audio_analyze: "input_path",
     video_analyze: "paths",
     docx_to_pdf: "input_path",
-    docx_read: "path",
+    generic_read: "path",
     docx_template_fill: "template_path",
     pdf_from_html: "html_path",
     docx_create: "output_path",

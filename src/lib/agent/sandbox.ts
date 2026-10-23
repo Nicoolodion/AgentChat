@@ -15,7 +15,7 @@ const SANDBOX_BASE_URL =
 const DEFAULT_TIMEOUT = 30_000;
 
 // Client-side cap on a single sandbox HTTP response body. Guards against
-// arbitrarily large `file_read`/`docx_read` payloads (or a misbehaving sandbox)
+// arbitrarily large `file_read`/`generic_read` payloads (or a misbehaving sandbox)
 // that would blow up app-process memory / model context. The sandbox side is
 // not capped, so we enforce it here before buffering and defensively after.
 const MAX_SANDBOX_RESPONSE_BYTES = 50 * 1024 * 1024;
@@ -626,51 +626,51 @@ export async function sandboxWebRender(
 
 // ── Conversions (continued) ─────────────────────────────────────────────────
 
-export type SandboxDocxReadResult = {
+export type SandboxDocumentReadResult = {
   path: string;
-  paragraphs: Array<{
-    index: number;
-    text: string;
-    style: string;
-    alignment: string;
-    is_heading: boolean;
-    heading_level: number;
-    has_image: boolean;
-  }>;
-  tables: Array<{
-    index: number;
-    rows: number;
-    columns: number;
-    data: string[][];
-  }>;
-  images: Array<{
-    index: number;
-    mime_type: string;
-    size: number;
-    extension: string;
-    data_url?: string;
-    note?: string;
-  }>;
-  paragraph_count: number;
-  table_count: number;
-  image_count: number;
-  text_summary: string;
+  format: string;
+  converter: string;
+  content: string;
+  content_length: number;
+  offset: number;
+  next_offset: number;
+  has_more: boolean;
+  max_chars: number;
+  detected_from: string;
+  metadata: Record<string, unknown>;
+  warnings: string[];
 };
 
-export async function sandboxDocxRead(
+export type SandboxDocumentReadOptions = {
+  format?: string;
+  offset?: number;
+  maxChars?: number;
+  pages?: string;
+  sheets?: string[];
+  includeImages?: boolean;
+  pdfTableStrategy?: string;
+};
+
+export async function sandboxDocumentRead(
   sessionId: string,
   filePath: string,
-  includeImages = true
-): Promise<SandboxDocxReadResult> {
-  const res = (await sandboxFetch("/docx/read", {
+  options?: SandboxDocumentReadOptions
+): Promise<SandboxDocumentReadResult> {
+  const res = (await sandboxFetch("/document/read", {
     method: "POST",
     body: JSON.stringify({
       path: filePath,
       session_id: sessionId,
-      include_images: includeImages,
+      format: options?.format ?? "auto",
+      offset: options?.offset ?? 0,
+      max_chars: options?.maxChars,
+      pages: options?.pages ?? "",
+      sheets: options?.sheets ?? [],
+      include_images: options?.includeImages !== false,
+      pdf_table_strategy: options?.pdfTableStrategy ?? "lines",
     }),
-    timeout: 60_000,
-  })) as SandboxDocxReadResult;
+    timeout: 300_000,
+  })) as SandboxDocumentReadResult;
   return res;
 }
 

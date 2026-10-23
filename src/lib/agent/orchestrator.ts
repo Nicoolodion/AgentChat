@@ -72,8 +72,8 @@ import {
 import {
   sandboxConvertDocxToPdf,
   sandboxConvertHtmlToPdf,
+  sandboxDocumentRead,
   sandboxDocxBuild,
-  sandboxDocxRead,
   sandboxDocxTemplateFill,
   sandboxExecPython,
   sandboxExecPythonStream,
@@ -110,7 +110,7 @@ const MAX_ITERATIONS =
 const MAX_TOOL_RESULT_CHARS = 16_000;
 
 // Larger cap for tools whose primary payload is a file/code/document body the
-// agent genuinely needs to read in full (file_read, docx_read, code files).
+// agent genuinely needs to read in full (file_read, generic_read, code files).
 // 16k was too small for real source/templates (e.g. skills/docx Example.cs is
 // ~36k chars) — the agent kept getting mid-file truncation and then tried to
 // work around it with `grep` (which the shell policy blocks for /app/skills).
@@ -874,7 +874,7 @@ export async function runAgentExecution(input: {
     if (lines.length > 0) {
       const manifest =
         `The following file(s) were just placed in your workspace upload/ directory by the user for this request:\n${lines.join("\n")}\n` +
-        `Use them directly with file_read / docx_read / ipython / image_analyze as appropriate. You do not need to call file_list first.`;
+        `Use them directly with file_read / generic_read / ipython / image_analyze as appropriate. You do not need to call file_list first.`;
       messages.push({ role: "system", content: manifest });
     }
   }
@@ -1444,12 +1444,22 @@ export async function runAgentExecution(input: {
 
       const resultStr = JSON.stringify(result);
       // Pick a per-tool cap. Tools whose payload is primarily a file/code body
-      // (file_read/docx_read/etc. — anything carrying a `content` string field)
-      // get the larger MAX_FILE_TOOL_RESULT_CHARS so source files and templates
-      // are not cut off mid-file (which previously drove the agent to shell out
-      // to `grep` to recover the tail — blocked by the /app/skills policy).
-      const isFileLike =
-        typeof (result as { content?: unknown })?.content === "string";
+      // (file_read/generic_read/etc. — anything carrying a `content` string
+      // field, either at the top level or under `result` after dispatch
+      // wrapping) get the larger MAX_FILE_TOOL_RESULT_CHARS so source files and
+      // documents are not cut off mid-file.
+      const resultRecord = result as Record<string, unknown>;
+      const nestedRecord =
+        resultRecord.result && typeof resultRecord.result === "object"
+          ? (resultRecord.result as Record<string, unknown>)
+          : undefined;
+      const contentHolder =
+        typeof resultRecord.content === "string"
+          ? resultRecord
+          : nestedRecord && typeof nestedRecord.content === "string"
+            ? nestedRecord
+            : undefined;
+      const isFileLike = contentHolder !== undefined;
       const cap =
         toolName === "web_fetch"
           ? MAX_WEB_FETCH_TOOL_RESULT_CHARS
@@ -1459,24 +1469,26 @@ export async function runAgentExecution(input: {
       let cappedResult: string;
       if (resultStr.length <= cap) {
         cappedResult = resultStr;
-      } else if (isFileLike) {
+      } else if (isFileLike && contentHolder) {
         // Trim the `content` field itself rather than the whole JSON blob: a
         // mid-JSON-string slice would corrupt the structure and the model
         // couldn't parse it back. Keep the wrapper + metadata intact and add
         // an explicit, agent-readable truncation marker with the cut offset so
         // the agent knows exactly how much it has seen and can request the rest
-        // (e.g. via ipython reading the file from `offset` onward, or for
-        // web_fetch by re-calling with a larger `max_chars`).
-        const r = result as { content?: string; size?: number; path?: string } & Record<string, unknown>;
-        const fullContent = r.content ?? "";
-        // Reserve room for the truncation marker + JSON overhead.
+        // (generic_read: pass offset=<cut offset>; web_fetch: increase max_chars).
+        const fullContent = contentHolder.content as string;
+        const keep = Math.max(0, cap - 4096);
+        const continueOffset =
+          toolName === "generic_read" && typeof contentHolder.offset === "number"
+            ? contentHolder.offset + Math.min(keep, fullContent.length)
+            : keep;
         const marker =
           `\n…[truncated: ${toolName} returned ${fullContent.length} chars ` +
-          `but only the first N were kept. Read further in smaller slices ` +
-          `(web_fetch: re-call with a larger \`max_chars\`).]`;
-        const keep = Math.max(0, cap - marker.length - 2048);
-        const trimmed = { ...r, content: fullContent.slice(0, keep) + marker };
-        cappedResult = JSON.stringify(trimmed);
+          `but only the first ${Math.min(keep, fullContent.length)} were kept. ` +
+          `Read further with offset=${continueOffset} ` +
+          `(generic_read: same path + offset; web_fetch: larger \`max_chars\`).]`;
+        contentHolder.content = fullContent.slice(0, keep) + marker;
+        cappedResult = JSON.stringify(result);
         if (cappedResult.length > cap + 4096) {
           // Belt-and-suspenders: never exceed the cap by more than overhead.
           cappedResult = cappedResult.slice(0, cap + 4096);
@@ -1927,20 +1939,59 @@ async function executeSandboxTool(
         return { ok: false, error: msg, stdout: fileToolStatus("docx_to_pdf", outputPath, { error: msg }) };
       }
     }
-    case "docx_read": {
-      const docxPath = String(args.path ?? "");
+    case "generic_read": {
+      const docPath = String(args.path ?? "");
+      const requestedFormat =
+        typeof args.format === "string" && args.format.trim() && args.format !== "auto"
+          ? args.format.trim()
+          : undefined;
+      const offsetRaw = Number(args.offset ?? 0);
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+      const maxCharsRaw = Number(args.max_chars ?? 0);
+      const maxChars = Number.isFinite(maxCharsRaw) && maxCharsRaw > 0 ? Math.floor(maxCharsRaw) : undefined;
+      const pages = typeof args.pages === "string" ? args.pages : undefined;
+      const sheets = Array.isArray(args.sheets)
+        ? args.sheets.map((sheet) => String(sheet)).filter((sheet) => sheet.trim().length > 0)
+        : undefined;
       const includeImages = args.include_images !== false;
+      const pdfTableStrategy =
+        typeof args.pdf_table_strategy === "string" &&
+        ["lines", "text", "none"].includes(args.pdf_table_strategy)
+          ? args.pdf_table_strategy
+          : undefined;
       try {
-        const res = await sandboxDocxRead(sessionId, docxPath, includeImages);
-        const summary = [
-          `Parsed ${docxPath}: ${res.paragraph_count} paragraphs, ${res.table_count} tables, ${res.image_count} images`,
-          "",
-          res.text_summary,
-        ].join("\n");
+        const res = await sandboxDocumentRead(sessionId, docPath, {
+          format: requestedFormat,
+          offset,
+          maxChars,
+          pages,
+          sheets,
+          includeImages,
+          pdfTableStrategy,
+        });
+        const header =
+          `Read ${docPath} as ${res.format} (${res.converter}): ${res.content_length} chars total` +
+          (res.has_more
+            ? `, showing chars ${res.offset}-${res.next_offset}`
+            : "");
+        const warningText =
+          res.warnings.length > 0 ? `\nWarnings: ${res.warnings.join("; ")}` : "";
+        // Keep the UI tool card compact: the full chunk already travels in
+        // `result.content` (fed to the model). Duplicating it in stdout would
+        // double the payload and risk the orchestrator cap cutting the JSON.
+        const previewLimit = 4000;
+        const preview = res.content.slice(0, previewLimit);
+        const previewSuffix =
+          res.content.length > previewLimit ? "\n…[preview truncated in the UI]" : "";
+        const footer = res.has_more
+          ? `\n\n…[showing chars ${res.offset}-${res.next_offset} of ${res.content_length}. ` +
+            `Continue with generic_read(path="${docPath}", offset=${res.next_offset}) to read the rest.]`
+          : "";
+        const summary = [header + warningText, "", preview + previewSuffix, footer].join("\n");
         return { ok: true, result: res, stdout: summary };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        return { ok: false, error: `docx_read failed: ${msg}` };
+        return { ok: false, error: `generic_read failed: ${msg}` };
       }
     }
     case "docx_template_fill": {
