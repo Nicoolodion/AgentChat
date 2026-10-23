@@ -1457,7 +1457,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   useEffect(() => {
     if (!stickToBottomRef.current) return;
     // rAF so layout from the new content has settled before we measure height.
-    const raf = requestAnimationFrame(() => scrollToBottom("auto"));
+    const raf = requestAnimationFrame(() => {
+      // Scrolling the transcript while the user drags a selection moves the
+      // text out from under the cursor (and can collapse the selection). Pause
+      // auto-follow until the selection is released.
+      const selection = document.getSelection();
+      if (selection && !selection.isCollapsed && selection.rangeCount > 0) return;
+      scrollToBottom("auto");
+    });
     return () => cancelAnimationFrame(raf);
   }, [streamProgressKey, scrollToBottom]);
 

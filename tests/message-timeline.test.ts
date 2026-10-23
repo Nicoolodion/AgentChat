@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ChatMessage } from "@/lib/chat-types";
-import { buildSteps, type TimelineStep, type ToolOutputEntry } from "@/components/chat/MessageTimeline";
+import { buildSteps, splitStableMarkdown, type TimelineStep, type ToolOutputEntry } from "@/components/chat/MessageTimeline";
 
 function msg(partial: Partial<ChatMessage>): ChatMessage {
   return {
@@ -14,6 +14,48 @@ function msg(partial: Partial<ChatMessage>): ChatMessage {
 }
 
 const kinds = (steps: TimelineStep[]) => steps.map((s) => s.kind);
+
+describe("splitStableMarkdown: freeze completed blocks while streaming", () => {
+  it("freezes everything up to a closed code fence so it stops re-rendering", () => {
+    const { head, tail } = splitStableMarkdown("intro\n\n```ts\nconst a = 1;\n```\n\nstill typing");
+    expect(head).toBe("intro\n\n```ts\nconst a = 1;\n```\n");
+    expect(tail).toBe("\nstill typing");
+    expect(head + tail).toBe("intro\n\n```ts\nconst a = 1;\n```\n\nstill typing");
+  });
+
+  it("does not freeze an unclosed fence (it is still growing)", () => {
+    const text = "intro\n\n```ts\nconst a = 1;";
+    const { head, tail } = splitStableMarkdown(text);
+    expect(head).toBe("intro\n");
+    expect(tail).toBe("\n```ts\nconst a = 1;");
+  });
+
+  it("keeps the tail unchanged when only the tail grows", () => {
+    const first = splitStableMarkdown("done\n\n```js\nx()\n```\n\npartial");
+    const second = splitStableMarkdown("done\n\n```js\nx()\n```\n\npartial and more");
+    expect(second.head).toBe(first.head);
+    expect(second.tail).toBe("\npartial and more");
+  });
+
+  it("only freezes at safe block boundaries (not inside lists or indented continuations)", () => {
+    const list = "- a\n\n- b\n\nafter";
+    expect(splitStableMarkdown(list)).toEqual({ head: "", tail: list });
+    const nested = "- a\n\n  continuation\n\nafter";
+    expect(splitStableMarkdown(nested)).toEqual({ head: "", tail: nested });
+  });
+
+  it("does not freeze while inside display math", () => {
+    const text = "$$\na\n\nb\n$$\n\nafter";
+    const { head, tail } = splitStableMarkdown(text);
+    expect(head).toBe("$$\na\n\nb\n$$\n");
+    expect(tail).toBe("\nafter");
+  });
+
+  it("leaves the document whole when link reference definitions exist", () => {
+    const text = "text\n\n[ref]: https://example.test\n\nuse [ref]";
+    expect(splitStableMarkdown(text)).toEqual({ head: "", tail: text });
+  });
+});
 
 describe("buildSteps: legacy (no segments)", () => {
   it("places reasoning first, then tools, then a single trailing text block", () => {
