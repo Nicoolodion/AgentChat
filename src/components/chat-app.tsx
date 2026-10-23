@@ -747,12 +747,12 @@ function ModelOptionRow({
               DEPRECATED
             </span>
           )}
-          {m.id.toLowerCase().startsWith("claude") && (
+          {m.wireFormat === "anthropic" && (
             <span
-              className="border border-warn/40 bg-warn/10 px-1 font-mono text-[8px] font-semibold text-warn"
-              title="Requires the Anthropic /v1/messages endpoint — not supported by this app yet"
+              className="border border-line bg-surface px-1 font-mono text-[8px] font-semibold text-slate-400"
+              title="Served through the Anthropic Messages API (/messages)"
             >
-              ANTHROPIC-ONLY
+              MESSAGES
             </span>
           )}
         </div>

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildResolvedProviders,
+  createAnthropicCompatClient,
   defaultNamespaceProviderFor,
   describeCompletionError,
   fetchProviderModels,
@@ -11,12 +12,18 @@ import {
   isAuthError,
   isZdrNoProvidersError,
   listProviders,
+  matchModelFormatOverride,
   normalizeDefaultModel,
   normalizeModelIdFor,
   resolveApiModelIdFor,
+  resolveProviderWireFormat,
   resolveProviderWith,
   setProvidersForTests,
+  toAnthropicMessages,
+  toAnthropicRequest,
+  toAnthropicTools,
   validateProviderEntries,
+  wireFormatFromEndpoints,
 } from "@/lib/providers";
 import type { ProviderConfig, ResolvedProvider } from "@/lib/providers";
 
@@ -100,10 +107,16 @@ describe("buildResolvedProviders", () => {
     expect(resolved.map((p) => p.config.id)).toEqual(["nanogpt"]);
   });
 
-  it("skips anthropic-format entries until the adapter exists", () => {
-    const anthropic = { ...commandcodeSeed(), format: "anthropic" as const };
+  it("keeps anthropic-format entries and their per-model overrides", () => {
+    const anthropic = {
+      ...commandcodeSeed(),
+      format: "anthropic" as const,
+      modelFormats: { "deepseek/*": "openai" as const },
+    };
     const resolved = buildResolvedProviders([anthropic], [nanogptSeed()]);
-    expect(resolved.map((p) => p.config.id)).toEqual(["nanogpt"]);
+    expect(resolved.map((p) => p.config.id)).toEqual(["commandcode", "nanogpt"]);
+    expect(resolved[0].config.format).toBe("anthropic");
+    expect(resolved[0].config.modelFormats).toEqual({ "deepseek/*": "openai" });
   });
 
   it("resolves apiKeyEnv and marks providers without a key inactive", () => {
@@ -365,10 +378,29 @@ describe("validateProviderEntries (admin save path)", () => {
     expect(result.error).toMatch(/only one provider may omit a prefix/i);
   });
 
-  it("rejects the unsupported anthropic format and bad ids", () => {
-    expect(validateProviderEntries([{ ...base, format: "anthropic" }]).ok).toBe(false);
+  it("rejects invalid ids and model format values", () => {
     expect(validateProviderEntries([{ ...base, id: "bad id!" }]).ok).toBe(false);
+    expect(
+      validateProviderEntries([{ ...base, modelFormats: { "claude-*": "bogus" } }]).ok,
+    ).toBe(false);
     expect(validateProviderEntries("nope").ok).toBe(false);
+  });
+
+  it("accepts the Anthropic wire format and normalizes model overrides", () => {
+    const result = validateProviderEntries([
+      {
+        ...base,
+        format: "anthropic",
+        modelFormats: { " claude-* ": "anthropic", "deepseek/*": "openai" },
+      },
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.entries[0].format).toBe("anthropic");
+    expect(result.entries[0].modelFormats).toEqual({
+      "claude-*": "anthropic",
+      "deepseek/*": "openai",
+    });
   });
 });
 
@@ -417,3 +449,231 @@ describe("describeCompletionError", () => {
     expect(describeCompletionError({ status: 429 })).toMatch(/rate limit/i);
   });
 });
+
+describe("wire format resolution", () => {
+  it("reads CommandCode-style supported_endpoints metadata", () => {
+    expect(wireFormatFromEndpoints(["/messages"])).toBe("anthropic");
+    expect(wireFormatFromEndpoints(["/chat/completions", "/responses"])).toBe("openai");
+    expect(wireFormatFromEndpoints(["/messages", "/chat/completions"])).toBeUndefined();
+    expect(wireFormatFromEndpoints(undefined)).toBeUndefined();
+  });
+
+  it("matches exact ids before globs, and longer globs first", () => {
+    const provider = makeProvider({
+      ...commandcodeSeed(),
+      modelFormats: {
+        "claude-*": "anthropic",
+        "claude-sonnet-*": "anthropic",
+        "deepseek/*": "openai",
+        "claude-sonnet-4-6": "openai",
+      },
+    });
+    expect(matchModelFormatOverride(provider, "claude-sonnet-4-6")).toBe("openai");
+    expect(matchModelFormatOverride(provider, "claude-opus-5")).toBe("anthropic");
+    expect(matchModelFormatOverride(provider, "deepseek/deepseek-v4-flash")).toBe("openai");
+    expect(matchModelFormatOverride(provider, "gpt-5.5")).toBeUndefined();
+  });
+
+  it("defaults to the provider format when no override matches", () => {
+    const mixed = makeProvider(commandcodeSeed());
+    expect(resolveProviderWireFormat(mixed, "claude-opus-5")).toBe("openai");
+    const dedicated = makeProvider({ ...commandcodeSeed(), format: "anthropic" });
+    expect(resolveProviderWireFormat(dedicated, "claude-opus-5")).toBe("anthropic");
+    expect(resolveProviderWireFormat(dedicated, "gpt-5.5")).toBe("anthropic");
+  });
+
+  it("annotates catalog rows from supported_endpoints", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ data: [
+        { id: "claude-sonnet-4-6", supported_endpoints: ["/messages"] },
+        { id: "deepseek/deepseek-v4-flash", supported_endpoints: ["/chat/completions", "/responses"] },
+        { id: "gpt-5.5" },
+      ] }), { status: 200 }),
+    ));
+    const models = await fetchProviderModels(makeProvider(commandcodeSeed()));
+    expect(models.map((m) => [m.id, m.wireFormat])).toEqual([
+      ["cmd:claude-sonnet-4-6", "anthropic"],
+      ["cmd:deepseek/deepseek-v4-flash", "openai"],
+      ["cmd:gpt-5.5", undefined],
+    ]);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("Anthropic Messages adapter", () => {
+  const provider = () => makeProvider({ ...commandcodeSeed(), format: "anthropic" });
+
+  it("converts system, tool round-trips, and unresolved tool calls", () => {
+    const converted = toAnthropicMessages([
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "Read a file" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "t1", type: "function", function: { name: "file_read", arguments: '{"path":"a.txt"}' } },
+          { id: "t2", type: "function", function: { name: "file_read", arguments: '{"path":"b.txt"}' } },
+        ],
+      },
+      { role: "tool", tool_call_id: "t1", content: "A" },
+    ]);
+    expect(converted.system).toBe("You are helpful.");
+    expect(converted.messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "Read a file" }] });
+    expect(converted.messages[1]).toEqual({
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "t1", name: "file_read", input: { path: "a.txt" } },
+        { type: "tool_use", id: "t2", name: "file_read", input: { path: "b.txt" } },
+      ],
+    });
+    // t2 had no result: a synthetic error result is injected so the API accepts
+    // the conversation instead of rejecting an unmatched tool_use.
+    expect(converted.messages[2]).toEqual({
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", content: "A" },
+        {
+          type: "tool_result",
+          tool_use_id: "t2",
+          content: "Tool call was not executed (the run stopped before a result was produced).",
+          is_error: true,
+        },
+      ],
+    });
+  });
+
+  it("converts data-URL images and OpenAI tools/tool_choice", () => {
+    const converted = toAnthropicMessages([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "describe" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } },
+        ],
+      },
+    ]);
+    expect(converted.messages[0].content).toEqual([
+      { type: "text", text: "describe" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } },
+    ]);
+
+    const tools = toAnthropicTools([
+      { type: "function", function: { name: "web_fetch", description: "fetch", parameters: { type: "object" } } },
+    ]);
+    expect(tools).toEqual([{ name: "web_fetch", description: "fetch", input_schema: { type: "object" } }]);
+
+    const request = toAnthropicRequest(
+      {
+        model: "claude-x",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "t" } }],
+        tool_choice: "required",
+        max_tokens: 128,
+      },
+      "claude-x",
+    );
+    expect(request.max_tokens).toBe(128);
+    expect(request.tools?.[0].input_schema).toEqual({ type: "object", properties: {} });
+    expect(request.tool_choice).toEqual({ type: "any" });
+  });
+
+  it("translates non-streaming responses to the OpenAI shape", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({
+        id: "msg_1",
+        model: "claude-x",
+        content: [
+          { type: "text", text: "hello" },
+          { type: "tool_use", id: "tu_1", name: "file_read", input: { path: "a" } },
+        ],
+        stop_reason: "tool_use",
+        usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 3 },
+      }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = createAnthropicCompatClient(provider());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const response = await (client.chat.completions.create as any)({
+      model: "claude-x",
+      messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }],
+      max_tokens: 64,
+    });
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://commandcode.test/provider/v1/messages");
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body.system).toBe("sys");
+    expect(body.max_tokens).toBe(64);
+    expect(response.choices[0].message.content).toBe("hello");
+    expect(response.choices[0].message.tool_calls[0].function).toEqual({
+      name: "file_read",
+      arguments: '{"path":"a"}',
+    });
+    expect(response.choices[0].finish_reason).toBe("tool_calls");
+    expect(response.usage).toEqual({
+      prompt_tokens: 13,
+      completion_tokens: 5,
+      total_tokens: 18,
+      prompt_tokens_details: { cached_tokens: 3 },
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("translates the Messages SSE stream (text, thinking, tool calls, usage)", async () => {
+    const events = [
+      ["message_start", { type: "message_start", message: { model: "claude-x", usage: { input_tokens: 11, cache_read_input_tokens: 4 } } }],
+      ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }],
+      ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } }],
+      ["content_block_stop", { type: "content_block_stop", index: 0 }],
+      ["content_block_start", { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } }],
+      ["content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Hi" } }],
+      ["content_block_stop", { type: "content_block_stop", index: 1 }],
+      ["content_block_start", { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "tu_1", name: "file_read" } }],
+      ["content_block_delta", { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{"path":' } }],
+      ["content_block_delta", { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '"a"}' } }],
+      ["content_block_stop", { type: "content_block_stop", index: 2 }],
+      ["message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 7 } }],
+      ["message_stop", { type: "message_stop" }],
+    ] as const;
+    const sse = events
+      .map(([event, payload]) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+      .join("");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(sse, { status: 200 })));
+
+    const client = createAnthropicCompatClient(provider());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const stream = await (client.chat.completions.create as any)({
+      model: "claude-x",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+    });
+
+    let content = "";
+    let reasoning = "";
+    let toolArgs = "";
+    let toolName = "";
+    let finishReason: string | undefined;
+    let usage: { prompt_tokens?: number; completion_tokens?: number } | undefined;
+    for await (const chunk of stream) {
+      const choice = chunk.choices?.[0];
+      if (choice?.delta?.content) content += choice.delta.content;
+      if (choice?.delta?.reasoning) reasoning += choice.delta.reasoning;
+      const call = choice?.delta?.tool_calls?.[0];
+      if (call) {
+        toolName = call.function?.name ?? toolName;
+        toolArgs += call.function?.arguments ?? "";
+      }
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      if (chunk.usage?.completion_tokens) usage = chunk.usage;
+    }
+
+    expect(content).toBe("Hi");
+    expect(reasoning).toBe("plan");
+    expect(toolName).toBe("file_read");
+    expect(toolArgs).toBe('{"path":"a"}');
+    expect(finishReason).toBe("tool_calls");
+    expect(usage).toMatchObject({ prompt_tokens: 15, completion_tokens: 7 });
+    vi.unstubAllGlobals();
+  });
+});
+

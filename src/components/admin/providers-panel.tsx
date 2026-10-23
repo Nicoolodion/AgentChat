@@ -21,6 +21,8 @@ type AdminProviderView = {
   baseUrl: string;
   prefix: string;
   type: string;
+  format: "openai" | "anthropic";
+  modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
   hasApiKey: boolean;
@@ -36,6 +38,8 @@ type ProviderRow = {
   baseUrl: string;
   prefix: string;
   type: string;
+  format: "openai" | "anthropic";
+  modelFormats: string;
   apiKeyEnv: string;
   apiKeyInput: string;
   clearKey: boolean;
@@ -45,6 +49,32 @@ type ProviderRow = {
   testing?: boolean;
   test?: { status: "ok" | "error"; message: string };
 };
+
+function formatsToText(formats: Record<string, "openai" | "anthropic">): string {
+  return Object.entries(formats)
+    .map(([pattern, format]) => `${pattern}=${format}`)
+    .join("\n");
+}
+
+/** Parse `pattern=format` lines. Throws a user-facing message on bad input. */
+function textToFormats(text: string): Record<string, "openai" | "anthropic"> {
+  const out: Record<string, "openai" | "anthropic"> = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const separator = line.lastIndexOf("=");
+    if (separator <= 0) {
+      throw new Error(`Model format override "${line}" must look like pattern=openai or pattern=anthropic.`);
+    }
+    const pattern = line.slice(0, separator).trim();
+    const format = line.slice(separator + 1).trim().toLowerCase();
+    if (format !== "openai" && format !== "anthropic") {
+      throw new Error(`Model format override "${line}" must use "openai" or "anthropic".`);
+    }
+    out[pattern] = format;
+  }
+  return out;
+}
 
 let rowCounter = 0;
 function nextKey(): string {
@@ -60,6 +90,8 @@ function toRows(providers: AdminProviderView[]): ProviderRow[] {
     baseUrl: provider.baseUrl,
     prefix: provider.prefix,
     type: provider.type,
+    format: provider.format,
+    modelFormats: formatsToText(provider.modelFormats),
     apiKeyEnv: provider.apiKeyEnv,
     apiKeyInput: "",
     clearKey: false,
@@ -77,6 +109,8 @@ function blankRow(): ProviderRow {
     baseUrl: "",
     prefix: "",
     type: "",
+    format: "openai",
+    modelFormats: "",
     apiKeyEnv: "",
     apiKeyInput: "",
     clearKey: false,
@@ -146,6 +180,8 @@ export function ProvidersPanel({
           baseUrl: row.baseUrl.trim(),
           prefix: row.prefix.trim() || undefined,
           type: row.type.trim() || undefined,
+          format: row.format,
+          modelFormats: textToFormats(row.modelFormats),
           apiKeyEnv: row.apiKeyEnv.trim() || undefined,
           headers: Object.fromEntries(
             row.headers
@@ -179,6 +215,7 @@ export function ProvidersPanel({
         apiKey: row.apiKeyInput || undefined,
         apiKeyEnv: row.apiKeyEnv.trim() || undefined,
         type: row.type.trim() || undefined,
+        format: row.format,
         headers: Object.fromEntries(
           row.headers
             .filter((h) => h.key.trim() && h.value.trim())
@@ -210,7 +247,7 @@ export function ProvidersPanel({
     <div className="space-y-4">
       <AdminCard
         title="Providers"
-        description="OpenAI-compatible endpoints saved to data/providers.json. Edits apply immediately — no restart."
+        description="OpenAI chat-completions and Anthropic Messages endpoints saved to data/providers.json. Edits apply immediately — no restart."
         actions={
           <>
             <AdminButton
@@ -312,6 +349,40 @@ export function ProvidersPanel({
                     <option value="nanogpt">NanoGPT (web-search suffix, detailed catalog)</option>
                     <option value="neuralwatt">Neuralwatt (energy metrics, pricing catalog)</option>
                   </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className={adminLabelClass}>Default wire format</span>
+                  <select
+                    value={row.format}
+                    onChange={(event) =>
+                      update(row.key, { format: event.target.value as "openai" | "anthropic" })
+                    }
+                    className={cn(adminInputClass, "cursor-pointer")}
+                  >
+                    <option value="openai">OpenAI chat completions</option>
+                    <option value="anthropic">Anthropic Messages (/messages)</option>
+                  </select>
+                  <span className="block text-[10px] text-slate-600">
+                    Mixed providers keep OpenAI here; models advertising <code>supported_endpoints: [&quot;/messages&quot;]</code> are
+                    detected automatically.
+                  </span>
+                </label>
+
+                <label className="space-y-1 sm:col-span-2">
+                  <span className={adminLabelClass}>Per-model format overrides (optional)</span>
+                  <textarea
+                    value={row.modelFormats}
+                    onChange={(event) => update(row.key, { modelFormats: event.target.value })}
+                    placeholder={"claude-*=anthropic\ndeepseek/*=openai"}
+                    spellCheck={false}
+                    rows={2}
+                    className={cn(adminInputClass, "h-auto py-1 font-mono")}
+                  />
+                  <span className="block text-[10px] text-slate-600">
+                    One <code>pattern=openai|anthropic</code> per line. Keys are provider-stripped model ids or globs
+                    (<code>*</code>/<code>?</code>) and override catalog metadata.
+                  </span>
                 </label>
 
                 <label className="space-y-1">

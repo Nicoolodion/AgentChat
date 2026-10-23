@@ -1,11 +1,15 @@
 /**
  * Provider system — shared types.
  *
- * A "provider" is any OpenAI-compatible chat-completions endpoint (NanoGPT,
- * Neuralwatt, CommandCode, a self-hosted vLLM gateway, ...). Providers are
- * configured in data/providers.json (hot-reloadable) and/or seeded from
+ * A "provider" is an LLM API endpoint (NanoGPT, Neuralwatt, CommandCode, a
+ * self-hosted vLLM gateway, ...). Most speak the OpenAI chat-completions wire
+ * format; some also expose Anthropic Messages models on `/messages`. Providers
+ * are configured in data/providers.json (hot-reloadable) and/or seeded from
  * legacy env vars; the registry routes model ids to them by prefix.
  */
+
+/** Wire format used to talk to a model. */
+export type WireFormat = "openai" | "anthropic";
 
 export type ProviderConfig = {
   /** Unique slug, e.g. "commandcode". Used as ModelInfo.source + UI grouping key. */
@@ -32,8 +36,20 @@ export type ProviderConfig = {
   type?: string;
   /** Extra HTTP headers sent with every request (e.g. x-cmd-zdr for CommandCode). */
   headers?: Record<string, string>;
-  /** Wire format. Only "openai" is supported today; "anthropic" is reserved. */
-  format?: "openai" | "anthropic";
+  /**
+   * Default wire format for this provider's models. "openai" (chat
+   * completions) when omitted. Set "anthropic" for a dedicated Messages API
+   * endpoint; mixed providers normally keep "openai" here and are resolved
+   * per model from the catalog's `supported_endpoints` metadata.
+   */
+  format?: WireFormat;
+  /**
+   * Per-model wire-format overrides, matched against the provider-stripped
+   * model id. Keys are exact ids or glob patterns (`*` / `?`), e.g.
+   * `{ "claude-*": "anthropic", "deepseek/*": "openai" }`. Takes precedence
+   * over catalog metadata and `format`.
+   */
+  modelFormats?: Record<string, WireFormat>;
 };
 
 /** Per-type behavior flags a provider opts into via `type`. */

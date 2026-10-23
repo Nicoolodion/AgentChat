@@ -12,6 +12,7 @@ const schema = z.object({
   apiKey: z.string().max(500).optional(),
   apiKeyEnv: z.string().max(80).optional(),
   type: z.string().max(32).optional(),
+  format: z.enum(["openai", "anthropic"]).optional(),
   headers: z.record(z.string(), z.string()).optional(),
 });
 
@@ -60,6 +61,9 @@ export async function POST(request: Request) {
     const response = await fetch(url, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
+        ...(parsed.data.format === "anthropic"
+          ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01" }
+          : {}),
         "Content-Type": "application/json",
         ...(parsed.data.headers ?? {}),
       },

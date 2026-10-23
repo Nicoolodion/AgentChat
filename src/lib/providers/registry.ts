@@ -1,16 +1,22 @@
 /**
- * Provider registry — routes model ids to providers and hands out OpenAI
+ * Provider registry — routes model ids to providers and hands out chat
  * clients. Routing is derived from provider prefixes: an id like
  * "cmd:deepseek/deepseek-v4-flash" belongs to the provider configured with
  * prefix "cmd:"; bare ids belong to the default-namespace provider.
+ *
+ * Clients are OpenAI-SDK-compatible for both wire formats: Anthropic models get
+ * a facade that speaks the Messages API (see anthropic.ts), so call sites never
+ * branch on the provider format.
  *
  * The pure `*With(providers, ...)` core is exported for tests; the module
  * wrappers read the latest config snapshot (see config.ts).
  */
 import OpenAI from "openai";
 
+import { createAnthropicCompatClient } from "./anthropic";
 import { getProvidersSnapshot } from "./config";
-import type { ProviderTypeBehaviors, ResolvedProvider } from "./types";
+import type { ProviderTypeBehaviors, ResolvedProvider, WireFormat } from "./types";
+import { providerDefaultWireFormat } from "./wire";
 import type { ProviderMeta } from "@/lib/chat-types";
 
 export type ProviderRouting = { provider: ResolvedProvider; apiModelId: string };
@@ -99,11 +105,16 @@ export function hasModelBehaviorWith(
 
 const clientCache = new Map<string, OpenAI>();
 
-/** OpenAI client for a provider, cached by endpoint+key+headers fingerprint. */
+/**
+ * Chat client for a provider, cached by endpoint+key+headers+format
+ * fingerprint. `wireFormat` is normally resolved per model by catalog.ts; when
+ * omitted the provider's configured default is used.
+ */
 export function getClientFor(
   provider: ResolvedProvider,
-  opts?: { omitHeaders?: string[] },
+  opts?: { omitHeaders?: string[]; wireFormat?: WireFormat },
 ): OpenAI {
+  const wireFormat = opts?.wireFormat ?? providerDefaultWireFormat(provider);
   const headers = opts?.omitHeaders?.length
     ? Object.fromEntries(
         Object.entries(provider.config.headers ?? {}).filter(
@@ -111,15 +122,23 @@ export function getClientFor(
         ),
       )
     : provider.config.headers ?? {};
-  const key = [provider.config.baseUrl, provider.config.apiKey, JSON.stringify(headers)].join("|");
+  const key = [
+    wireFormat,
+    provider.config.baseUrl,
+    provider.config.apiKey,
+    JSON.stringify(headers),
+  ].join("|");
   let client = clientCache.get(key);
   if (!client) {
     if (clientCache.size > 32) clientCache.clear();
-    client = new OpenAI({
-      apiKey: provider.config.apiKey || "missing",
-      baseURL: provider.config.baseUrl,
-      defaultHeaders: Object.keys(headers).length > 0 ? headers : undefined,
-    });
+    client =
+      wireFormat === "anthropic"
+        ? createAnthropicCompatClient(provider, { omitHeaders: opts?.omitHeaders })
+        : new OpenAI({
+            apiKey: provider.config.apiKey || "missing",
+            baseURL: provider.config.baseUrl,
+            defaultHeaders: Object.keys(headers).length > 0 ? headers : undefined,
+          });
     clientCache.set(key, client);
   }
   return client;

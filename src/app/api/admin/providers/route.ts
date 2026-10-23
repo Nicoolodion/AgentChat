@@ -18,6 +18,8 @@ const providerInputSchema = z.object({
   baseUrl: z.string().min(1).max(500),
   prefix: z.string().max(64).optional(),
   type: z.string().max(32).optional(),
+  format: z.enum(["openai", "anthropic"]).optional(),
+  modelFormats: z.record(z.string(), z.enum(["openai", "anthropic"])).optional(),
   apiKeyEnv: z.string().max(80).optional(),
   headers: z.record(z.string(), z.string()).optional(),
   // undefined = keep the stored key, null = clear it, string = replace it.
@@ -64,6 +66,8 @@ export async function PUT(request: Request) {
       baseUrl: entry.baseUrl.trim(),
       prefix: entry.prefix?.trim() || undefined,
       type: entry.type?.trim() || undefined,
+      format: entry.format ?? "openai",
+      modelFormats: entry.modelFormats,
       apiKeyEnv: entry.apiKeyEnv?.trim() || undefined,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       apiKey:

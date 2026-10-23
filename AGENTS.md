@@ -83,7 +83,8 @@ the app/sandbox/webhook matrix build).
 ## Model selection & provider routing
 
 Models are served by a **generic multi-provider registry**
-(`src/lib/providers/`) over OpenAI-compatible endpoints. Providers are
+(`src/lib/providers/`) over OpenAI chat-completions and Anthropic Messages
+endpoints. Providers are
 configured in **`data/providers.json`** (gitignored, hot-reloadable — no
 restart needed) and are managed from the **admin panel** at `/settings`
 (Providers tab). There are no provider env seeds anymore — `NANOGPT_*`,
@@ -124,10 +125,19 @@ in the environment).
   the completion layer automatically retries once without the header — ZDR is
   used when possible, not mandated (the chat UI shows `ZDR unavailable` in the
   message meta line when that happens). `apiKeyEnv` reads the key from an
-  env var instead of putting it in the JSON file. `format: "anthropic"` is
-  reserved — the app speaks OpenAI wire format only, so **Claude models on
-  CommandCode are rejected by the upstream 400** (wrong endpoint); the picker
-  badges `claude*` rows `ANTHROPIC-ONLY`.
+  env var instead of putting it in the JSON file.
+- **Two wire formats, resolved per model.** `format` is the provider default
+  (`"openai"` when omitted; `"anthropic"` for a dedicated Messages API
+  endpoint). Mixed providers such as CommandCode are detected automatically
+  from each catalog row's `supported_endpoints` (`["/messages"]` →
+  Anthropic; `["/chat/completions", …]` → OpenAI). Optional
+  `modelFormats` overrides catalog detection with exact-id or glob keys:
+  `{ "claude-*": "anthropic", "deepseek/*": "openai" }`. Anthropic models are
+  served by `src/lib/providers/anthropic.ts`, an OpenAI-SDK-compatible facade
+  that calls `<baseUrl>/messages` and translates requests/SSE back to the
+  OpenAI chunk shape — so streaming, tool calls, images, thinking deltas, and
+  usage work through the same completion/orchestrator paths. Provider config
+  edits remain hot-reloadable; the picker badges such rows `MESSAGES`.
 - Any number of providers can be active at once; inactive ones (empty
   resolved key) are excluded from routing and the catalog.
 - `normalizeDefaultModel()` (now in `src/lib/providers/registry.ts`) keeps its

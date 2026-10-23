@@ -10,6 +10,8 @@ export type AdminProviderView = {
   baseUrl: string;
   prefix: string;
   type: string;
+  format: "openai" | "anthropic";
+  modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
   hasApiKey: boolean;
@@ -29,6 +31,8 @@ export async function listProvidersForAdmin(): Promise<AdminProviderView[]> {
       baseUrl: entry.baseUrl,
       prefix: entry.prefix ?? "",
       type: entry.type ?? "",
+      format: entry.format ?? "openai",
+      modelFormats: entry.modelFormats ?? {},
       apiKeyEnv: entry.apiKeyEnv ?? "",
       headers: entry.headers ?? {},
       hasApiKey: Boolean(key),

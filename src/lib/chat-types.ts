@@ -136,6 +136,8 @@ export type ModelInfo = {
   supportsParallelTools?: boolean;
   maxOutputTokens?: number;
   maxImages?: number;
+  /** Endpoint shape advertised by the provider catalog (OpenAI vs Messages). */
+  wireFormat?: "openai" | "anthropic";
   inputPricePerMillion?: number;
   outputPricePerMillion?: number;
   cachedInputPricePerMillion?: number | null;

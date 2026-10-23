@@ -28,6 +28,7 @@ const providerSchema = z.object({
   type: z.string().min(1).optional(),
   headers: z.record(z.string(), z.string()).optional(),
   format: z.enum(["openai", "anthropic"]).optional(),
+  modelFormats: z.record(z.string(), z.enum(["openai", "anthropic"])).optional(),
 });
 
 /** Prefixes are stored with their trailing colon. */
@@ -49,9 +50,10 @@ function resolveApiKey(config: ProviderConfig): string {
 
 /**
  * Merge file entries with extra seed entries (win by id) and validate: unique
- * ids, unique prefixes, at most one prefix-less provider, no Anthropic-format
- * entries yet. Broken entries are skipped with a warning instead of taking
- * the whole app down. Pure — exported for tests.
+ * ids, unique prefixes, at most one prefix-less provider. Both wire formats
+ * (OpenAI chat-completions and Anthropic Messages) are supported. Broken
+ * entries are skipped with a warning instead of taking the whole app down.
+ * Pure — exported for tests.
  */
 export function buildResolvedProviders(
   fileEntries: ProviderConfig[],
@@ -65,10 +67,6 @@ export function buildResolvedProviders(
   let prefixLessOwner: string | null = null;
 
   for (const entry of all) {
-    if (entry.format === "anthropic") {
-      console.warn(`[Providers] "${entry.id}" sets format "anthropic", which is not supported yet — entry skipped.`);
-      continue;
-    }
     if (entry.prefix) {
       const owner = prefixes.get(entry.prefix);
       if (owner) {
@@ -133,6 +131,8 @@ async function readProviderEntries(file: string): Promise<ProviderConfig[]> {
       type: e.type,
       headers: e.headers,
       format: e.format ?? "openai",
+      modelFormats:
+        e.modelFormats && Object.keys(e.modelFormats).length > 0 ? e.modelFormats : undefined,
     });
   });
   return entries;
@@ -174,10 +174,6 @@ export function validateProviderEntries(raw: unknown): ProviderValidationResult 
     if (ids.has(id)) return { ok: false, error: `Duplicate provider id "${id}".` };
     ids.add(id);
 
-    if (e.format === "anthropic") {
-      return { ok: false, error: `Provider "${id}": the Anthropic wire format is not supported yet.` };
-    }
-
     const prefix = e.prefix?.trim() ? normalizePrefix(e.prefix.trim()) : undefined;
     if (prefix) {
       if (prefixes.has(prefix)) return { ok: false, error: `Duplicate model prefix "${prefix}".` };
@@ -196,6 +192,15 @@ export function validateProviderEntries(raw: unknown): ProviderValidationResult 
       if (typeof value !== "string") return { ok: false, error: `Provider "${id}": header "${key}" must be a string.` };
     }
 
+    const modelFormats: Record<string, "openai" | "anthropic"> = {};
+    for (const [pattern, format] of Object.entries(e.modelFormats ?? {})) {
+      const key = pattern.trim();
+      if (!key) {
+        return { ok: false, error: `Provider "${id}": model format patterns must not be empty.` };
+      }
+      modelFormats[key] = format;
+    }
+
     entries.push({
       id,
       displayName: e.displayName?.trim() || id,
@@ -205,7 +210,8 @@ export function validateProviderEntries(raw: unknown): ProviderValidationResult 
       prefix,
       type: e.type?.trim() || undefined,
       headers: e.headers && Object.keys(e.headers).length > 0 ? e.headers : undefined,
-      format: "openai",
+      format: e.format ?? "openai",
+      modelFormats: Object.keys(modelFormats).length > 0 ? modelFormats : undefined,
     });
   }
 
@@ -230,6 +236,10 @@ export async function saveProviderConfigFile(entries: ProviderConfig[]): Promise
       ...(entry.prefix ? { prefix: entry.prefix } : {}),
       ...(entry.type ? { type: entry.type } : {}),
       ...(entry.headers && Object.keys(entry.headers).length > 0 ? { headers: entry.headers } : {}),
+      ...(entry.format ? { format: entry.format } : {}),
+      ...(entry.modelFormats && Object.keys(entry.modelFormats).length > 0
+        ? { modelFormats: entry.modelFormats }
+        : {}),
     })),
   };
 

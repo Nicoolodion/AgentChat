@@ -22,6 +22,7 @@ import {
   requireProviderForModel,
   resolveApiModelId,
   resolveReasoningEffort,
+  resolveWireFormatForModel,
 } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { consumeGracefulStop } from "./runner-store";
@@ -1024,6 +1025,7 @@ export async function runAgentExecution(input: {
     const compactedMessages = compactToolHistory(trimmedMessages, modelContextLength);
     const apiModel = resolveApiModelId(model);
     const provider = requireProviderForModel(model);
+    const wireFormat = await resolveWireFormatForModel(model);
     const createOptions: Record<string, unknown> = {
       model: apiModel,
       messages: compactedMessages,
@@ -1087,7 +1089,7 @@ export async function runAgentExecution(input: {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
           )) as any;
         }
-      }).then(({ result }) => result);
+      }, { wireFormat }).then(({ result }) => result);
     } catch (streamErr) {
       if ((streamErr as Error).name === "AbortError") throw streamErr;
       consecutiveStreamErrors++;
@@ -2833,6 +2835,7 @@ print(json.dumps(out))
       const results: Array<{ path: string; content: string; ok: boolean; error?: string }> = [];
 
       async function analyzeWithModel(imagePath: string, dataUrl: string, useDetail: "high" | "low", modelId: string): Promise<{ content: string; status: VisionResponseStatus; error?: string }> {
+        const wireFormat = await resolveWireFormatForModel(modelId);
         const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
           client.chat.completions.create({
             model: resolveApiModelId(modelId),
@@ -2848,7 +2851,7 @@ print(json.dumps(out))
             ],
             max_tokens: 1024,
           }),
-        ).then(({ result }) => result);
+        { wireFormat }).then(({ result }) => result);
         const content = response.choices[0]?.message?.content ?? "";
         const status = classifyImageResponse(content);
         return { content, status, error: status === "empty" ? "Empty response from vision model" : undefined };
@@ -2944,6 +2947,7 @@ print(json.dumps(out))
           for (const modelId of candidateModels) {
             for (const useDetail of [detail, "low"] as const) {
               try {
+                const wireFormat = await resolveWireFormatForModel(modelId);
                 const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
                   client.chat.completions.create({
                     model: resolveApiModelId(modelId),
@@ -2956,7 +2960,7 @@ print(json.dumps(out))
                     ],
                     max_tokens: 2048,
                   }),
-                ).then(({ result }) => result);
+                { wireFormat }).then(({ result }) => result);
                 const content = response.choices[0]?.message?.content ?? "";
                 const status = classifyImageResponse(content);
                 if (status === "ok") {
@@ -3180,6 +3184,7 @@ print(json.dumps(out))
         for (const modelId of candidateModels) {
           for (const useDetail of [detail, "low"] as const) {
             try {
+              const wireFormat = await resolveWireFormatForModel(modelId);
               const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
                 client.chat.completions.create({
                   model: resolveApiModelId(modelId),
@@ -3192,7 +3197,7 @@ print(json.dumps(out))
                   ],
                   max_tokens: 1600,
                 }),
-              ).then(({ result }) => result);
+              { wireFormat }).then(({ result }) => result);
               const content = response.choices[0]?.message?.content ?? "";
               const st = classifyImageResponse(content);
               if (st === "ok") return { content, ok: true };
@@ -3234,6 +3239,7 @@ print(json.dumps(out))
         const failures: string[] = [];
         for (const modelId of candidateModels) {
           try {
+            const wireFormat = await resolveWireFormatForModel(modelId);
             const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
               client.chat.completions.create({
                 model: resolveApiModelId(modelId),
@@ -3243,7 +3249,7 @@ print(json.dumps(out))
                 ],
                 max_tokens: 2200,
               }),
-            ).then(({ result }) => result);
+            { wireFormat }).then(({ result }) => result);
             const content = response.choices[0]?.message?.content ?? "";
             const st = classifyImageResponse(content);
             if (st === "ok") return content;

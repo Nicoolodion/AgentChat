@@ -20,8 +20,13 @@ import { env } from "@/lib/env";
 import { filterModelsByQuery } from "@/lib/model-search";
 
 import { getProvidersSnapshot, reloadProviders } from "./config";
-import { normalizeDefaultModel } from "./registry";
-import type { ResolvedProvider } from "./types";
+import { normalizeDefaultModel, resolveProviderForModel } from "./registry";
+import type { ResolvedProvider, WireFormat } from "./types";
+import {
+  matchModelFormatOverride,
+  providerDefaultWireFormat,
+  wireFormatFromEndpoints,
+} from "./wire";
 
 /** Hard cap on a single provider's /models request so one hung endpoint cannot stall the picker. */
 const PROVIDER_FETCH_TIMEOUT_MS = 15_000;
@@ -36,6 +41,14 @@ type OpenAIModelRow = {
   context_length?: number;
   contextWindow?: number;
   input_token_limit?: number;
+  /**
+   * CommandCode-style endpoint advertisement. Mixed providers list OpenAI
+   * models with "/chat/completions" and Anthropic models with "/messages";
+   * this is the authoritative per-model wire-format signal.
+   */
+  supported_endpoints?: string[];
+  supportedEndpoints?: string[];
+  endpoints?: string[];
   capabilities?: {
     vision?: boolean;
     tools?: boolean;
@@ -88,6 +101,11 @@ function normalizeGenericRow(row: OpenAIModelRow, provider: ResolvedProvider): M
   const contextLength =
     row.context_length ?? row.contextWindow ?? row.input_token_limit ?? undefined;
   const display = row.name ?? row.id;
+  const detectedWireFormat = wireFormatFromEndpoints(
+    row.supported_endpoints ?? row.supportedEndpoints ?? row.endpoints,
+  );
+  const wireFormat =
+    detectedWireFormat ?? (provider.config.format === "anthropic" ? "anthropic" : undefined);
 
   return {
     // Namespace the id with the provider prefix so the cataloged model routes
@@ -101,6 +119,7 @@ function normalizeGenericRow(row: OpenAIModelRow, provider: ResolvedProvider): M
     contextLength,
     supportsVision: row.capabilities?.vision,
     supportsTools: row.capabilities?.tools,
+    wireFormat,
   };
 }
 
@@ -155,6 +174,12 @@ export async function fetchProviderModels(
   const response = await fetch(url, {
     headers: {
       Authorization: `Bearer ${provider.config.apiKey}`,
+      // Dedicated Anthropic endpoints authenticate /models with x-api-key and
+      // require the version header. Mixed providers keep their Bearer-only
+      // catalog (sending x-api-key there is harmless but unnecessary).
+      ...(provider.config.format === "anthropic"
+        ? { "x-api-key": provider.config.apiKey, "anthropic-version": "2023-06-01" }
+        : {}),
       "Content-Type": "application/json",
       ...(provider.config.headers ?? {}),
     },
@@ -359,6 +384,29 @@ export async function fetchModelCatalog(): Promise<ModelInfo[]> {
 export function lookupCachedModel(modelId: string): ModelInfo | undefined {
   if (!catalogCache) return undefined;
   return catalogCache.models.find((m) => m.id === modelId);
+}
+
+/**
+ * Resolve the wire format a model must be called with.
+ *
+ * Order: explicit provider `modelFormats` override > catalog
+ * `supported_endpoints` metadata > the provider's `format` default. The disk
+ * catalog is loaded first (cheap, local) so a cold process still knows which
+ * models are Anthropic-only after any previous catalog fetch.
+ */
+export async function resolveWireFormatForModel(modelId: string): Promise<WireFormat> {
+  const normalized = normalizeDefaultModel(modelId);
+  const route = resolveProviderForModel(normalized);
+  if (!route) return "openai";
+
+  const override = matchModelFormatOverride(route.provider, route.apiModelId);
+  if (override) return override;
+
+  await ensureDiskCatalogLoaded();
+  const cached = catalogCache?.models.find((m) => m.id === normalized);
+  if (cached?.wireFormat) return cached.wireFormat;
+
+  return providerDefaultWireFormat(route.provider);
 }
 
 /**

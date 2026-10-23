@@ -44,6 +44,8 @@ type AdminProviderView = {
   baseUrl: string;
   prefix: string;
   type: string;
+  format: "openai" | "anthropic";
+  modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
   hasApiKey: boolean;

@@ -19,6 +19,7 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
 import {
   resolveReasoningEffort,
+  resolveWireFormatForModel,
 } from "./catalog";
 import { reloadProviders } from "./config";
 import {
@@ -26,7 +27,7 @@ import {
   resolveProviderForModel,
   normalizeDefaultModel,
 } from "./registry";
-import type { ResolvedProvider } from "./types";
+import type { ResolvedProvider, WireFormat } from "./types";
 
 /**
  * CommandCode (and any provider speaking the same API) answers 422
@@ -155,9 +156,10 @@ export function describeCompletionError(error: unknown): string {
 export async function createWithZdrFallback<T>(
   provider: ResolvedProvider,
   run: (client: OpenAI) => Promise<T>,
+  opts?: { wireFormat?: WireFormat },
 ): Promise<{ result: T; zdrFallback: boolean }> {
   try {
-    return { result: await run(getClientFor(provider)), zdrFallback: false };
+    return { result: await run(getClientFor(provider, { wireFormat: opts?.wireFormat })), zdrFallback: false };
   } catch (error) {
     if (provider.config.headers?.["x-cmd-zdr"] === undefined || !isZdrNoProvidersError(error)) {
       throw error;
@@ -166,7 +168,9 @@ export async function createWithZdrFallback<T>(
       `[Providers] ${provider.config.displayName}: model has no ZDR-capable upstream — retrying without x-cmd-zdr.`,
     );
     return {
-      result: await run(getClientFor(provider, { omitHeaders: ["x-cmd-zdr"] })),
+      result: await run(
+        getClientFor(provider, { omitHeaders: ["x-cmd-zdr"], wireFormat: opts?.wireFormat }),
+      ),
       zdrFallback: true,
     };
   }
@@ -287,6 +291,7 @@ export async function streamCompletionWithCallbacks(
 
   const startTime = Date.now();
   const model = route.apiModelId;
+  const wireFormat = await resolveWireFormatForModel(resolvedModel);
   const attachments = input.attachments ?? [];
 
   const effectiveReasoningEffort = await resolveReasoningEffort(resolvedModel, input.reasoningEffort);
@@ -401,6 +406,7 @@ export async function streamCompletionWithCallbacks(
           return (await client.chat.completions.create(createOptions as any)) as any;
         }
       },
+      { wireFormat },
     );
     return { result, zdrFallback };
   };
@@ -488,25 +494,29 @@ export async function generateChatTitle({
   }
 
   const apiModel = route.apiModelId;
+  const wireFormat = await resolveWireFormatForModel(titleModel);
 
   const maxAttempts = 3;
   let lastResult = "";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const { result: response } = await createWithZdrFallback(route.provider, (client) =>
-        client.chat.completions.create({
-          model: apiModel,
-          messages: [
-            { role: "system", content: TITLE_SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
-            },
-          ],
-          max_tokens: 60,
-          temperature: 0.3,
-        }),
+      const { result: response } = await createWithZdrFallback(
+        route.provider,
+        (client) =>
+          client.chat.completions.create({
+            model: apiModel,
+            messages: [
+              { role: "system", content: TITLE_SYSTEM_PROMPT },
+              {
+                role: "user",
+                content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
+              },
+            ],
+            max_tokens: 60,
+            temperature: 0.3,
+          }),
+        { wireFormat },
       );
 
       const rawTitle =
