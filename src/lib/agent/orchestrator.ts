@@ -1954,6 +1954,11 @@ async function executeSandboxTool(
         ? args.sheets.map((sheet) => String(sheet)).filter((sheet) => sheet.trim().length > 0)
         : undefined;
       const includeImages = args.include_images !== false;
+      const pdfTableStrategy =
+        typeof args.pdf_table_strategy === "string" &&
+        ["lines", "text", "none"].includes(args.pdf_table_strategy)
+          ? args.pdf_table_strategy
+          : undefined;
       try {
         const res = await sandboxDocumentRead(sessionId, docPath, {
           format: requestedFormat,
@@ -1962,6 +1967,7 @@ async function executeSandboxTool(
           pages,
           sheets,
           includeImages,
+          pdfTableStrategy,
         });
         const header =
           `Read ${docPath} as ${res.format} (${res.converter}): ${res.content_length} chars total` +

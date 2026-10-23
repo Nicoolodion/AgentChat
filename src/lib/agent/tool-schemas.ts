@@ -252,7 +252,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
         "While `has_more` is true, call generic_read again with offset=next_offset (same path/format) to continue; repeat until false. " +
         "`max_chars` defaults to 50000 (max 60000). PDFs accept `pages` (e.g. '1-5,8'); spreadsheets accept `sheets`. " +
         "Spreadsheet formula cells use cached values; formulas without a cached result are shown as `=FORMULA`. " +
-        "PDF tables are rebuilt when layout lines are detectable; borderless tables may flatten to plain text.",
+        "PDF tables are rebuilt when layout lines are detectable (relaxed for rect borders); if a borderless table flattens, retry with pdf_table_strategy='text'.",
       parameters: {
         type: "object",
         properties: {
@@ -274,11 +274,18 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
           max_chars: {
             type: "number",
             default: 50000,
-            description: "Maximum characters to return in this call (1000-60000).",
+            description: "Maximum characters to return in this call (1-60000).",
           },
           pages: {
             type: "string",
             description: "PDF only: page selection such as '1-5,8'. Omit for all pages.",
+          },
+          pdf_table_strategy: {
+            type: "string",
+            enum: ["lines", "text", "none"],
+            default: "lines",
+            description:
+              "PDF only. 'lines' (default) uses ruled borders; 'text' is an opt-in whitespace/column fallback for borderless tables (can fragment cells); 'none' skips table extraction.",
           },
           sheets: {
             type: "array",
@@ -853,7 +860,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 ### Document Generation
 - pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright
 - docx_to_pdf(input_path, output_path) — convert DOCX to PDF via LibreOffice
-- generic_read(path, format?, offset?, max_chars?, pages?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
+- generic_read(path, format?, offset?, max_chars?, pages?, pdf_table_strategy?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
 - docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.
 - docx_create(output_path, python_code) — create Word doc using python-docx
 - docx_build(output_path, program_cs_path?, program_cs?) — build high-quality Word doc using C# + OpenXML SDK. IMPORTANT: write Program.cs via file_write first, then pass the path in program_cs_path.

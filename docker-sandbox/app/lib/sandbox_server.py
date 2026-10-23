@@ -1731,7 +1731,7 @@ GENERIC_READ_DEFAULT_CHARS = 50_000
 GENERIC_READ_MAX_CHARS = 60_000
 # Bump whenever converter behavior changes so on-disk caches from an older
 # sandbox image are not served after a deploy.
-GENERIC_READ_CACHE_VERSION = "v2"
+GENERIC_READ_CACHE_VERSION = "v4"
 
 GENERIC_READ_ALIASES = {
     "auto": "auto",
@@ -2089,8 +2089,92 @@ def _parse_pages_spec(spec: str, total_pages: int) -> list[int]:
     return selected
 
 
+def _find_pdf_tables(page: Any, strategy: str = "lines") -> list[Any]:
+    """Find tables, retrying with relaxed tolerances for slightly misaligned
+    rect/line borders (common in Word/LaTeX PDF exports).
+
+    ``strategy``:
+    - ``lines`` (default): ruled borders (lines + rect edges), then relaxed
+      tolerances.
+    - ``text``: opt-in whitespace/column detection for borderless tables. It
+      can fragment cells on irregularly spaced text, so it is never automatic.
+    - ``none``: skip table extraction entirely (text-only read).
+    """
+    if strategy == "none":
+        return []
+    try:
+        if strategy == "text":
+            tables = (
+                page.find_tables(
+                    table_settings={
+                        "vertical_strategy": "text",
+                        "horizontal_strategy": "lines",
+                        "text_settings": {"x_tolerance": 2, "y_tolerance": 2},
+                        "min_words_vertical": 2,
+                        "intersection_tolerance": 5,
+                        "snap_tolerance": 5,
+                        "join_tolerance": 5,
+                    }
+                )
+                or []
+            )
+        else:
+            tables = page.find_tables() or []
+    except Exception:
+        tables = []
+    if tables:
+        return tables
+    try:
+        return (
+            page.find_tables(
+                table_settings={
+                    "vertical_strategy": "lines",
+                    "horizontal_strategy": "lines",
+                    "intersection_tolerance": 8,
+                    "snap_tolerance": 8,
+                    "join_tolerance": 8,
+                }
+            )
+            or []
+        )
+    except Exception:
+        return []
+
+
+def _pdf_page_text_outside_tables(
+    page: Any, table_bboxes: list[tuple[float, float, float, float]]
+) -> str:
+    """Extract page text while excluding characters already covered by tables.
+
+    pdfplumber's text pass includes cell contents inline; appending a Markdown
+    table on top of that duplicates every table (and doubles token cost).
+    Dropping chars whose center lies inside a detected table bbox keeps the
+    prose and avoids the duplicate.
+    """
+    if not table_bboxes:
+        return (page.extract_text() or "").strip()
+
+    def outside(obj: Any) -> bool:
+        if obj.get("object_type") != "char":
+            return True
+        x = (obj.get("x0", 0.0) + obj.get("x1", 0.0)) / 2
+        y = (obj.get("top", 0.0) + obj.get("bottom", 0.0)) / 2
+        for x0, top, x1, bottom in table_bboxes:
+            if x0 <= x <= x1 and top <= y <= bottom:
+                return False
+        return True
+
+    try:
+        return (page.filter(outside).extract_text() or "").strip()
+    except Exception:
+        return (page.extract_text() or "").strip()
+
+
 def _pdf_to_markdown(
-    session_id: str, source: Path, pages_spec: str
+    session_id: str,
+    source: Path,
+    pages_spec: str,
+    table_strategy: str = "lines",
 ) -> tuple[str, dict[str, Any], list[str]]:
     warnings: list[str] = []
     total = 0
@@ -2108,24 +2192,36 @@ def _pdf_to_markdown(
                 for page_no in selected:
                     page = pdf.pages[page_no - 1]
                     parts.append(f"## Page {page_no}")
-                    text = (page.extract_text() or "").strip()
+                    found_tables = _find_pdf_tables(page, table_strategy)
+                    table_bboxes: list[tuple[float, float, float, float]] = []
+                    for table_obj in found_tables:
+                        bbox = getattr(table_obj, "bbox", None)
+                        if not bbox:
+                            continue
+                        try:
+                            table_bboxes.append(
+                                tuple(float(value) for value in bbox)  # type: ignore[arg-type]
+                            )
+                        except Exception:
+                            continue
+                    text = _pdf_page_text_outside_tables(page, table_bboxes)
                     if text:
                         parts.append(text)
-                    else:
+                    elif not found_tables:
                         empty_pages += 1
-                    try:
-                        tables = page.extract_tables() or []
-                    except Exception:
-                        tables = []
-                    for table_idx, table in enumerate(tables):
-                        if not table:
+                    for table_idx, table_obj in enumerate(found_tables):
+                        try:
+                            table_rows = table_obj.extract() or []
+                        except Exception:
+                            table_rows = []
+                        if not table_rows:
                             continue
                         rows = [
                             [
                                 "" if cell is None else str(cell).replace("\r", " ").replace("\n", " ")
                                 for cell in row
                             ]
-                            for row in table
+                            for row in table_rows
                         ]
                         if any(any(cell.strip() for cell in row) for row in rows):
                             parts.append(
@@ -2487,24 +2583,101 @@ def _ipynb_to_markdown(
     return "\n\n".join(part for part in parts if part.strip()) or "_(empty notebook)_", metadata, []
 
 
-def _prune_read_cache(session_id: str, cache_dir: Path) -> None:
+def _prepare_internal_dir(
+    session_id: str, path: Path, workspace_root: Path
+) -> bool:
+    """Create/heal an internal cache directory and verify it is writable.
+
+    Stale cache dirs can be owned by a different sandbox uid or carry a
+    restrictive mode from an older image. Runs as root to re-assert ownership,
+    but refuses symlink escapes and verifies writes as the session uid.
+    """
+    try:
+        if path.is_symlink():
+            path.unlink()
+        path.mkdir(parents=True, exist_ok=True)
+        resolved = path.resolve()
+        if not resolved.is_relative_to(workspace_root.resolve()):
+            return False
+        _chown_alloc(path, session_id)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        with as_session_uid(session_id):
+            probe = path / f".probe_{uuid.uuid4().hex[:8]}"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        return True
+    except Exception:
+        return False
+
+
+def _prepare_media_dir(
+    session_id: str, media_dir: Path, workspace_root: Path
+) -> bool:
+    """Clear and recreate an image-extraction dir owned by the session uid."""
+    try:
+        if not _prepare_internal_dir(session_id, media_dir.parent, workspace_root):
+            return False
+        if media_dir.is_symlink():
+            media_dir.unlink()
+        elif media_dir.exists():
+            # Root can remove leftovers owned by an older uid; the path is a
+            # sanitized child of temp/read_media, never user-controlled.
+            shutil.rmtree(media_dir, ignore_errors=True)
+        media_dir.mkdir(parents=True, exist_ok=True)
+        resolved = media_dir.resolve()
+        if not resolved.is_relative_to(workspace_root.resolve()):
+            return False
+        _chown_alloc(media_dir, session_id)
+        try:
+            os.chmod(media_dir, 0o700)
+        except OSError:
+            pass
+        with as_session_uid(session_id):
+            probe = media_dir / f".probe_{uuid.uuid4().hex[:8]}"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        return True
+    except Exception:
+        return False
+
+
+_READ_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.(md|json)$")
+_READ_MEDIA_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+_[0-9a-f]{8}$")
+
+
+def _prune_read_cache(cache_dir: Path) -> None:
+    """Remove old/internal cache entries and media dirs.
+
+    Runs with the server's privileges (root in production) so leftovers owned
+    by an older sandbox uid can also be removed. Only names matching our own
+    internal patterns are touched, and symlinks are unlinked rather than
+    followed.
+    """
     cutoff = time.time() - 7 * 24 * 3600
     try:
-        with as_session_uid(session_id):
-            for path in cache_dir.iterdir():
+        for path in cache_dir.iterdir():
+            if not _READ_CACHE_FILE_RE.match(path.name):
+                continue
+            try:
+                if path.is_symlink() or path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        media_root = cache_dir.parent / "read_media"
+        if media_root.exists():
+            for entry in media_root.iterdir():
+                if not _READ_MEDIA_DIR_RE.match(entry.name):
+                    continue
                 try:
-                    if path.stat().st_mtime < cutoff:
-                        path.unlink()
+                    if entry.is_symlink():
+                        entry.unlink()
+                    elif entry.is_dir() and entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
                 except OSError:
                     pass
-            media_root = cache_dir.parent / "read_media"
-            if media_root.exists():
-                for entry in media_root.iterdir():
-                    try:
-                        if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                            shutil.rmtree(entry, ignore_errors=True)
-                    except OSError:
-                        pass
     except Exception:
         pass
 
@@ -2524,6 +2697,13 @@ def document_read() -> Response:
     requested_format = str(data.get("format", "auto") or "auto")
     include_images = data.get("include_images", True) is not False
     pages_spec = str(data.get("pages", "") or "").strip()
+    pdf_table_strategy = str(
+        data.get("pdf_table_strategy", "lines") or "lines"
+    ).strip().lower()
+    if pdf_table_strategy not in {"lines", "text", "none"}:
+        return make_error(
+            "`pdf_table_strategy` must be one of: lines, text, none", 400
+        )
 
     raw_sheets = data.get("sheets")
     if isinstance(raw_sheets, str):
@@ -2544,7 +2724,7 @@ def document_read() -> Response:
         )
     except (TypeError, ValueError):
         return make_error("`max_chars` must be an integer", 400)
-    max_chars = max(1000, min(max_chars, GENERIC_READ_MAX_CHARS))
+    max_chars = max(1, min(max_chars, GENERIC_READ_MAX_CHARS))
 
     if not file_path:
         return make_error("Missing 'path' field", 400)
@@ -2578,42 +2758,106 @@ def document_read() -> Response:
         cache_key = hashlib.sha256(
             (
                 f"{GENERIC_READ_CACHE_VERSION}|{target}|{stat.st_mtime_ns}|"
-                f"{stat.st_size}|{fmt}|{pages_spec}|"
+                f"{stat.st_size}|{fmt}|{pages_spec}|{pdf_table_strategy}|"
                 f"{','.join(sheets_filter)}|{int(include_images)}"
             ).encode("utf-8")
         ).hexdigest()[:32]
-        md_path = cache_dir / f"{cache_key}.md"
-        meta_path = cache_dir / f"{cache_key}.json"
+        cache_md_path = cache_dir / f"{cache_key}.md"
+        cache_meta_path = cache_dir / f"{cache_key}.json"
 
-        with as_session_uid(session_id):
-            cache_dir.mkdir(parents=True, exist_ok=True)
+        # Heal/create the working dirs as root (stale ownership/modes from an
+        # older sandbox image must not break reads), then verify writes as the
+        # session uid. If any of this fails we still convert, just without a
+        # disk cache.
+        temp_root = workspace_root / "temp"
+        _prepare_internal_dir(session_id, temp_root, workspace_root)
+        cache_usable = _prepare_internal_dir(session_id, cache_dir, workspace_root)
 
-        media_missing = (
-            media_dir is not None
-            and not media_dir.exists()
-        )
-        cache_hit = md_path.exists() and meta_path.exists() and not media_missing
         metadata: dict[str, Any] = {}
         warnings: list[str] = []
         converter = "cache"
-        if cache_hit:
+        full_text: Optional[str] = None
+        md_path: Optional[Path] = None
+        cache_hit = False
+
+        media_ok = True
+        if media_dir is not None:
             try:
-                metadata = json.loads(_read_text_as_session(session_id, meta_path))
+                media_ok = (
+                    media_dir.exists()
+                    and not media_dir.is_symlink()
+                    and media_dir.resolve().is_relative_to(workspace_root.resolve())
+                )
+            except Exception:
+                media_ok = False
+
+        if not cache_usable or not media_ok:
+            cache_hit = False
+        elif cache_md_path.exists() and cache_meta_path.exists():
+            try:
+                metadata = json.loads(
+                    _read_text_as_session(session_id, cache_meta_path)
+                )
+                expected_length = metadata.get("content_length")
+                expected_hash = metadata.get("content_sha256")
+                cached_text = _read_text_as_session(session_id, cache_md_path)
+                if (
+                    not isinstance(expected_length, int)
+                    or len(cached_text) != expected_length
+                ):
+                    raise ValueError("cached content length mismatch")
+                if (
+                    not isinstance(expected_hash, str)
+                    or hashlib.sha256(cached_text.encode("utf-8")).hexdigest()
+                    != expected_hash
+                ):
+                    raise ValueError("cached content hash mismatch")
+                full_text = cached_text
                 warnings = list(metadata.get("warnings", []))
                 converter = str(metadata.get("converter", "cache"))
+                cache_hit = True
             except Exception:
+                # Unreadable, truncated, or corrupt cache entry: drop it and
+                # re-convert from the source instead of failing the read.
                 cache_hit = False
                 metadata = {}
                 warnings = []
+                full_text = None
+                try:
+                    with as_session_uid(session_id):
+                        cache_md_path.unlink(missing_ok=True)
+                        cache_meta_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
         if not cache_hit:
             work_dir = workspace_root / "temp" / f".read_{uuid.uuid4().hex[:12]}"
             with as_session_uid(session_id):
                 work_dir.mkdir(parents=True, exist_ok=True)
-                if media_dir is not None:
-                    if media_dir.exists():
-                        shutil.rmtree(media_dir, ignore_errors=True)
-                    media_dir.mkdir(parents=True, exist_ok=True)
+
+            if media_dir is not None and not _prepare_media_dir(
+                session_id, media_dir, workspace_root
+            ):
+                warnings.append(
+                    "Could not prepare temp/read_media; embedded images are "
+                    "omitted for this read."
+                )
+                media_dir = None
+                media_rel = ""
+
+            if cache_usable:
+                md_path = cache_md_path
+                meta_path: Optional[Path] = cache_meta_path
+                try:
+                    with as_session_uid(session_id):
+                        md_path.unlink(missing_ok=True)
+                        meta_path.unlink(missing_ok=True)
+                except Exception:
+                    md_path = work_dir / "content.md"
+                    meta_path = None
+            else:
+                md_path = work_dir / "content.md"
+                meta_path = None
 
             original_format = fmt
             modern_format = fmt
@@ -2642,10 +2886,14 @@ def document_read() -> Response:
                 converter = "openpyxl" if not legacy_target else "libreoffice+openpyxl"
             elif modern_format == "pdf":
                 markdown, extra, extra_warnings = _pdf_to_markdown(
-                    session_id, source, pages_spec
+                    session_id, source, pages_spec, pdf_table_strategy
                 )
                 _write_text_as_session(session_id, md_path, markdown)
-                metadata = {"format": original_format, **extra}
+                metadata = {
+                    "format": original_format,
+                    "pdf_table_strategy": pdf_table_strategy,
+                    **extra,
+                }
                 warnings.extend(extra_warnings)
                 converter = "pdfplumber"
             elif modern_format == "pptx":
@@ -2699,6 +2947,7 @@ def document_read() -> Response:
                 metadata = {"format": original_format}
                 converter = "text"
 
+            full_text = _read_text_as_session(session_id, md_path)
             metadata.update(
                 {
                     "format": original_format,
@@ -2706,15 +2955,29 @@ def document_read() -> Response:
                     "detected_from": detected_from,
                     "file_size": stat.st_size,
                     "warnings": warnings,
+                    "content_length": len(full_text),
+                    "content_sha256": hashlib.sha256(
+                        full_text.encode("utf-8")
+                    ).hexdigest(),
                 }
             )
-            _write_text_as_session(
-                session_id,
-                meta_path,
-                json.dumps(metadata, ensure_ascii=False),
-            )
+            if meta_path is not None:
+                try:
+                    _write_text_as_session(
+                        session_id,
+                        meta_path,
+                        json.dumps(metadata, ensure_ascii=False),
+                    )
+                except Exception:
+                    # A failed sidecar write only loses the cache entry; the
+                    # converted text in this request is still valid.
+                    pass
 
-        full_text = _read_text_as_session(session_id, md_path)
+        if full_text is None:
+            if md_path is None:
+                raise RuntimeError("Document conversion produced no output")
+            full_text = _read_text_as_session(session_id, md_path)
+
         total_chars = len(full_text)
         start = min(offset, total_chars) if total_chars else 0
         end = min(total_chars, start + max_chars)
@@ -2735,12 +2998,12 @@ def document_read() -> Response:
             "metadata": {
                 key: value
                 for key, value in metadata.items()
-                if key not in {"warnings"}
+                if key not in {"warnings", "content_length", "content_sha256"}
             },
             "warnings": metadata.get("warnings", warnings),
         }
 
-        _prune_read_cache(session_id, cache_dir)
+        _prune_read_cache(cache_dir)
         return make_success(result)
 
     except ValueError as exc:

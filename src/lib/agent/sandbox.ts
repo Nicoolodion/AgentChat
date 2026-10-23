@@ -648,6 +648,7 @@ export type SandboxDocumentReadOptions = {
   pages?: string;
   sheets?: string[];
   includeImages?: boolean;
+  pdfTableStrategy?: string;
 };
 
 export async function sandboxDocumentRead(
@@ -666,6 +667,7 @@ export async function sandboxDocumentRead(
       pages: options?.pages ?? "",
       sheets: options?.sheets ?? [],
       include_images: options?.includeImages !== false,
+      pdf_table_strategy: options?.pdfTableStrategy ?? "lines",
     }),
     timeout: 300_000,
   })) as SandboxDocumentReadResult;
