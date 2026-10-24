@@ -2,10 +2,15 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { createChatForUser, listChatsForUser } from "@/lib/chat-store";
+import { isAdminIdentity } from "@/lib/admin";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
-import { normalizeDefaultModel } from "@/lib/providers";
+import {
+  isModelAllowedForViewer,
+  normalizeDefaultModel,
+  resolveDefaultModelForViewer,
+} from "@/lib/providers";
 
 const createSchema = z.object({
   model: z.string().min(1).max(150).regex(/^[a-zA-Z0-9/._:-]+$/).optional(),
@@ -51,12 +56,30 @@ export async function POST(request: Request) {
   }
 
   await reloadAppSettings();
+  const isAdmin = isAdminIdentity(auth);
+  const requestedModel = parsed.data.model
+    ? normalizeDefaultModel(parsed.data.model)
+    : normalizeDefaultModel(getAppSettings().models.default);
+
+  // Admin-only providers are invisible to other users; reject an explicit
+  // selection and otherwise fall back to a model this user can actually use.
+  let model = requestedModel;
+  if (!isModelAllowedForViewer(model, isAdmin)) {
+    if (parsed.data.model) {
+      return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+    }
+    model = await resolveDefaultModelForViewer(isAdmin);
+    if (!model) {
+      return NextResponse.json({ error: "No model is available for your account." }, { status: 403 });
+    }
+  }
+
   const chat = await createChatForUser({
     userId: auth.userId,
     userKey: auth.userKey,
     // Normalize whichever model the client picked (or the configured default)
     // so a bare Neuralwatt default name routes to the Neuralwatt provider.
-    model: normalizeDefaultModel(parsed.data.model ?? getAppSettings().models.default),
+    model,
     webSearchEnabled: parsed.data.webSearchEnabled ?? false,
     title: parsed.data.title,
     customAgentId: parsed.data.customAgentId ?? null,

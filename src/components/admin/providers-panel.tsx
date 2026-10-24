@@ -10,6 +10,7 @@ import {
   AdminButton,
   Badge,
   StatusLine,
+  Toggle,
   adminInputClass,
   adminLabelClass,
   adminFetch,
@@ -25,6 +26,7 @@ type AdminProviderView = {
   modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
+  adminOnly: boolean;
   hasApiKey: boolean;
   active: boolean;
 };
@@ -45,6 +47,7 @@ type ProviderRow = {
   clearKey: boolean;
   hasApiKey: boolean;
   active: boolean;
+  adminOnly: boolean;
   headers: HeaderRow[];
   testing?: boolean;
   test?: { status: "ok" | "error"; message: string };
@@ -97,6 +100,7 @@ function toRows(providers: AdminProviderView[]): ProviderRow[] {
     clearKey: false,
     hasApiKey: provider.hasApiKey,
     active: provider.active,
+    adminOnly: provider.adminOnly,
     headers: Object.entries(provider.headers).map(([key, value]) => ({ key, value })),
   }));
 }
@@ -116,6 +120,7 @@ function blankRow(): ProviderRow {
     clearKey: false,
     hasApiKey: false,
     active: false,
+    adminOnly: false,
     headers: [],
   };
 }
@@ -188,6 +193,7 @@ export function ProvidersPanel({
               .filter((h) => h.key.trim() && h.value.trim())
               .map((h) => [h.key.trim(), h.value.trim()]),
           ),
+          adminOnly: row.adminOnly,
           ...(row.clearKey ? { apiKey: null } : row.apiKeyInput ? { apiKey: row.apiKeyInput } : {}),
         })),
       };
@@ -247,7 +253,7 @@ export function ProvidersPanel({
     <div className="space-y-4">
       <AdminCard
         title="Providers"
-        description="OpenAI chat-completions and Anthropic Messages endpoints saved to data/providers.json. Edits apply immediately — no restart."
+        description="OpenAI chat-completions and Anthropic Messages endpoints saved to data/providers.json. Each provider is either available to all users or restricted to the admin account. Edits apply immediately — no restart."
         actions={
           <>
             <AdminButton
@@ -284,6 +290,16 @@ export function ProvidersPanel({
                   className={cn(adminInputClass, "h-7 w-44")}
                 />
                 <span className="ml-auto flex items-center gap-2">
+                  <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-slate-500">
+                    <Toggle
+                      checked={row.adminOnly}
+                      onChange={(next) => update(row.key, { adminOnly: next })}
+                      label={`Restrict ${row.id || "provider"} to the admin account`}
+                    />
+                    <span className={row.adminOnly ? "text-warn" : "text-slate-500"}>
+                      {row.adminOnly ? "Admin only" : "All users"}
+                    </span>
+                  </span>
                   <AdminButton
                     onClick={() => void test(row)}
                     disabled={row.testing || !row.baseUrl.trim()}

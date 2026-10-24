@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server";
 
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { log } from "@/lib/logger";
-import { resolveModelContextLength, streamCompletionWithCallbacks } from "@/lib/providers";
+import {
+  isModelAllowedForViewer,
+  normalizeDefaultModel,
+  resolveModelContextLength,
+  streamCompletionWithCallbacks,
+} from "@/lib/providers";
 import {
   appendContentToMessageForUser,
   appendTailSegmentToMessageForUser,
@@ -11,6 +17,9 @@ import {
   getConversationForModel,
 } from "@/lib/chat-store";
 import { getCustomAgentForUser } from "@/lib/custom-agents";
+import { buildCharacterInstructions } from "@/lib/agent/character-prompt";
+import { buildCharacterPromptSection } from "@/lib/character/card";
+import { loadSelectedCharacter } from "@/lib/character/store";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
 import { prisma } from "@/lib/prisma";
 
@@ -48,6 +57,7 @@ export async function POST(
     if (!auth) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+    const isAdmin = isAdminIdentity(auth);
 
     const { chatId, messageId } = await context.params;
     const chat = await getChatByIdForUser(auth.userId, chatId);
@@ -69,6 +79,14 @@ export async function POST(
     // Custom Agent: re-apply its extra instructions AND its model so a continued
     // turn keeps the same persona/model as the original send. Resolved the same
     // way as the messages route (agent.model overrides the stored chat model).
+    // Character agents also get the builder guidance and the active card, so a
+    // continuation never loses the card that was loaded for the original turn.
+    const body = (await request.json().catch(() => null)) as {
+      characterPath?: unknown;
+    } | null;
+    const requestedCharacterPath =
+      typeof body?.characterPath === "string" ? body.characterPath : null;
+
     let extraInstructions: string | undefined;
     let effectiveModel = chat.model;
     if (chat.customAgentId) {
@@ -76,10 +94,37 @@ export async function POST(
       if (agent) {
         extraInstructions = agent.systemPrompt;
         effectiveModel = agent.model || chat.model;
+        if (agent.agentMode === "character") {
+          const parts = [agent.systemPrompt.trim(), buildCharacterInstructions()];
+          const session = await prisma.agentSession
+            .findUnique({ where: { chatId: chat.id }, select: { id: true } })
+            .catch(() => null);
+          if (session) {
+            const loaded = await loadSelectedCharacter(
+              session.id,
+              requestedCharacterPath?.trim() || null,
+            ).catch(() => null);
+            if (loaded) {
+              parts.push(
+                buildCharacterPromptSection({
+                  path: loaded.path,
+                  text: loaded.text,
+                  raw: loaded.raw,
+                  health: loaded.health,
+                }),
+              );
+            }
+          }
+          extraInstructions = parts.filter(Boolean).join("\n\n");
+        }
       }
     }
 
     const modelContextLength = await resolveModelContextLength(effectiveModel).catch(() => undefined);
+
+    if (!isModelAllowedForViewer(normalizeDefaultModel(effectiveModel), isAdmin)) {
+      return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+    }
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -108,6 +153,7 @@ export async function POST(
                 ...priorConversation,
               ],
               reasoningEffort: undefined,
+              viewerIsAdmin: isAdmin,
             },
             {
               onTTFT: (ttftMs: number) => sendSseEvent(controller, "ttft", { ttftMs }),

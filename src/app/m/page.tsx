@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 
-import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
+import { isAdminIdentity } from "@/lib/admin";
+import { resolveDefaultModelForViewer } from "@/lib/providers";
 import { resolveServerAuthContext } from "@/lib/auth";
 import { env } from "@/lib/env";
 import { MobileTaskApp } from "@/components/mobile/mobile-task-app";
@@ -20,14 +21,14 @@ export default async function MobilePage() {
     redirect("/login?next=/m");
   }
 
-  await reloadAppSettings();
+  const defaultModel = await resolveDefaultModelForViewer(isAdminIdentity(auth));
   const userId = auth?.userId ?? "guest";
   const isGuest = !auth || auth.isGuest;
 
   return (
     <main className="min-h-screen bg-background text-foreground">
       <MobileTaskApp
-        defaultModel={getAppSettings().models.default}
+        defaultModel={defaultModel}
         userId={userId}
         isGuest={isGuest}
         csrfToken="ChatInterface"

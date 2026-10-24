@@ -73,18 +73,24 @@ export type UseChatStream = {
      * in-memory chat identity stable until the stream finishes.
      */
     chatIdOverride?: string;
+    /**
+     * Character mode only: the currently selected card path. The server adds
+     * it to the agent context for this turn (every message, not just the
+     * first) so the agent edits the card the user is looking at.
+     */
+    characterPath?: string;
   }) => Promise<void>;
   cancel: () => void;
   restore: (sessionIdOverride?: string) => void;
   /** Retry the last failed exchange by re-sending the most recent user message. */
-  retry: () => void;
+  retry: (input?: { characterPath?: string }) => void;
   applyAssistantMessage: (msg: ChatMessage) => void;
   reset: (newMessages: ChatMessage[]) => void;
   /**
    * Continue generating a truncated assistant message. Appends the model's
    * continuation to the given message id (both client-side and server-side).
    */
-  continueGeneration: (input: { chatIdOverride?: string; messageId: string }) => Promise<void>;
+  continueGeneration: (input: { chatIdOverride?: string; messageId: string; characterPath?: string }) => Promise<void>;
   /**
    * Mark `chatId` as already-synced so the next time the parent swaps the
    * active chat to this id the resync effect does NOT wipe the in-flight /
@@ -208,7 +214,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // `send` is routed through sendRef because it is defined later in the hook
   // (same temporal-dead-zone pattern as restoreRef).
   const sendRef = useRef<typeof send>(null as unknown as typeof send);
-  const retry = useCallback(() => {
+  const retry = useCallback((input?: { characterPath?: string }) => {
     if (sendingRef.current) return;
     const msgs = messagesRef.current ?? [];
     let userIdx = -1;
@@ -238,6 +244,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       })),
+      characterPath: input?.characterPath,
     });
   }, []);
 
@@ -263,7 +270,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
 
   // ── Send a new message ────────────────────────────────────────────────────
   const send = useCallback(
-    async ({ text, attachments, reasoningEffort, chatIdOverride }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string }) => {
+    async ({ text, attachments, reasoningEffort, chatIdOverride, characterPath }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string; characterPath?: string }) => {
       if (sendingRef.current) return;
       // Claim the guard synchronously, before any await. `setSending(true)` only
       // updates `sendingRef` after React commits, so without this a second
@@ -376,6 +383,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             attachments: atts.map((a) => a.id),
             agentEnabled,
             reasoningEffort,
+            characterPath: characterPath || undefined,
           }),
           signal: controller.signal,
         });
@@ -564,8 +572,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     // restore is defined below this useCallback; referencing it directly in
     // the deps array would hit the temporal dead zone. It's accessed at call
     // time via restoreRef so the deps can stay stable.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chat.id, agentEnabled, onTitleUpdate, onChatsRefresh, onSendError],
+    [chat.id, agentEnabled, onSseEvent, onTitleUpdate, onChatsRefresh, onSendError],
   );
 
   // ── Continue generating (truncated response) ──────────────────────────────
@@ -575,7 +582,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // chats — the server decide whether to extend raw content (normal) or append
   // a tail content segment (agent, to preserve tool-call ordering).
   const continueGeneration = useCallback(
-    async ({ chatIdOverride, messageId }: { chatIdOverride?: string; messageId: string }) => {
+    async ({ chatIdOverride, messageId, characterPath }: { chatIdOverride?: string; messageId: string; characterPath?: string }) => {
       if (sendingRef.current) return;
       // Claim the guard synchronously (see send()): the `sending` state read is
       // stale within the same tick, so it alone cannot serialize two calls.
@@ -609,6 +616,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         const res = await fetch(`/api/chats/${targetChatId}/messages/${messageId}/continue`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+          body: JSON.stringify({ characterPath: characterPath || undefined }),
           signal: controller.signal,
         });
 

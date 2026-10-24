@@ -1,7 +1,5 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
@@ -10,18 +8,20 @@ import {
   applyCharacterEdits,
   createEmptyCharacterCard,
   parseCharacterCard,
+  validateCharacterCard,
   type CharacterEdit,
 } from "@/lib/character/card";
 import {
-  sandboxFileList,
-  sandboxFileRead,
-  sandboxFileWrite,
-} from "@/lib/agent/sandbox";
-import {
-  createHostWorkspace,
-  listHostWorkspaceFiles,
-  resolveHostWorkspaceFile,
-} from "@/lib/agent/workspace";
+  isValidCharacterPath,
+  listCharacterFiles,
+  readCharacterFile,
+  sanitizeCharacterFileName,
+  slugifyCharacterName,
+  writeCharacterFile,
+  type CharacterFileMeta,
+} from "@/lib/character/store";
+
+export const runtime = "nodejs";
 
 type RouteContext = { params: Promise<{ sessionId: string }> };
 
@@ -62,6 +62,31 @@ async function authorize(
   }
 
   return { ok: true, sessionId };
+}
+
+function json(data: unknown, init?: ResponseInit): NextResponse {
+  const response = NextResponse.json(data, init);
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
+function splitFiles(files: CharacterFileMeta[]): {
+  files: CharacterFileMeta[];
+  invalidFiles: CharacterFileMeta[];
+} {
+  const invalidFiles = files.filter((file) => !file.valid);
+  return {
+    files: files.filter((file) => file.valid),
+    invalidFiles,
+  };
+}
+
+function isInvalidJsonError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message.includes("not valid JSON") ||
+      error.message.includes("not a JSON object"))
+  );
 }
 
 // ── Validation schemas ───────────────────────────────────────────────────────
@@ -105,124 +130,15 @@ const postSchema = z.object({
   fileName: z.string().min(1).max(120).optional(),
 });
 
-// ── File helpers ─────────────────────────────────────────────────────────────
-
-type CharacterFile = {
-  path: string;
-  name: string;
-  size: number;
-  modifiedAt: string;
-};
-
-function isJsonFile(name: string): boolean {
-  return name.toLowerCase().endsWith(".json");
-}
-
-function isValidCharacterPath(filePath: string): boolean {
-  if (!filePath.startsWith("output/")) return false;
-  if (!filePath.toLowerCase().endsWith(".json")) return false;
-  if (filePath.includes("..")) return false;
-  return true;
-}
-
-function toRelativeOutputPath(
-  sessionId: string,
-  entryPath: string,
-  name: string
-): string {
-  const marker = `/${sessionId}/`;
-  const index = entryPath.indexOf(marker);
-  if (index >= 0) {
-    const rel = entryPath.slice(index + marker.length);
-    if (rel) return rel;
-  }
-  return `output/${name}`;
-}
-
-async function listCharacterFiles(
-  sessionId: string
-): Promise<CharacterFile[]> {
-  try {
-    const entries = await sandboxFileList(sessionId, "/output");
-    return entries
-      .filter((entry) => !entry.is_directory && isJsonFile(entry.name))
-      .map((entry) => ({
-        path: toRelativeOutputPath(sessionId, entry.path, entry.name),
-        name: entry.name,
-        size: entry.size,
-        modifiedAt: entry.modified_at,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  } catch {
-    // Sandbox unreachable — best-effort host fallback for offline sessions.
-    await createHostWorkspace(sessionId).catch(() => undefined);
-    const files = await listHostWorkspaceFiles(sessionId, "/output").catch(
-      () => []
-    );
-    return files
-      .filter((file) => !file.isDirectory && isJsonFile(file.name))
-      .map((file) => ({
-        path: file.path,
-        name: file.name,
-        size: file.size,
-        modifiedAt: file.modifiedAt,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }
-}
-
-async function readCharacterFile(
-  sessionId: string,
-  filePath: string
-): Promise<string> {
-  try {
-    const result = await sandboxFileRead(sessionId, filePath, "utf8");
-    return result.content;
-  } catch {
-    return await readFile(resolveHostWorkspaceFile(sessionId, filePath), "utf8");
-  }
-}
-
-async function writeCharacterFile(
-  sessionId: string,
-  filePath: string,
-  text: string
-): Promise<void> {
-  try {
-    await sandboxFileWrite(sessionId, filePath, text, "utf8");
-  } catch {
-    const hostPath = resolveHostWorkspaceFile(sessionId, filePath);
-    await mkdir(path.dirname(hostPath), { recursive: true });
-    await writeFile(hostPath, text, "utf8");
-  }
-}
-
-function sanitizeFileName(input: string): string {
-  let name = input
-    .replace(/[/\\]+/g, "-")
-    .replace(/\.\.+/g, "-")
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .trim();
-  if (!name) return "character.json";
-  if (name.length > 115) name = name.slice(0, 115);
-  if (!name.toLowerCase().endsWith(".json")) name += ".json";
-  return name;
-}
-
-function slugifyName(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return `${slug || "character"}.json`;
-}
-
-function emptyCardResponse(empty: Record<string, unknown>) {
-  return parseCharacterCard(empty);
-}
-
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
+/**
+ * GET /api/agent/sessions/:sessionId/character
+ * GET /api/agent/sessions/:sessionId/character?path=output/foo.json
+ *
+ * Lists character card files and, when `path` is supplied, returns the parsed
+ * card plus its health report. `selected` is null for the list-only response.
+ */
 export async function GET(request: Request, context: RouteContext) {
   try {
     const authResult = await authorize(request, context);
@@ -230,55 +146,58 @@ export async function GET(request: Request, context: RouteContext) {
     const { sessionId } = authResult;
 
     const files = await listCharacterFiles(sessionId);
+    const listed = splitFiles(files);
     const { searchParams } = new URL(request.url);
     const requestedPath = searchParams.get("path");
 
     if (!requestedPath) {
-      return NextResponse.json({ files, selected: null });
+      return json({ ...listed, selected: null });
     }
 
     if (!isValidCharacterPath(requestedPath)) {
-      return NextResponse.json({ error: "Invalid path" }, { status: 400 });
+      return json({ error: "Invalid path" }, { status: 400 });
     }
 
-    let text: string;
+    let loaded;
     try {
-      text = await readCharacterFile(sessionId, requestedPath);
+      loaded = await readCharacterFile(sessionId, requestedPath);
     } catch (error) {
+      if (isInvalidJsonError(error)) {
+        return json(
+          {
+            error: "Character file is not valid JSON.",
+            ...listed,
+            selected: null,
+          },
+          { status: 422 }
+        );
+      }
       console.error("[Character GET Read Error]", error);
-      return NextResponse.json(
-        { error: "Character file could not be read.", files, selected: null },
+      return json(
+        { error: "Character file could not be read.", ...listed, selected: null },
         { status: 404 }
       );
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return NextResponse.json(
-        {
-          error: "Character file is not valid JSON.",
-          files,
-          selected: null,
-        },
-        { status: 422 }
-      );
-    }
-
-    return NextResponse.json({
-      files,
-      selected: { path: requestedPath, card: parseCharacterCard(parsed) },
+    return json({
+      ...listed,
+      selected: {
+        path: loaded.path,
+        card: loaded.card,
+        health: loaded.health,
+        modifiedAt: loaded.modifiedAt,
+      },
     });
   } catch (error) {
     console.error("[Character GET Error]", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    return json({ error: "Internal server error" }, { status: 500 });
   }
 }
 
+/**
+ * PUT /api/agent/sessions/:sessionId/character
+ * Body: { path, edits } | { path, card }
+ */
 export async function PUT(request: Request, context: RouteContext) {
   try {
     const csrfError = requireCsrfHeader(request);
@@ -291,30 +210,28 @@ export async function PUT(request: Request, context: RouteContext) {
     const body = await request.json().catch(() => null);
     const parsed = putSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid request body" },
-        { status: 400 }
-      );
+      return json({ error: "Invalid request body" }, { status: 400 });
     }
 
     const filePath = parsed.data.path;
     if (!isValidCharacterPath(filePath)) {
-      return NextResponse.json({ error: "Invalid path" }, { status: 400 });
+      return json({ error: "Invalid path" }, { status: 400 });
     }
 
-    let raw: Record<string, unknown>;
+    let current;
     try {
-      const text = await readCharacterFile(sessionId, filePath);
-      const json = JSON.parse(text);
-      if (!json || typeof json !== "object" || Array.isArray(json)) {
-        throw new Error("Character file is not a JSON object.");
-      }
-      raw = json as Record<string, unknown>;
+      current = await readCharacterFile(sessionId, filePath);
     } catch (error) {
+      if (isInvalidJsonError(error)) {
+        return json(
+          { error: "Character file is not valid JSON." },
+          { status: 422 }
+        );
+      }
       console.error("[Character PUT Read Error]", error);
-      return NextResponse.json(
-        { error: "Character file is not valid JSON." },
-        { status: 422 }
+      return json(
+        { error: "Character file could not be read." },
+        { status: 404 }
       );
     }
 
@@ -323,7 +240,7 @@ export async function PUT(request: Request, context: RouteContext) {
       updated = structuredClone(parsed.data.card);
     } else {
       updated = applyCharacterEdits(
-        raw,
+        current.raw,
         parsed.data.edits as CharacterEdit[]
       );
     }
@@ -334,18 +251,32 @@ export async function PUT(request: Request, context: RouteContext) {
       JSON.stringify(updated, null, 3)
     );
 
-    return NextResponse.json({
-      selected: { path: filePath, card: parseCharacterCard(updated) },
+    let modifiedAt = new Date().toISOString();
+    try {
+      const reloaded = await readCharacterFile(sessionId, filePath);
+      modifiedAt = reloaded.modifiedAt;
+    } catch {
+      // The write succeeded; keep the local timestamp if the read-back races.
+    }
+
+    return json({
+      selected: {
+        path: filePath,
+        card: parseCharacterCard(updated),
+        health: validateCharacterCard(updated),
+        modifiedAt,
+      },
     });
   } catch (error) {
     console.error("[Character PUT Error]", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    return json({ error: "Internal server error" }, { status: 500 });
   }
 }
 
+/**
+ * POST /api/agent/sessions/:sessionId/character
+ * Body: { name, fileName? } — creates a new empty card.
+ */
 export async function POST(request: Request, context: RouteContext) {
   try {
     const csrfError = requireCsrfHeader(request);
@@ -358,16 +289,13 @@ export async function POST(request: Request, context: RouteContext) {
     const body = await request.json().catch(() => null);
     const parsed = postSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json(
-        { error: "Invalid request body" },
-        { status: 400 }
-      );
+      return json({ error: "Invalid request body" }, { status: 400 });
     }
 
     const { name } = parsed.data;
     const baseName = parsed.data.fileName
-      ? sanitizeFileName(parsed.data.fileName)
-      : slugifyName(name);
+      ? sanitizeCharacterFileName(parsed.data.fileName)
+      : `${slugifyCharacterName(name)}.json`;
 
     const existing = await listCharacterFiles(sessionId);
     const usedNames = new Set(existing.map((file) => file.name.toLowerCase()));
@@ -387,15 +315,19 @@ export async function POST(request: Request, context: RouteContext) {
       JSON.stringify(empty, null, 3)
     );
 
-    return NextResponse.json(
-      { selected: { path: filePath, card: emptyCardResponse(empty) } },
+    return json(
+      {
+        selected: {
+          path: filePath,
+          card: parseCharacterCard(empty),
+          health: validateCharacterCard(empty),
+          modifiedAt: new Date().toISOString(),
+        },
+      },
       { status: 201 }
     );
   } catch (error) {
     console.error("[Character POST Error]", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    return json({ error: "Internal server error" }, { status: 500 });
   }
 }

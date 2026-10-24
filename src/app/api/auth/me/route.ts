@@ -5,7 +5,7 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { resolveAuthContext } from "@/lib/auth";
 import { sandboxHealthCheck } from "@/lib/agent/sandbox";
-import { normalizeDefaultModel } from "@/lib/providers";
+import { normalizeDefaultModel, isModelAllowedForViewer } from "@/lib/providers";
 
 let sandboxHealthCache: { ts: number; online: boolean } | null = null;
 const SANDBOX_HEALTH_TTL_MS = 30_000;
@@ -46,17 +46,22 @@ export async function GET(request: Request) {
     }
   }
 
+  const isAdmin = isAdminIdentity(auth);
+  const configuredDefault = normalizeDefaultModel(getAppSettings().models.default);
+
   return NextResponse.json({
     authenticated: Boolean(auth),
     authRequired: env.AUTH_REQUIRED,
     registrationEnabled: getAppSettings().registrationEnabled,
     agentEnabled: env.AGENT_ENABLED,
     sandboxOnline,
-    isAdmin: isAdminIdentity(auth),
+    isAdmin,
     // The configured default model, resolved server-side. Boot uses this to
     // start a new chat before the (network-bound) provider catalog loads, so
     // the workspace is never held at "booting workspace" by /api/models.
-    defaultModel: normalizeDefaultModel(getAppSettings().models.default),
+    // Admin-only defaults are omitted for other users so the client falls
+    // through to /api/models' filtered default instead.
+    defaultModel: isModelAllowedForViewer(configuredDefault, isAdmin) ? configuredDefault : "",
     user: auth
       ? {
           id: auth.userId,

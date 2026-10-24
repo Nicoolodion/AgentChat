@@ -20,7 +20,7 @@ import { env } from "@/lib/env";
 import { filterModelsByQuery } from "@/lib/model-search";
 
 import { getProvidersSnapshot, reloadProviders } from "./config";
-import { normalizeDefaultModel, resolveProviderForModel } from "./registry";
+import { isModelAllowedForViewer, normalizeDefaultModel, resolveProviderForModel } from "./registry";
 import type { ResolvedProvider, WireFormat } from "./types";
 import {
   matchModelFormatOverride,
@@ -231,20 +231,45 @@ async function fetchCombinedCatalogUncached(): Promise<ModelInfo[]> {
  * surface the configured default model (normalized to its provider prefix) so
  * the picker and the frontend's "first model" fallback stay meaningful.
  */
-export async function fetchAllModels(filter?: string): Promise<ModelInfo[]> {
+export async function fetchAllModels(
+  filter?: string,
+  opts?: { isAdmin?: boolean },
+): Promise<ModelInfo[]> {
   await reloadProviders();
   await reloadAppSettings();
 
+  const isAdmin = opts?.isAdmin ?? true;
   const catalog = await fetchModelCatalog();
-  if (catalog.length === 0) {
+  // The cache holds every provider's catalog; visibility is applied per
+  // request so admin-only providers never leak into another user's picker.
+  const visible = isAdmin
+    ? catalog
+    : catalog.filter((model) => isModelAllowedForViewer(model.id, false));
+
+  if (visible.length === 0) {
     const placeholder = normalizeDefaultModel(getAppSettings().models.default);
+    if (!isModelAllowedForViewer(placeholder, isAdmin)) return [];
     if (filterModelsByQuery([{ id: placeholder, displayName: placeholder }], filter ?? "").length === 0) {
       return [];
     }
     return [{ id: placeholder, name: placeholder, displayName: placeholder }];
   }
 
-  return filterModelsByQuery(catalog, filter ?? "");
+  return filterModelsByQuery(visible, filter ?? "");
+}
+
+/**
+ * The default model to use for a viewer, falling back to the first model their
+ * visible catalog exposes when the configured default belongs to an admin-only
+ * provider. Returns "" when no accessible model exists.
+ */
+export async function resolveDefaultModelForViewer(isAdmin: boolean): Promise<string> {
+  await reloadAppSettings();
+  const configured = normalizeDefaultModel(getAppSettings().models.default);
+  if (isModelAllowedForViewer(configured, isAdmin)) return configured;
+
+  const models = await fetchAllModels(undefined, { isAdmin });
+  return models[0]?.id ?? "";
 }
 
 // ── Combined catalog cache (memory + disk, stale-while-revalidate) ───────────

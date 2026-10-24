@@ -8,6 +8,7 @@ import {
 import { resolveAuthContext } from "@/lib/auth";
 import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { AGENT_MODES } from "@/lib/chat-types";
 
 const agentSchema = z.object({
@@ -46,6 +47,10 @@ export async function POST(request: Request) {
   // calling the API directly.
   if (parsed.data.agentMode === "character" && !isAdminIdentity(auth)) {
     return NextResponse.json({ error: "Not found." }, { status: 404 });
+  }
+
+  if (!isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))) {
+    return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
   }
 
   try {

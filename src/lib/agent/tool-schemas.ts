@@ -1,6 +1,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions/completions";
 
 import { getMatrixToolSchemas, matrixToolEnabled, MATRIX_TOOL_PROMPT } from "@/lib/matrix/matrix-tool";
+import { getCharacterToolSchemas } from "./character-tool-schemas";
 
 export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
   {
@@ -807,11 +808,17 @@ export function buildVideoToolSchema(active: boolean): ChatCompletionTool {
  * appended only when `matrixToolsEnabled` is true (a Matrix agent/persona run):
  * the Matrix store is shared server state, so exposing it to ordinary agent
  * sessions would leak other rooms/history and the scheduled-task store.
+ *
+ * The character_* tools are gated separately on `characterToolsEnabled` (a
+ * Character agent run). Character cards are personal/private workspace data and
+ * the tools mutate the active card, so ordinary chats/tasks must never receive
+ * them. Existing callers that omit the flag keep the historical tool list.
  */
 export function getAgentToolSchemas(
   ocrActive: boolean,
   whisperActive = true,
   matrixToolsEnabled = false,
+  characterToolsEnabled = false,
 ): ChatCompletionTool[] {
   return [
     ...AGENT_TOOL_SCHEMAS,
@@ -819,6 +826,7 @@ export function getAgentToolSchemas(
     buildAudioToolSchema(whisperActive),
     buildVideoToolSchema(whisperActive),
     ...getMatrixToolSchemas(matrixToolsEnabled),
+    ...(characterToolsEnabled ? getCharacterToolSchemas() : []),
   ];
 }
 

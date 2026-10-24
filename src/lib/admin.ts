@@ -40,11 +40,15 @@ export function adminUsername(): string | null {
   return env.ADMIN_USERNAME!.trim().toLowerCase();
 }
 
+/** Whether a username belongs to the configured admin account. */
+export function isAdminUsername(username: string | null | undefined): boolean {
+  const admin = adminUsername();
+  return admin !== null && (username ?? "").trim().toLowerCase() === admin;
+}
+
 /** Whether this authenticated context belongs to the admin account. */
 export function isAdminIdentity(auth: AuthContext | null | undefined): boolean {
-  if (!auth) return false;
-  const admin = adminUsername();
-  return admin !== null && auth.username.toLowerCase() === admin;
+  return Boolean(auth) && isAdminUsername(auth!.username);
 }
 
 function unlockSigningKey(): Buffer {

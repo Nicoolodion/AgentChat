@@ -1,7 +1,12 @@
 import { prisma } from "@/lib/prisma";
-import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
+import { reloadAppSettings } from "@/lib/app-settings";
+import { isAdminUsername } from "@/lib/admin";
 import { env } from "@/lib/env";
-import { normalizeDefaultModel } from "@/lib/providers";
+import {
+  isModelAllowedForViewer,
+  normalizeDefaultModel,
+  resolveDefaultModelForViewer,
+} from "@/lib/providers";
 
 import { encryptString } from "@/lib/crypto";
 import { createChatForUser } from "@/lib/chat-store";
@@ -25,7 +30,15 @@ import type { CreateTaskInput, CreateTaskResult } from "./types";
  */
 export async function createTask(input: CreateTaskInput): Promise<CreateTaskResult> {
   await reloadAppSettings();
-  const model = normalizeDefaultModel(input.model?.trim() || getAppSettings().models.default);
+  const isAdmin = isAdminUsername(input.username);
+  const requestedModel = input.model?.trim();
+  const model = requestedModel
+    ? normalizeDefaultModel(requestedModel)
+    : await resolveDefaultModelForViewer(isAdmin);
+
+  if (!model || !isModelAllowedForViewer(model, isAdmin)) {
+    throw new Error("This model is not available to your account.");
+  }
 
   // Create the chat (1:1 per task). agentModeLocked=true so the session
   // survives re-runs (replies via email reactivate the same session instead

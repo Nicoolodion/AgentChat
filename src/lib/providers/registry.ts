@@ -32,6 +32,36 @@ export function defaultNamespaceProviderFor(
   return active.find((p) => !p.config.prefix) ?? active[0] ?? null;
 }
 
+/** Whether a provider may be used/listed by the given viewer role. */
+export function isProviderAllowedForViewer(
+  provider: ResolvedProvider,
+  isAdmin: boolean,
+): boolean {
+  return isAdmin || provider.config.adminOnly !== true;
+}
+
+/**
+ * Whether a model id resolves to a provider the viewer is allowed to use.
+ * This is the server-side access check behind the admin-only provider toggle:
+ * a model that routes to an admin-only provider is false for non-admins.
+ * Unknown/unroutable ids stay true so the completion layer can report its own
+ * descriptive "no provider configured" error.
+ */
+export function isModelAllowedForViewerWith(
+  providers: ResolvedProvider[],
+  modelId: string,
+  isAdmin: boolean,
+): boolean {
+  if (isAdmin) return true;
+  const route = resolveProviderWith(providers, normalizeModelIdFor(providers, modelId));
+  return !route || route.provider.config.adminOnly !== true;
+}
+
+/** Snapshot-backed viewer access check for a model id. */
+export function isModelAllowedForViewer(modelId: string, isAdmin: boolean): boolean {
+  return isModelAllowedForViewerWith(getProvidersSnapshot(), modelId, isAdmin);
+}
+
 /** Longest-prefix match over ALL configured providers (active or not). */
 function prefixedProviderFor(
   providers: ResolvedProvider[],
@@ -195,8 +225,10 @@ export function getOpenAIClientForModel(modelId: string): OpenAI {
 }
 
 /** Picker section metadata for the active providers, in config order. */
-export function listProviders(): ProviderMeta[] {
-  const providers = getProvidersSnapshot().filter((p) => p.active);
+export function listProviders(isAdmin = true): ProviderMeta[] {
+  const providers = getProvidersSnapshot().filter(
+    (p) => p.active && isProviderAllowedForViewer(p, isAdmin),
+  );
   const def = defaultNamespaceProviderFor(providers);
   return providers.map((p) => ({
     id: p.config.id,

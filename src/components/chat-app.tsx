@@ -53,7 +53,8 @@ import {
 } from "@/components/agent";
 import { CharacterPanel, SectionEditorOverlay } from "@/components/character/CharacterPanel";
 import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
-import type { CharacterSection } from "@/lib/character/card";
+import type { CharacterChangeReport, CharacterSection } from "@/lib/character/card";
+import { useCharacterSheet } from "@/lib/character/use-character-sheet";
 import { useFocusTrap } from "@/components/admin/admin-ui";
 
 import type {
@@ -847,9 +848,17 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // `characterRefreshKey` bumps (agent wrote a file / user saved), the editor
   // overlay tracks the selected section, and the left rail defaults to Chat.
   const [characterRefreshKey, setCharacterRefreshKey] = useState(0);
+  // The most recent `character_report` SSE event (the agent's diff/health
+  // summary after it edited a card). Shown in the character rail until the
+  // user dismisses it or switches chats.
+  const [characterReport, setCharacterReport] = useState<{
+    path: string;
+    report: CharacterChangeReport;
+  } | null>(null);
   const [characterEdit, setCharacterEdit] = useState<{
+    sessionId: string;
     filePath: string;
-    section: CharacterSection;
+    sectionId: string;
   } | null>(null);
   const [characterSidebarTab, setCharacterSidebarTab] = useState<"chat" | "character">("chat");
 
@@ -1182,23 +1191,30 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     },
     onSseEvent: (event, data) => {
       // Forward every agent-relevant event to the sidebar terminal so the
-      // operator sees tool calls appear the moment they happen.
-      if (!agent.isAgentMode) return;
-      const forwarded = forwardAgentEvent(event, data);
-      if (forwarded) agent.processSseEvent(forwarded.event, forwarded.data);
-      // Character sheets live on disk: re-read the section panel whenever the
-      // agent finishes a file-writing tool (or the run completes), so the user
-      // sees AI edits without a manual refresh.
-      const toolName = (data as { toolName?: string }).toolName;
-      if (
-        event === "done" ||
-        event === "artifact" ||
-        (event === "tool_done" &&
-          (toolName === "file_write" ||
-            toolName === "file_edit" ||
-            toolName === "file_move" ||
-            toolName === "file_delete"))
-      ) {
+      // operator sees tool calls appear the moment they happen. Character
+      // bookkeeping below must run even if `agent.isAgentMode` briefly lags.
+      if (agent.isAgentMode) {
+        const forwarded = forwardAgentEvent(event, data);
+        if (forwarded) agent.processSseEvent(forwarded.event, forwarded.data);
+      }
+      if (!isCharacterMode) return;
+      // Character sheets live on disk: in character mode any tool can write
+      // one (file_* tools, ipython/shell, generic writes), so refresh after
+      // every completed tool — plus artifacts, run completion, and explicit
+      // change reports. Overlapping refreshes are request-sequenced in the
+      // hook, so extra bumps cannot let an older response win.
+      if (event === "character_report") {
+        const path = typeof data.path === "string" ? data.path : null;
+        if (path && data.report && typeof data.report === "object") {
+          setCharacterReport({
+            path,
+            report: data.report as CharacterChangeReport,
+          });
+        }
+        setCharacterRefreshKey((k) => k + 1);
+        return;
+      }
+      if (event === "tool_done" || event === "artifact" || event === "done") {
         setCharacterRefreshKey((k) => k + 1);
       }
     },
@@ -1521,10 +1537,35 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     [chats, characterAgentIds],
   );
 
+  // Character sheets: one shared, race-safe source of truth for the rail list
+  // and the editor overlay, so a save is visible the instant the PUT returns.
+  const characterSheet = useCharacterSheet(
+    isCharacterMode && agent.agentSession ? agent.agentSession.id : null,
+    characterRefreshKey,
+  );
+  const characterSections =
+    characterEdit &&
+    agent.agentSession &&
+    characterEdit.sessionId === agent.agentSession.id &&
+    characterSheet.card &&
+    characterSheet.selectedPath === characterEdit.filePath
+      ? characterSheet.card.sections
+      : [];
+  const activeCharacterSection =
+    characterSections.find((s) => s.id === characterEdit?.sectionId) ??
+    characterSections[0] ??
+    null;
+
   // Character chats run in agent mode unconditionally, so make sure the session
   // (and its workspace with output/) exists as soon as such a chat is opened —
   // the file explorer and section panel need it before the first message.
   const activeChatId = activeChat?.id;
+  // A change report belongs to the card edits of one chat; don't leak it into
+  // the next chat the user opens.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset a per-chat banner when switching chats
+    setCharacterReport(null);
+  }, [activeChatId]);
   const { agentSession: currentAgentSession, isInitializing: agentInitializing, ensureAgentSession } = agent;
   useEffect(() => {
     if (!isCharacterMode) return;
@@ -1937,6 +1978,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           attachments: atts,
           reasoningEffort: effort,
           chatIdOverride: created.id,
+          characterPath: isCharacterMode
+            ? characterSheet.selectedPath ?? undefined
+            : undefined,
         });
 
         // Adopt the real id so the resync effect does not wipe the just-streamed
@@ -1964,7 +2008,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       return;
     }
 
-    await stream.send({ text, attachments: atts, reasoningEffort: effort });
+    await stream.send({
+      text,
+      attachments: atts,
+      reasoningEffort: effort,
+      characterPath: isCharacterMode
+        ? characterSheet.selectedPath ?? undefined
+        : undefined,
+    });
   }
 
   // Continue a truncated assistant message. Streams the model's continuation
@@ -1975,7 +2026,12 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     const target = stream.messages[index];
     if (!target || target.role !== "assistant") return;
     if (activeChat.id === NEW_CHAT_ID) return;
-    await stream.continueGeneration({ messageId: target.id });
+    await stream.continueGeneration({
+      messageId: target.id,
+      characterPath: isCharacterMode
+        ? characterSheet.selectedPath ?? undefined
+        : undefined,
+    });
   }
 
   async function reroll(index: number) {
@@ -2017,6 +2073,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       })),
+      characterPath: isCharacterMode
+        ? characterSheet.selectedPath ?? undefined
+        : undefined,
     });
   }
 
@@ -3055,7 +3114,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 <span className="min-w-0 flex-1 font-mono text-xs text-danger">{stream.error}</span>
                 <button
                   type="button"
-                  onClick={() => stream.retry()}
+                  onClick={() =>
+                    stream.retry({
+                      characterPath: isCharacterMode
+                        ? characterSheet.selectedPath ?? undefined
+                        : undefined,
+                    })
+                  }
                   className="shrink-0 border border-danger/40 bg-danger/10 px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-danger transition hover:bg-danger/20"
                 >
                   Retry
@@ -3074,15 +3139,27 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           )}
 
           {/* Character section editor overlay */}
-          {characterEdit && agent.agentSession && (
-            <SectionEditorOverlay
-              sessionId={agent.agentSession.id}
-              filePath={characterEdit.filePath}
-              section={characterEdit.section}
-              onClose={() => setCharacterEdit(null)}
-              onSaved={() => setCharacterRefreshKey((k) => k + 1)}
-            />
-          )}
+          {characterEdit &&
+            agent.agentSession &&
+            characterEdit.sessionId === agent.agentSession.id &&
+            characterSheet.card &&
+            activeCharacterSection && (
+              <SectionEditorOverlay
+                sessionId={agent.agentSession.id}
+                filePath={characterEdit.filePath}
+                cardName={characterSheet.card.name}
+                sections={characterSections}
+                section={activeCharacterSection}
+                onSelectSection={(sectionId) =>
+                  setCharacterEdit((prev) => (prev ? { ...prev, sectionId } : prev))
+                }
+                onClose={() => setCharacterEdit(null)}
+                onSaved={(card, health) => {
+                  characterSheet.applySavedCard(characterEdit.filePath, card, health);
+                  setCharacterRefreshKey((k) => k + 1);
+                }}
+              />
+            )}
         </main>
 
         {/* ── Right: agent sidebar ───────────────────────────────────────── */}
@@ -3126,9 +3203,25 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             {isCharacterMode ? (
               <CharacterRail
                 sessionId={agent.agentSession.id}
-                refreshKey={characterRefreshKey}
-                onEditSection={(filePath, section) => setCharacterEdit({ filePath, section })}
+                sheet={characterSheet}
+                activeSectionId={
+                  characterEdit &&
+                  agent.agentSession &&
+                  characterEdit.sessionId === agent.agentSession.id
+                    ? characterEdit.sectionId
+                    : null
+                }
+                onEditSection={(section) => {
+                  if (!agent.agentSession || !characterSheet.selectedPath) return;
+                  setCharacterEdit({
+                    sessionId: agent.agentSession.id,
+                    filePath: characterSheet.selectedPath,
+                    sectionId: section.id,
+                  });
+                }}
                 onPreviewFile={(f) => setAgentFilePreview(f)}
+                report={characterReport?.report ?? null}
+                onDismissReport={() => setCharacterReport(null)}
               />
             ) : (
               <AgentSidebar
@@ -3175,11 +3268,27 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               {isCharacterMode ? (
                 <CharacterRail
                   sessionId={agent.agentSession.id}
-                  refreshKey={characterRefreshKey}
-                  onEditSection={(filePath, section) => setCharacterEdit({ filePath, section })}
+                  sheet={characterSheet}
+                  activeSectionId={
+                    characterEdit &&
+                    agent.agentSession &&
+                    characterEdit.sessionId === agent.agentSession.id
+                      ? characterEdit.sectionId
+                      : null
+                  }
+                  onEditSection={(section) => {
+                    if (!agent.agentSession || !characterSheet.selectedPath) return;
+                    setCharacterEdit({
+                      sessionId: agent.agentSession.id,
+                      filePath: characterSheet.selectedPath,
+                      sectionId: section.id,
+                    });
+                  }}
                   onPreviewFile={(f) => {
                     setAgentFilePreview(f);
                   }}
+                  report={characterReport?.report ?? null}
+                  onDismissReport={() => setCharacterReport(null)}
                 />
               ) : (
                 <AgentSidebar
@@ -3229,14 +3338,20 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
 function CharacterRail({
   sessionId,
-  refreshKey,
+  sheet,
+  activeSectionId,
   onEditSection,
   onPreviewFile,
+  report,
+  onDismissReport,
 }: {
   sessionId: string;
-  refreshKey: number;
-  onEditSection: (filePath: string, section: CharacterSection) => void;
+  sheet: ReturnType<typeof useCharacterSheet>;
+  activeSectionId: string | null;
+  onEditSection: (section: CharacterSection) => void;
   onPreviewFile: (file: { path: string; name: string; mimeType: string }) => void;
+  report?: CharacterChangeReport | null;
+  onDismissReport?: () => void;
 }) {
   return (
     <div className="flex h-full w-full flex-col border-l border-line bg-surface">
@@ -3245,9 +3360,11 @@ function CharacterRail({
       </div>
       <div className="flex h-1/2 min-h-0 flex-col">
         <CharacterPanel
-          sessionId={sessionId}
-          refreshKey={refreshKey}
+          sheet={sheet}
+          activeSectionId={activeSectionId}
           onEditSection={onEditSection}
+          report={report}
+          onDismissReport={onDismissReport}
         />
       </div>
     </div>

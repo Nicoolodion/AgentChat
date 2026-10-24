@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { isAdminUsername } from "@/lib/admin";
 import { env } from "@/lib/env";
 import { effectiveTaskTitleModel, getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
@@ -63,7 +64,10 @@ export async function runTask(taskId: string): Promise<void> {
   await reloadAppSettings();
   const task = await prisma.mobileTask.findUnique({
     where: { id: taskId },
-    include: { agentSession: true },
+    include: {
+      agentSession: true,
+      user: { select: { username: true } },
+    },
   });
   if (!task) return;
 
@@ -160,6 +164,7 @@ export async function runTask(taskId: string): Promise<void> {
       sendEvent: noopSendEvent,
       signal: ac.signal,
       taskSource: task.source as TaskSource,
+      viewerIsAdmin: isAdminUsername(task.user?.username),
     });
 
     await appendMessageToChat({

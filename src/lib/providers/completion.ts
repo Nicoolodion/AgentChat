@@ -24,6 +24,7 @@ import {
 import { reloadProviders } from "./config";
 import {
   getClientFor,
+  isModelAllowedForViewer,
   resolveProviderForModel,
   normalizeDefaultModel,
 } from "./registry";
@@ -250,6 +251,7 @@ export async function runModelCompletion(input: {
   attachments?: PreparedAttachment[];
   latestUserPrompt?: string;
   reasoningEffort?: ReasoningEffort;
+  viewerIsAdmin?: boolean;
 }): Promise<CompletionResult> {
   const result = await streamCompletionWithCallbacks(input, {
     onTTFT() {},
@@ -274,6 +276,8 @@ export async function streamCompletionWithCallbacks(
     attachments?: PreparedAttachment[];
     latestUserPrompt?: string;
     reasoningEffort?: ReasoningEffort;
+    /** Viewer role for admin-only provider enforcement. Defaults to admin (system callers). */
+    viewerIsAdmin?: boolean;
   },
   callbacks: StreamCallbacks,
 ): Promise<StreamCompletionResult> {
@@ -282,6 +286,9 @@ export async function streamCompletionWithCallbacks(
   // Normalize at the routing boundary so bare model ids stored before
   // normalization (or configured without a prefix) still route correctly.
   const resolvedModel = normalizeDefaultModel(input.model);
+  if (input.viewerIsAdmin === false && !isModelAllowedForViewer(resolvedModel, false)) {
+    throw new Error(`Model "${resolvedModel}" is not available to your account.`);
+  }
   const route = resolveProviderForModel(resolvedModel);
   if (!route || !route.provider.active) {
     throw new Error(

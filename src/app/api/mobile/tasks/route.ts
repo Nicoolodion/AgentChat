@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { resolveMobileAuth } from "@/lib/mobile-auth";
+import { isAdminUsername } from "@/lib/admin";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { decryptString } from "@/lib/crypto";
 import { prisma } from "@/lib/prisma";
 import { env } from "@/lib/env";
@@ -157,6 +159,13 @@ export async function POST(request: Request) {
 
   if (!prompt || !prompt.trim()) {
     return NextResponse.json({ error: "prompt is required" }, { status: 400 });
+  }
+
+  if (
+    model &&
+    !isModelAllowedForViewer(normalizeDefaultModel(model), isAdminUsername(auth.username))
+  ) {
+    return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
   }
 
   // Resolve verified email + locale (Phase B adds the email row; Phase A leaves null).

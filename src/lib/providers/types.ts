@@ -37,6 +37,12 @@ export type ProviderConfig = {
   /** Extra HTTP headers sent with every request (e.g. x-cmd-zdr for CommandCode). */
   headers?: Record<string, string>;
   /**
+   * Restrict this provider to the configured admin account. Admin-only
+   * providers and their models are hidden from every other user's model picker
+   * and rejected by the user-facing completion/agent routes.
+   */
+  adminOnly?: boolean;
+  /**
    * Default wire format for this provider's models. "openai" (chat
    * completions) when omitted. Set "anthropic" for a dedicated Messages API
    * endpoint; mixed providers normally keep "openai" here and are resolved

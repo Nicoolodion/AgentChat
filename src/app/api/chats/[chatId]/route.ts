@@ -6,8 +6,10 @@ import {
   getChatDetailForUser,
   updateChatSettingsForUser,
 } from "@/lib/chat-store";
+import { isAdminIdentity } from "@/lib/admin";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 
 const updateSchema = z.object({
   model: z.string().min(1).max(150).optional(),
@@ -52,6 +54,13 @@ export async function PATCH(
   const parsed = updateSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
     return NextResponse.json({ error: "Invalid update payload." }, { status: 400 });
+  }
+
+  if (
+    parsed.data.model &&
+    !isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))
+  ) {
+    return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
   }
 
   const { chatId } = await context.params;

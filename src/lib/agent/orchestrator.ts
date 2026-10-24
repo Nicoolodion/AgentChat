@@ -17,8 +17,10 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import {
   createWithZdrFallback,
   hasModelBehavior,
+  isModelAllowedForViewer,
   isStreamOptionsUnsupportedError,
   normalizeDefaultModel,
+  reloadProviders,
   requireProviderForModel,
   resolveApiModelId,
   resolveReasoningEffort,
@@ -35,6 +37,22 @@ import {
 import { parseToolArgs } from "./parse-args";
 import { parallelToolConcurrency, supportsParallelToolCalls } from "./model-capabilities";
 import { SKILL_EXTENSIONS, buildSystemPrompt, getAgentToolSchemas, OCR_TASKS } from "./tool-schemas";
+import {
+  applyCharacterEdits,
+  diffCharacterCards,
+  validateCharacterCard,
+  type CharacterEdit,
+} from "@/lib/character/card";
+import {
+  isValidCharacterPath,
+  loadSelectedCharacter,
+  readCharacterFile,
+  writeCharacterFile,
+} from "@/lib/character/store";
+import {
+  auditLorebook,
+  previewLorebookActivation,
+} from "@/lib/character/lorebook";
 import { getOcrStatus, sandboxOcr, type OcrTask } from "./sandbox";
 import {
   getWhisperStatus,
@@ -725,6 +743,14 @@ export async function runAgentExecution(input: {
    *  runs set this; ordinary web/mobile/email/desktop runs must NOT, so they
    *  can never read the shared Matrix rooms/history or scheduled-task store. */
   matrixToolsEnabled?: boolean;
+  /** Opt the run into the character-card tools. Only Character agents set this;
+   *  the card is private workspace data and the tools mutate it. */
+  characterToolsEnabled?: boolean;
+  /** Active Character card path (workspace-relative) used as the default target
+   *  for character_* tools when the model omits `path`. */
+  characterPath?: string | null;
+  /** Viewer role for admin-only provider enforcement. Defaults to admin (system callers). */
+  viewerIsAdmin?: boolean;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -751,9 +777,17 @@ export async function runAgentExecution(input: {
   // Matrix agent/persona pipeline turns it on, so no ordinary agent session can
   // see the shared Matrix rooms/history or the scheduled-task store.
   const matrixToolsEnabled = input.matrixToolsEnabled === true;
+  // Character tools are likewise per-run opt-in. Only the Character agent path
+  // (agentMode === "character") enables them; everything else keeps the plain
+  // tool list.
+  const characterToolsEnabled = input.characterToolsEnabled === true;
+  const characterPath = input.characterPath ?? null;
 
   // Pick up admin settings changes (vision models) without a restart.
   await reloadAppSettings();
+  // Provider edits (including the admin-only toggle) apply without a restart,
+  // and the access check below must see the latest config.
+  await reloadProviders();
 
   // Normalize at the routing boundary so a bare model id (stored in the DB
   // before normalization, or configured without its provider prefix) still
@@ -761,6 +795,9 @@ export async function runAgentExecution(input: {
   // lookups (behavior flags, reasoning_effort) consistent with the actual
   // provider.
   const model = normalizeDefaultModel(inputModel);
+  if (input.viewerIsAdmin === false && !isModelAllowedForViewer(model, false)) {
+    throw new Error(`Model "${model}" is not available to your account.`);
+  }
 
   // Check sandbox availability before starting
   try {
@@ -992,7 +1029,7 @@ export async function runAgentExecution(input: {
   // descriptions reflect whether the engine is live or deactivated.
   const whisperStatus = await getWhisperStatus();
   const whisperActive = whisperStatus.active === true;
-  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive, matrixToolsEnabled), ...(input.extraToolSchemas ?? [])];
+  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive, matrixToolsEnabled, characterToolsEnabled), ...(input.extraToolSchemas ?? [])];
 
   for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
@@ -1391,7 +1428,7 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          }, signal, matrixToolsEnabled);
+          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
@@ -1709,6 +1746,121 @@ print(json.dumps(out))
   }
 }
 
+// ── Character report helpers ─────────────────────────────────────────────────
+// Used by both the Character tools and the generic file_write/file_edit paths so
+// a Character agent always gets a structured change report, even when it edits
+// the card with the ordinary file tools.
+
+function isPlainObjectValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCharacterPathSegment(value: unknown): value is string | number {
+  if (typeof value === "string") return value.length > 0;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function validateCharacterEditsInput(value: unknown): {
+  edits?: CharacterEdit[];
+  error?: string;
+} {
+  if (!Array.isArray(value) || value.length === 0) {
+    return { error: "`edits` must be a non-empty array of CharacterEdit objects." };
+  }
+
+  const edits: CharacterEdit[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const raw = value[index];
+    const label = `edits[${index}]`;
+    if (!isPlainObjectValue(raw)) return { error: `${label} must be an object.` };
+
+    if (raw.op === "replace") {
+      if (!isPlainObjectValue(raw.card)) {
+        return { error: `${label} (replace) requires a \`card\` object.` };
+      }
+      edits.push({ op: "replace", card: raw.card });
+      continue;
+    }
+
+    if (raw.op !== "set" && raw.op !== "insert" && raw.op !== "remove") {
+      return {
+        error: `${label} has an invalid op; use set, insert, remove, or replace.`,
+      };
+    }
+    if (
+      !Array.isArray(raw.path) ||
+      raw.path.length === 0 ||
+      !raw.path.every(isCharacterPathSegment)
+    ) {
+      return {
+        error: `${label} requires a non-empty \`path\` array of strings/indices.`,
+      };
+    }
+
+    const path = raw.path as (string | number)[];
+    if (raw.op === "set") {
+      edits.push({ op: "set", path, value: raw.value });
+      continue;
+    }
+
+    if (
+      typeof raw.index !== "number" ||
+      !Number.isInteger(raw.index) ||
+      raw.index < 0
+    ) {
+      return {
+        error: `${label} (${raw.op}) requires a non-negative integer \`index\`.`,
+      };
+    }
+    if (raw.op === "insert") {
+      edits.push({ op: "insert", path, index: raw.index, value: raw.value });
+    } else {
+      edits.push({ op: "remove", path, index: raw.index });
+    }
+  }
+
+  return { edits };
+}
+
+async function readCharacterRawBestEffort(
+  sessionId: string,
+  filePath: string
+): Promise<Record<string, unknown> | null> {
+  if (!isValidCharacterPath(filePath)) return null;
+  try {
+    const loaded = await readCharacterFile(sessionId, filePath);
+    return loaded.raw;
+  } catch {
+    return null;
+  }
+}
+
+/** Emit a `character_report` SSE event for a successful card write. Never
+ *  throws: report generation must not be able to fail the tool call. */
+function emitCharacterReport(
+  streamCtx: { sendEvent: (event: AgentSseEvent) => void } | undefined,
+  path: string,
+  before: Record<string, unknown> | null,
+  after: Record<string, unknown> | null,
+  created: boolean
+): void {
+  if (!streamCtx || !isValidCharacterPath(path) || !after) return;
+  try {
+    const report = diffCharacterCards(before ?? {}, after);
+    if (created) {
+      report.summary =
+        report.summary === "No changes."
+          ? "Card created"
+          : `Card created: ${report.summary}`;
+    } else if (report.changes.length === 0) {
+      return;
+    }
+    streamCtx.sendEvent({ type: "character_report", data: { path, report } });
+  } catch {
+    // Reporting is best-effort.
+  }
+}
+
 async function executeSandboxTool(
   sessionId: string,
   toolName: string,
@@ -1720,7 +1872,16 @@ async function executeSandboxTool(
    *  true (a Matrix agent/persona run); all other runs are rejected here even if
    *  a model somehow emits a matrix_* tool call. */
   matrixToolsEnabled = false,
+  /** Per-run Character tool opt-in (agentMode === "character" only). */
+  characterToolsEnabled = false,
+  /** Active card path used when a character_* call omits `path`. */
+  characterPath: string | null = null,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
+  // Defense in depth: character schemas are only advertised to Character runs,
+  // but never execute a character_* tool for a run that did not opt in.
+  if (toolName.startsWith("character_") && !characterToolsEnabled) {
+    return { ok: false, error: "Character tools are only available to Character agents." };
+  }
   switch (toolName) {
     // ── File Tools ──────────────────────────────────────────────────────────
     case "file_read": {
@@ -1733,7 +1894,22 @@ async function executeSandboxTool(
       const path = String(args.path ?? "");
       const content = String(args.content ?? "");
       const encoding = (args.encoding as "utf8" | "base64") ?? "utf8";
+      // Character agents still get a structured report when they rewrite the
+      // card with the generic file tool. Read before/after so the report is
+      // computed from the real persisted content, not from the arguments.
+      const trackCard = characterToolsEnabled && isValidCharacterPath(path);
+      const beforeCard = trackCard
+        ? await readCharacterRawBestEffort(sessionId, path)
+        : null;
       const res = await sandboxFileWrite(sessionId, path, content, encoding);
+      if (trackCard) {
+        try {
+          const afterCard = await readCharacterRawBestEffort(sessionId, path);
+          emitCharacterReport(streamCtx, path, beforeCard, afterCard, beforeCard === null);
+        } catch {
+          // Never fail a successful write because reporting failed.
+        }
+      }
       return { ok: true, result: res, stdout: `` };
     }
     case "file_list": {
@@ -1759,6 +1935,10 @@ async function executeSandboxTool(
     }
     case "file_edit": {
       const path = String(args.path ?? "");
+      const trackCard = characterToolsEnabled && isValidCharacterPath(path);
+      const beforeCard = trackCard
+        ? await readCharacterRawBestEffort(sessionId, path)
+        : null;
       const rawEdits = Array.isArray(args.edits)
         ? (args.edits as Array<Record<string, unknown>>)
         : undefined;
@@ -1785,6 +1965,14 @@ async function executeSandboxTool(
         edits,
       });
       const verb = res.unchanged ? "unchanged" : `${res.replacements} replacement(s)`;
+      if (trackCard) {
+        try {
+          const afterCard = await readCharacterRawBestEffort(sessionId, path);
+          emitCharacterReport(streamCtx, path, beforeCard, afterCard, false);
+        } catch {
+          // Never fail a successful edit because reporting failed.
+        }
+      }
       return { ok: true, result: res, stdout: `Edited ${path}: ${verb}` };
     }
     case "search_files": {
@@ -3555,6 +3743,138 @@ print(json.dumps(out))
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, error: `send_email failed: ${msg}` };
       }
+    }
+    // ── Character tools (Character agents only) ────────────────────────────
+    // Server-side: the card lives in the session workspace as a Chara Card v2
+    // JSON file. Edits go through applyCharacterEdits so unknown/v2/v3 fields
+    // survive, and every write produces a structured change report.
+    case "character_validate":
+    case "character_lorebook_preview":
+    case "character_lorebook_audit":
+    case "character_apply": {
+      if (!characterToolsEnabled) {
+        return { ok: false, error: "Character tools are only available to Character agents." };
+      }
+
+      const requestedPath =
+        typeof args.path === "string" && isValidCharacterPath(args.path.trim())
+          ? args.path.trim()
+          : null;
+
+      let loaded: Awaited<ReturnType<typeof loadSelectedCharacter>> = null;
+      if (requestedPath) {
+        try {
+          loaded = await readCharacterFile(sessionId, requestedPath);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            error: `Could not read character card ${requestedPath}: ${msg}`,
+          };
+        }
+      } else if (characterPath && isValidCharacterPath(characterPath)) {
+        // The active card vanished/unreadable — fall back to the selected card.
+        loaded = await readCharacterFile(sessionId, characterPath).catch(() => null);
+      }
+      if (!loaded) {
+        loaded = await loadSelectedCharacter(sessionId, null).catch(() => null);
+      }
+      if (!loaded) {
+        return {
+          ok: false,
+          error: "No character card found in output/. Create one first.",
+        };
+      }
+
+      if (toolName === "character_validate") {
+        const health = validateCharacterCard(loaded.raw);
+        return {
+          ok: true,
+          result: health,
+          stdout:
+            `${loaded.path}: ${health.ok ? "valid" : "invalid"} — score ${health.score}, ` +
+            `${health.errors} error(s), ${health.warnings} warning(s), ~${health.stats.approxTokens} tokens.`,
+        };
+      }
+
+      if (toolName === "character_lorebook_preview") {
+        const text = typeof args.text === "string" ? args.text : "";
+        if (!text.trim()) {
+          return {
+            ok: false,
+            error:
+              "character_lorebook_preview requires non-empty `text` to test against the lorebook.",
+          };
+        }
+        if (text.length > 20_000) {
+          return { ok: false, error: "`text` must be 20,000 characters or fewer." };
+        }
+
+        const preview = previewLorebookActivation(loaded.raw, text);
+        const names = preview.activated.map(
+          (entry) => entry.name || `Entry ${entry.index + 1}`
+        );
+        return {
+          ok: true,
+          result: preview,
+          stdout:
+            `Activated ${preview.activated.length}/${preview.totalEntries} lorebook entries ` +
+            `(~${preview.approxTokens} tokens)` +
+            (names.length > 0 ? `: ${names.join(", ")}` : "."),
+        };
+      }
+
+      if (toolName === "character_lorebook_audit") {
+        const audit = auditLorebook(loaded.raw);
+        return {
+          ok: true,
+          result: audit,
+          stdout:
+            `Lorebook audit: ${audit.duplicateKeys.length} duplicate key group(s), ` +
+            `${audit.entriesMissingKeys.length} entr${audit.entriesMissingKeys.length === 1 ? "y" : "ies"} missing keys, ` +
+            `${audit.emptyContent.length} empty, ${audit.constantEntries.length} constant, ` +
+            `~${audit.totalTokens} tokens.`,
+        };
+      }
+
+      // character_apply — validate the edit list, then write atomically once.
+      const parsedEdits = validateCharacterEditsInput(args.edits);
+      if (!parsedEdits.edits) {
+        return { ok: false, error: parsedEdits.error ?? "Invalid `edits`." };
+      }
+
+      const before = loaded.raw;
+      const updated = applyCharacterEdits(before, parsedEdits.edits);
+      await writeCharacterFile(
+        sessionId,
+        loaded.path,
+        JSON.stringify(updated, null, 3)
+      );
+
+      const report = diffCharacterCards(before, updated);
+      const health = validateCharacterCard(updated);
+      const intent =
+        typeof args.summary === "string" && args.summary.trim().length > 0
+          ? `${args.summary.trim()} — `
+          : "";
+      const stdout =
+        `${intent}Applied ${parsedEdits.edits.length} edit(s) to ${loaded.path}: ` +
+        report.summary;
+
+      try {
+        streamCtx?.sendEvent({
+          type: "character_report",
+          data: { path: loaded.path, report },
+        });
+      } catch {
+        // Reporting must never fail the tool.
+      }
+
+      return {
+        ok: true,
+        result: { path: loaded.path, report, health },
+        stdout,
+      };
     }
     // ── Matrix tools (spec §11) ────────────────────────────────────────────
     // Server-side dispatch (like send_email): the sandbox has no Matrix creds.

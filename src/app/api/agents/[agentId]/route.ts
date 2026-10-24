@@ -9,6 +9,7 @@ import {
 import { resolveAuthContext } from "@/lib/auth";
 import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { AGENT_MODES } from "@/lib/chat-types";
 
 const updateSchema = z.object({
@@ -59,6 +60,13 @@ export async function PATCH(
   // feature exists to non-admins).
   if (parsed.data.agentMode === "character" && !isAdminIdentity(auth)) {
     return NextResponse.json({ error: "Agent not found" }, { status: 404 });
+  }
+
+  if (
+    parsed.data.model &&
+    !isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))
+  ) {
+    return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
   }
 
   const updated = await updateCustomAgentForUser(auth.userId, agentId, parsed.data);

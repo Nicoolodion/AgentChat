@@ -9,6 +9,7 @@ import {
   prepareAttachmentsTolerant,
 } from "@/lib/attachments";
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { log } from "@/lib/logger";
 import {
@@ -25,7 +26,9 @@ import {
 import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { buildDefaultSystemPrompt } from "@/lib/prompts";
 import { buildCharacterInstructions } from "@/lib/agent/character-prompt";
-import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength, describeCompletionError } from "@/lib/providers";
+import { buildCharacterPromptSection } from "@/lib/character/card";
+import { loadSelectedCharacter } from "@/lib/character/store";
+import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength, describeCompletionError, isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
@@ -37,6 +40,7 @@ const schema = z.object({
   attachments: z.array(z.string().min(16).max(64)).max(40).optional(),
   agentEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "max"]).optional(),
+  characterPath: z.string().max(400).optional(),
 });
 
 const encoder = new TextEncoder();
@@ -83,6 +87,7 @@ export async function POST(
     if (!auth) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+    const isAdmin = isAdminIdentity(auth);
 
     const parsed = schema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
@@ -154,9 +159,14 @@ export async function POST(
       let customAgentSystemPrompt: string | undefined;
       let customAgentModel: string | undefined;
       let defaultAttachmentIds: string[] = [];
+      // The bound agent's mode decides whether this run gets the Character
+      // tools + the active-card snapshot. Character mode already forced
+      // agentEnabled=true above, so it always lands in this branch.
+      let characterMode = false;
       if (chat.customAgentId) {
         const agent = await getCustomAgentForUser(auth.userId, chat.customAgentId);
         if (agent) {
+          characterMode = agent.agentMode === "character";
           customAgentSystemPrompt = buildCustomAgentSystemPrompt(agent);
           customAgentModel = agent.model || undefined;
           defaultAttachmentIds = agent.defaultAttachmentIds;
@@ -169,6 +179,9 @@ export async function POST(
       // Effective model: the custom agent's model overrides the chat model so
       // binding a chat to an agent actually switches the model it runs on.
       const effectiveModel = customAgentModel ?? chat.model;
+      if (!isModelAllowedForViewer(normalizeDefaultModel(effectiveModel), isAdmin)) {
+        return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+      }
       // Stage the custom agent's default files into the workspace + include in
       // the message's attachments so the orchestrator copies them into upload/.
       const mergedAttachments = [
@@ -178,12 +191,15 @@ export async function POST(
       return handleAgentMessage({
         request,
         auth,
+        viewerIsAdmin: isAdmin,
         chat: { ...chat, model: effectiveModel },
         chatId,
         content: parsed.data.content,
         attachments: mergedAttachments,
         reasoningEffort: parsed.data.reasoningEffort,
         customAgentSystemPrompt,
+        characterMode,
+        characterPath: parsed.data.characterPath,
       });
     }
 
@@ -234,11 +250,14 @@ export async function POST(
       }
     }
 
+    if (!isModelAllowedForViewer(normalizeDefaultModel(effectiveModel), isAdmin)) {
+      return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+    }
+
     const persistedUserContent = appendAttachmentSummaryToMessage(
       parsed.data.content,
       preparedAttachments,
     );
-
     const attachmentRefs: MessageAttachmentRef[] = preparedAttachments.map((attachment) => ({
       id: attachment.id,
       fileName: attachment.fileName,
@@ -281,6 +300,7 @@ export async function POST(
               attachments: preparedAttachments,
               latestUserPrompt: parsed.data.content,
               reasoningEffort: parsed.data.reasoningEffort,
+              viewerIsAdmin: isAdmin,
             },
             {
               onTTFT: (ttftMs: number) => sendSseEvent(controller, "ttft", { ttftMs }),
@@ -403,12 +423,18 @@ export async function POST(
 async function handleAgentMessage(input: {
   request: Request;
   auth: { userId: string; userKey: Buffer };
+  viewerIsAdmin: boolean;
   chat: { id: string; userId: string; model: string; webSearchEnabled: boolean };
   chatId: string;
   content: string;
   attachments: string[];
   reasoningEffort?: "low" | "medium" | "high" | "max";
   customAgentSystemPrompt?: string;
+  /** True when the bound Custom Agent runs in character mode. Enables the
+   *  character_* tools and injects the active card into the system prompt. */
+  characterMode?: boolean;
+  /** Preferred card path from the client (workspace-relative output/*.json). */
+  characterPath?: string;
 }) {
   const { auth, chat, chatId, content, attachments, reasoningEffort, customAgentSystemPrompt } = input;
 
@@ -457,6 +483,32 @@ async function handleAgentMessage(input: {
       await sandboxCreateWorkspace(sessionId);
     } catch (err) {
       console.error("[Agent] Failed to create workspace:", err);
+    }
+
+    // ── Active Character card (character agents only) ──────────────────────
+    // Load the selected card on EVERY character message so the model always
+    // starts with the current card in context and does not need a file_read
+    // round-trip. If no card exists yet, continue without a snapshot — the
+    // character_* tools will guide the agent to create one.
+    let effectiveCustomAgentPrompt = customAgentSystemPrompt;
+    let activeCharacterPath: string | null = null;
+    if (input.characterMode === true) {
+      const loaded = await loadSelectedCharacter(
+        sessionId,
+        input.characterPath?.trim() || null,
+      ).catch(() => null);
+      if (loaded) {
+        activeCharacterPath = loaded.path;
+        const characterContext = buildCharacterPromptSection({
+          path: loaded.path,
+          text: loaded.text,
+          raw: loaded.raw,
+          health: loaded.health,
+        });
+        effectiveCustomAgentPrompt = [customAgentSystemPrompt?.trim(), characterContext]
+          .filter((part): part is string => Boolean(part))
+          .join("\n\n");
+      }
     }
 
     // ── Copy user attachments into agent workspace upload/ ──────────────────
@@ -616,7 +668,10 @@ async function handleAgentMessage(input: {
           signal: ac.signal,
           reasoningEffort,
           modelContextLength,
-          customAgentInstructions: customAgentSystemPrompt,
+          customAgentInstructions: effectiveCustomAgentPrompt,
+          characterToolsEnabled: input.characterMode === true,
+          characterPath: activeCharacterPath,
+          viewerIsAdmin: input.viewerIsAdmin,
         });
 
         // Persist assistant message with toolCalls (incl. arguments + output) and

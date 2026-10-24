@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { createTask, enqueueTask, isTaskActive } from "@/lib/tasks";
 
@@ -63,6 +65,13 @@ export async function POST(request: Request) {
 
   const parsed = createSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+
+  if (
+    parsed.data.model &&
+    !isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))
+  ) {
+    return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+  }
 
   // /m is always a desktop (cookie) surface.
   const verifiedEmail = await prisma.userEmail.findFirst({

@@ -1,8 +1,10 @@
 import { z } from "zod";
 
 import { resolveAuthContext } from "@/lib/auth";
+import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { getChatByIdForUser, getConversationForModel, appendMessageToChat } from "@/lib/chat-store";
+import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
@@ -67,6 +69,7 @@ export async function POST(
         headers: { "Content-Type": "application/json" },
       });
     }
+    const isAdmin = isAdminIdentity(auth);
 
     const { sessionId } = await context.params;
 
@@ -116,6 +119,16 @@ export async function POST(
     if (!chat) {
       return new Response(JSON.stringify({ error: "Chat not found" }), {
         status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (!isModelAllowedForViewer(normalizeDefaultModel(chat.model), isAdmin)) {
+      await prisma.agentSession
+        .update({ where: { id: sessionId }, data: { status: "idle" } })
+        .catch(() => undefined);
+      return new Response(JSON.stringify({ error: "This model is not available to your account." }), {
+        status: 403,
         headers: { "Content-Type": "application/json" },
       });
     }
@@ -202,6 +215,7 @@ export async function POST(
               sendSseEvent(controller, event.type, event.data);
             },
             signal: ac.signal,
+            viewerIsAdmin: isAdmin,
           });
 
           // Persist assistant message

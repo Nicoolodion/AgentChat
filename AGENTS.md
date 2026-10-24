@@ -126,6 +126,11 @@ in the environment).
   used when possible, not mandated (the chat UI shows `ZDR unavailable` in the
   message meta line when that happens). `apiKeyEnv` reads the key from an
   env var instead of putting it in the JSON file.
+- **`adminOnly: true`** (per provider, toggled in the Providers tab) hides that
+  provider and all of its models from non-admin users and rejects user-facing
+  chat/agent/task requests that try to use one of its models. When the
+  configured `DEFAULT_MODEL` belongs to an admin-only provider, non-admins get
+  the first model from their filtered catalog instead.
 - **Two wire formats, resolved per model.** `format` is the provider default
   (`"openai"` when omitted; `"anthropic"` for a dedicated Messages API
   endpoint). Mixed providers such as CommandCode are detected automatically

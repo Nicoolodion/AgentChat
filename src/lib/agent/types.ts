@@ -2,6 +2,8 @@
  * Agent system type definitions
  */
 
+import type { CharacterChangeReport } from "@/lib/character/card";
+
 export type AgentSessionStatus = "idle" | "thinking" | "executing" | "completed" | "error";
 
 export type AgentToolCallStatus = "pending" | "running" | "success" | "error";
@@ -77,6 +79,7 @@ export type AgentSseEvent =
   | { type: "retry_marker"; data: { reason: string; contentTruncatedTo: number } }
   | { type: "plan_update"; data: { plan: string; step: string } }
   | { type: "run_budget"; data: { remainingMs: number; totalMs: number } }
+  | { type: "character_report"; data: { path: string; report: CharacterChangeReport } }
   | { type: "done"; data: { session: AgentSession; artifacts: AgentArtifact[]; meta?: { totalToolCalls: number; totalDurationMs: number } } };
 
 export type SandboxFileInfo = {

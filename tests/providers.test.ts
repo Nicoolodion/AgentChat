@@ -10,6 +10,7 @@ import {
   getProviderBehaviors,
   hasModelBehaviorWith,
   isAuthError,
+  isModelAllowedForViewerWith,
   isZdrNoProvidersError,
   listProviders,
   matchModelFormatOverride,
@@ -267,6 +268,40 @@ describe("listProviders", () => {
       { id: "neuralwatt", displayName: "Neuralwatt", isDefault: true },
     ]);
   });
+
+  it("hides admin-only providers from non-admin viewers", () => {
+    setProvidersForTests([
+      makeProvider({ ...nanogptSeed(), adminOnly: true }),
+      makeProvider(neuralwattSeed()),
+    ]);
+    expect(listProviders(true).map((p) => p.id)).toEqual(["nanogpt", "neuralwatt"]);
+    expect(listProviders(false).map((p) => p.id)).toEqual(["neuralwatt"]);
+  });
+});
+
+describe("admin-only provider visibility", () => {
+  const providers = [
+    makeProvider(nanogptSeed()),
+    makeProvider({ ...commandcodeSeed(), adminOnly: true }),
+  ];
+
+  it("blocks prefixed models of admin-only providers for non-admins", () => {
+    expect(isModelAllowedForViewerWith(providers, "cmd:deepseek/deepseek-v4-flash", false)).toBe(false);
+    expect(isModelAllowedForViewerWith(providers, "cmd:deepseek/deepseek-v4-flash", true)).toBe(true);
+  });
+
+  it("blocks bare models when the default namespace is admin-only", () => {
+    const adminBare = [
+      makeProvider({ ...nanogptSeed(), adminOnly: true }),
+      makeProvider(neuralwattSeed()),
+    ];
+    expect(isModelAllowedForViewerWith(adminBare, "gpt-4o", false)).toBe(false);
+    expect(isModelAllowedForViewerWith(adminBare, "neuralwatt:kimi", false)).toBe(true);
+  });
+
+  it("allows models from shared providers", () => {
+    expect(isModelAllowedForViewerWith(providers, "gpt-4o", false)).toBe(true);
+  });
 });
 
 describe("getOpenAIClientForModel", () => {
@@ -401,6 +436,18 @@ describe("validateProviderEntries (admin save path)", () => {
       "claude-*": "anthropic",
       "deepseek/*": "openai",
     });
+  });
+
+  it("persists the admin-only flag and drops an explicit false", () => {
+    const adminOnly = validateProviderEntries([{ ...base, adminOnly: true }]);
+    expect(adminOnly.ok).toBe(true);
+    if (!adminOnly.ok) return;
+    expect(adminOnly.entries[0].adminOnly).toBe(true);
+
+    const shared = validateProviderEntries([{ ...base, adminOnly: false }]);
+    expect(shared.ok).toBe(true);
+    if (!shared.ok) return;
+    expect(shared.entries[0].adminOnly).toBeUndefined();
   });
 });
 

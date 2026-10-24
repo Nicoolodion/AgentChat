@@ -27,6 +27,7 @@ const providerSchema = z.object({
   prefix: z.string().min(1).optional(),
   type: z.string().min(1).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  adminOnly: z.boolean().optional(),
   format: z.enum(["openai", "anthropic"]).optional(),
   modelFormats: z.record(z.string(), z.enum(["openai", "anthropic"])).optional(),
 });
@@ -130,6 +131,7 @@ async function readProviderEntries(file: string): Promise<ProviderConfig[]> {
       prefix: e.prefix ? normalizePrefix(e.prefix) : undefined,
       type: e.type,
       headers: e.headers,
+      adminOnly: e.adminOnly === true ? true : undefined,
       format: e.format ?? "openai",
       modelFormats:
         e.modelFormats && Object.keys(e.modelFormats).length > 0 ? e.modelFormats : undefined,
@@ -210,6 +212,7 @@ export function validateProviderEntries(raw: unknown): ProviderValidationResult 
       prefix,
       type: e.type?.trim() || undefined,
       headers: e.headers && Object.keys(e.headers).length > 0 ? e.headers : undefined,
+      adminOnly: e.adminOnly === true ? true : undefined,
       format: e.format ?? "openai",
       modelFormats: Object.keys(modelFormats).length > 0 ? modelFormats : undefined,
     });
@@ -236,6 +239,7 @@ export async function saveProviderConfigFile(entries: ProviderConfig[]): Promise
       ...(entry.prefix ? { prefix: entry.prefix } : {}),
       ...(entry.type ? { type: entry.type } : {}),
       ...(entry.headers && Object.keys(entry.headers).length > 0 ? { headers: entry.headers } : {}),
+      ...(entry.adminOnly ? { adminOnly: true } : {}),
       ...(entry.format ? { format: entry.format } : {}),
       ...(entry.modelFormats && Object.keys(entry.modelFormats).length > 0
         ? { modelFormats: entry.modelFormats }
