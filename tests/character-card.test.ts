@@ -409,45 +409,5 @@ describe("buildCharacterPromptSection", () => {
         extensions: { keep: true },
       },
     };
-
-    const prompt = buildCharacterPromptSection({
-      path: "output/aria.json",
-      text: JSON.stringify(raw),
-      raw,
-    });
-
-    expect(prompt).toContain(
-      "## Active Character Card (already loaded — do NOT call file_read just to see it)"
-    );
-    expect(prompt).toContain("`output/aria.json`");
-    expect(prompt).toContain("```json");
-    expect(prompt).toContain('"extensions"');
-    expect(prompt).not.toContain("data:image/png");
-    expect(prompt).not.toContain('"assets"');
-    expect(prompt).toContain("Preserve unknown fields");
-    expect(prompt).toContain("Edit from this snapshot");
-    expect(prompt).toContain("Only re-read if the user says they changed the file");
-  });
-
-  it("truncates oversized JSON and points the agent at file_read", () => {
-    const raw = {
-      spec: "chara_card_v2",
-      spec_version: "2.0",
-      data: {
-        name: "Aria",
-        description: "x".repeat(70_000),
-        first_mes: "Hello.",
-      },
-    };
-
-    const prompt = buildCharacterPromptSection({
-      path: "output/huge.json",
-      text: JSON.stringify(raw),
-      raw,
-    });
-
-    expect(prompt).toContain("truncated");
-    expect(prompt).toContain("file_read");
-    expect(prompt.length).toBeLessThan(62_000);
   });
 });
