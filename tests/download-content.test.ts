@@ -57,7 +57,8 @@ describe("contentDispositionValue", () => {
     const value = contentDispositionValue("attachment", 'a"\r\nSet-Cookie: x=1.txt');
     expect(value).not.toContain("\r");
     expect(value).not.toContain("\n");
-    expect(value).toContain('filename="a__Set-Cookie: x=1.txt"');
+    // One `_` each for the quote, CR, and LF.
+    expect(value).toContain('filename="a___Set-Cookie: x=1.txt"');
     expect(value).toContain("filename*=UTF-8''");
   });
 });
