@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { createChatForUser, listChatsForUser } from "@/lib/chat-store";
+import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { isAdminIdentity } from "@/lib/admin";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { resolveAuthContext } from "@/lib/auth";
@@ -74,6 +75,14 @@ export async function POST(request: Request) {
     }
   }
 
+  // A custom agent belongs to a single user. Validate the binding instead of
+  // storing an arbitrary (possibly foreign or nonexistent) id that a future
+  // "resolve agent on send" change would turn into an IDOR.
+  const customAgentId = parsed.data.customAgentId ?? null;
+  if (customAgentId && !(await getCustomAgentForUser(auth.userId, customAgentId))) {
+    return NextResponse.json({ error: "Custom agent not found." }, { status: 404 });
+  }
+
   const chat = await createChatForUser({
     userId: auth.userId,
     userKey: auth.userKey,
@@ -82,7 +91,7 @@ export async function POST(request: Request) {
     model,
     webSearchEnabled: parsed.data.webSearchEnabled ?? false,
     title: parsed.data.title,
-    customAgentId: parsed.data.customAgentId ?? null,
+    customAgentId,
   });
 
   return NextResponse.json({ chat }, { status: 201 });

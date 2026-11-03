@@ -2,12 +2,11 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { registerUser, validateUsername } from "@/lib/auth";
+import { enforceAuthRateLimit, resetAuthRateLimit } from "@/lib/auth-rate-limit";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
-import { env } from "@/lib/env";
-import { jsonError, requestIp } from "@/lib/http";
+import { jsonError, jsonRateLimited, requestIp } from "@/lib/http";
 import { log } from "@/lib/logger";
 import { validatePasswordStrength } from "@/lib/password";
-import { enforceRateLimit } from "@/lib/rate-limit";
 import { requireCsrfHeader } from "@/lib/csrf";
 
 const schema = z.object({
@@ -25,20 +24,14 @@ export async function POST(request: Request) {
   }
 
   const ip = requestIp(request);
-  const rateLimit = await enforceRateLimit(
-    `register:${ip}`,
-    env.RATE_LIMIT_MAX_REQUESTS,
-    env.RATE_LIMIT_WINDOW_SECONDS,
-  );
+  const parsed = schema.safeParse(await request.json().catch(() => null));
+  const requestedUsername = parsed.success ? parsed.data.username : undefined;
 
+  const rateLimit = await enforceAuthRateLimit("register", ip, requestedUsername);
   if (!rateLimit.ok) {
-    return NextResponse.json(
-      { error: `Too many attempts. Retry in ${rateLimit.retryAfterSeconds}s.` },
-      { status: 429 },
-    );
+    return jsonRateLimited(rateLimit.retryAfterSeconds);
   }
 
-  const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
     const detail = firstIssue
@@ -65,6 +58,7 @@ export async function POST(request: Request) {
 
   try {
     await registerUser(username, password);
+    await resetAuthRateLimit("register", ip, username);
     return NextResponse.json({ ok: true });
   } catch (error) {
     // Return a generic message so callers cannot enumerate accounts via

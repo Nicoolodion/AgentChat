@@ -13,19 +13,19 @@ export const dynamic = "force-dynamic";
  */
 export async function GET() {
   let dbOk = true;
-  let dbError: string | null = null;
   try {
     await prisma.$queryRaw`SELECT 1`;
   } catch (err) {
     dbOk = false;
-    dbError = err instanceof Error ? err.message : String(err);
+    // Driver messages can contain connection strings, file paths, or schema
+    // details. Keep them in the server log, never in a public response.
+    console.error("[Health] database check failed", err);
   }
 
   return NextResponse.json(
     {
       status: dbOk ? "ok" : "degraded",
       db: dbOk ? "ok" : "error",
-      dbError,
       agentEnabled: env.AGENT_ENABLED,
       ts: new Date().toISOString(),
     },

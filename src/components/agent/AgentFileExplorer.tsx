@@ -145,7 +145,7 @@ export function AgentFileExplorer({
   function downloadUrl(file: SandboxFileInfo): string {
     return `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(
       file.path
-    )}${file.mimeType ? `&mimeType=${encodeURIComponent(file.mimeType)}` : ""}`;
+    )}`;
   }
 
   async function handleUpload(event: React.ChangeEvent<HTMLInputElement>) {

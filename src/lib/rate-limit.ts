@@ -79,6 +79,12 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
+/** Clear a bucket after a successful attempt so legitimate users are not
+ *  punished by the failures that preceded their success. */
+export async function resetRateLimit(key: string): Promise<void> {
+  await prisma.rateLimitBucket.deleteMany({ where: { key } });
+}
+
 export async function cleanupExpiredBuckets(): Promise<number> {
   const result = await prisma.rateLimitBucket.deleteMany({
     where: { resetAt: { lte: new Date() } },

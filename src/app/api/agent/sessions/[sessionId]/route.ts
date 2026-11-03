@@ -6,6 +6,7 @@ import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
 import { deleteHostWorkspace } from "@/lib/agent/workspace";
 import { agentSignals } from "@/lib/agent/runner-store";
+import { toClientSession } from "@/lib/agent/session-view";
 
 const patchSchema = z.object({
   status: z.enum(["idle", "completed", "error"]).optional(),
@@ -50,7 +51,7 @@ export async function GET(
       orderBy: { createdAt: "asc" },
     });
 
-    return NextResponse.json({ session, toolCalls, artifacts });
+    return NextResponse.json({ session: toClientSession(session), toolCalls, artifacts });
   } catch (error) {
     console.error("[Agent Session GET Error]", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
@@ -157,7 +158,7 @@ export async function PATCH(
       data: updateData,
     });
 
-    return NextResponse.json({ session: updated });
+    return NextResponse.json({ session: toClientSession(updated) });
   } catch (error) {
     console.error("[Agent Session PATCH Error]", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

@@ -17,7 +17,7 @@ vi.mock("@/lib/prisma", () => ({
   },
 }));
 
-import { cleanupExpiredBuckets, enforceRateLimit } from "@/lib/rate-limit";
+import { cleanupExpiredBuckets, enforceRateLimit, resetRateLimit } from "@/lib/rate-limit";
 
 const MAX = 5;
 const WINDOW = 60;
@@ -91,6 +91,14 @@ describe("enforceRateLimit", () => {
       where: { key: "key-race", count: { lt: MAX }, resetAt: { gt: expect.any(Date) } },
       data: { count: { increment: 1 } },
     });
+  });
+});
+
+describe("resetRateLimit", () => {
+  it("deletes the bucket for the given key", async () => {
+    mockDeleteMany.mockResolvedValueOnce({ count: 1 });
+    await resetRateLimit("key-reset");
+    expect(mockDeleteMany).toHaveBeenCalledWith({ where: { key: "key-reset" } });
   });
 });
 

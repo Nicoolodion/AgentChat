@@ -10,6 +10,7 @@ import {
   slugifyCharacterName,
 } from "@/lib/character/store";
 import { isPngBuffer } from "@/lib/character/png";
+import { contentDispositionValue } from "@/lib/download-content";
 
 export const runtime = "nodejs";
 
@@ -79,7 +80,7 @@ function downloadName(name: string, filePath: string, extension: string): string
 }
 
 function attachment(filename: string): string {
-  return `attachment; filename="${filename}"`;
+  return contentDispositionValue("attachment", filename);
 }
 
 const PLACEHOLDER_SIZE = 512;

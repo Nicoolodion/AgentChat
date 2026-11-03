@@ -11,6 +11,7 @@ import type { AgentSseEvent } from "@/lib/agent/types";
 import { getAttachmentForUser } from "@/lib/attachments";
 import { createHostWorkspace } from "@/lib/agent/workspace";
 import { sandboxFileWrite } from "@/lib/agent/sandbox";
+import { toClientSession } from "@/lib/agent/session-view";
 import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 
 const executeSchema = z.object({
@@ -252,7 +253,7 @@ export async function POST(
           });
 
           sendSseEvent(controller, "done", {
-            session: updatedSession,
+            session: updatedSession ? toClientSession(updatedSession) : updatedSession,
             artifacts: artifacts.map((a) => ({
               id: a.id,
               sessionId: a.sessionId,
@@ -302,7 +303,7 @@ export async function POST(
               .catch(() => null);
             sendSseEvent(controller, "error", { message: "Stopped by user" });
             sendSseEvent(controller, "done", {
-              session: finalSession ?? { ...session, status: "idle" },
+              session: toClientSession(finalSession ?? { ...session, status: "idle" }),
               artifacts: artifactsPayload,
               meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
             });
@@ -318,7 +319,7 @@ export async function POST(
               .catch(() => null);
             sendSseEvent(controller, "error", { message: "Agent execution failed" });
             sendSseEvent(controller, "done", {
-              session: finalSession ?? { ...session, status: "error" },
+              session: toClientSession(finalSession ?? { ...session, status: "error" }),
               artifacts: artifactsPayload,
               meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
             });

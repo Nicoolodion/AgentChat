@@ -6,6 +6,7 @@ import {
   getChatDetailForUser,
   updateChatSettingsForUser,
 } from "@/lib/chat-store";
+import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { isAdminIdentity } from "@/lib/admin";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
@@ -61,6 +62,13 @@ export async function PATCH(
     !isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))
   ) {
     return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
+  }
+
+  if (
+    parsed.data.customAgentId &&
+    !(await getCustomAgentForUser(auth.userId, parsed.data.customAgentId))
+  ) {
+    return NextResponse.json({ error: "Custom agent not found." }, { status: 404 });
   }
 
   const { chatId } = await context.params;

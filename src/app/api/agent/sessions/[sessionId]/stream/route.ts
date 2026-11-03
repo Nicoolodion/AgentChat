@@ -13,6 +13,7 @@ import { z } from "zod";
 import { resolveAuthContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { safeParseArgs } from "@/lib/agent/parse-args";
+import { toClientSession } from "@/lib/agent/session-view";
 
 const querySchema = z.object({
   fromCreatedAt: z.string().datetime().optional(),
@@ -133,7 +134,7 @@ export async function GET(
 
       try {
         // 1. Hand the client back the current session state.
-        sse(controller, "session", { session });
+        sse(controller, "session", { session: toClientSession(session) });
 
         // Transition tracker: emits each tool-call lifecycle event AT MOST ONCE
         // per connection, keyed by toolCallId. This fixes:
@@ -220,7 +221,7 @@ export async function GET(
             where: { sessionId },
             orderBy: { createdAt: "asc" },
           });
-          sse(controller, "done", { session, artifacts: artifacts.map(toClientArtifact) });
+          sse(controller, "done", { session: toClientSession(session), artifacts: artifacts.map(toClientArtifact) });
           safeClose();
           return;
         }
@@ -289,7 +290,7 @@ export async function GET(
                   where: { sessionId },
                   orderBy: { createdAt: "asc" },
                 });
-                sse(controller, "done", { session: cur, artifacts: artifacts.map(toClientArtifact) });
+                sse(controller, "done", { session: toClientSession(cur), artifacts: artifacts.map(toClientArtifact) });
                 safeClose();
                 return;
               }

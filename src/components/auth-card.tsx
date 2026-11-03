@@ -2,13 +2,22 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2, Lock, UserRound } from "lucide-react";
 
 type AuthCardProps = {
   mode: "login" | "register";
   registrationEnabled: boolean;
 };
+
+class AuthRequestError extends Error {
+  retryAfterSeconds?: number;
+
+  constructor(message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
 
 async function requestJson<T>(url: string, payload: unknown): Promise<T> {
   const headers: Record<string, string> = {
@@ -23,7 +32,11 @@ async function requestJson<T>(url: string, payload: unknown): Promise<T> {
 
   const json = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) {
-    throw new Error(json.error ?? "Request failed");
+    const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
+    throw new AuthRequestError(
+      json.error ?? "Request failed",
+      Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    );
   }
 
   return json;
@@ -36,8 +49,15 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [registered, setRegistered] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
 
   const isLogin = mode === "login";
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = window.setTimeout(() => setCooldown((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -53,7 +73,12 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
         setRegistered(true);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed.");
+      if (err instanceof AuthRequestError) {
+        setError(err.message);
+        if (err.retryAfterSeconds) setCooldown(err.retryAfterSeconds);
+      } else {
+        setError(err instanceof Error ? err.message : "Failed.");
+      }
     } finally {
       setLoading(false);
     }
@@ -125,11 +150,11 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
 
             <button
               type="submit"
-              disabled={loading || (!isLogin && !registrationEnabled)}
+              disabled={loading || cooldown > 0 || (!isLogin && !registrationEnabled)}
               className="mt-2 inline-flex w-full items-center justify-center gap-2 border border-accent bg-accent px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-wide text-[#04121a] transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-accent"
             >
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              {isLogin ? "Sign in" : "Register"}
+              {cooldown > 0 ? `Retry in ${cooldown}s` : isLogin ? "Sign in" : "Register"}
             </button>
 
             {!isLogin && !registrationEnabled ? (
@@ -146,23 +171,26 @@ export function AuthCard({ mode, registrationEnabled }: AuthCardProps) {
           </form>
         )}
 
-        <div className="mt-5 text-sm text-slate-400">
-          {isLogin ? (
-            <>
-              Need an account?{" "}
-              <Link href="/register" className="text-accent underline underline-offset-2 hover:text-accent/80">
-                Register
-              </Link>
-            </>
-          ) : (
-            <>
-              Already have an account?{" "}
-              <Link href="/login" className="text-accent underline underline-offset-2 hover:text-accent/80">
-                Login
-              </Link>
-            </>
-          )}
-        </div>
+        {/* Do not advertise a registration path that will always be refused. */}
+        {(!isLogin || registrationEnabled) && (
+          <div className="mt-5 text-sm text-slate-400">
+            {isLogin ? (
+              <>
+                Need an account?{" "}
+                <Link href="/register" className="text-accent underline underline-offset-2 hover:text-accent/80">
+                  Register
+                </Link>
+              </>
+            ) : (
+              <>
+                Already have an account?{" "}
+                <Link href="/login" className="text-accent underline underline-offset-2 hover:text-accent/80">
+                  Login
+                </Link>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

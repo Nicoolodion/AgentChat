@@ -2,15 +2,19 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { loginUser, writeSessionCookie } from "@/lib/auth";
+import { enforceAuthRateLimit, resetAuthRateLimit } from "@/lib/auth-rate-limit";
 import { env } from "@/lib/env";
-import { jsonError, requestIp } from "@/lib/http";
+import { jsonError, jsonRateLimited, requestIp } from "@/lib/http";
 import { log } from "@/lib/logger";
-import { enforceRateLimit } from "@/lib/rate-limit";
 import { requireCsrfHeader } from "@/lib/csrf";
 
+// Login only needs "non-empty string" shapes. The registration password policy
+// (10+ chars, character classes) must NOT run here: it would tell an
+// unauthenticated caller the policy and distinguish validation failures from
+// bad credentials on a login endpoint that otherwise leaks nothing.
 const schema = z.object({
-  username: z.string().min(3, "Username must be 3-32 characters.").max(32, "Username must be 3-32 characters."),
-  password: z.string().min(10, "Password must be at least 10 characters.").max(128, "Password must be at most 128 characters."),
+  username: z.string().min(1).max(128),
+  password: z.string().min(1).max(1024),
 });
 
 export async function POST(request: Request) {
@@ -22,35 +26,23 @@ export async function POST(request: Request) {
   }
 
   const ip = requestIp(request);
-  const rateLimit = await enforceRateLimit(
-    `login:${ip}`,
-    env.RATE_LIMIT_MAX_REQUESTS,
-    env.RATE_LIMIT_WINDOW_SECONDS,
-  );
+  const parsed = schema.safeParse(await request.json().catch(() => null));
+  const username = parsed.success ? parsed.data.username : undefined;
 
+  const rateLimit = await enforceAuthRateLimit("login", ip, username);
   if (!rateLimit.ok) {
-    return NextResponse.json(
-      { error: `Too many attempts. Retry in ${rateLimit.retryAfterSeconds}s.` },
-      { status: 429 },
-    );
+    return jsonRateLimited(rateLimit.retryAfterSeconds);
   }
 
-  const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    // Surface the specific validation problem instead of a generic 400 so the
-    // user can tell what to fix (or whether the request body was mangled by a
-    // reverse proxy in front of the app).
-    const firstIssue = parsed.error.issues[0];
-    const detail = firstIssue
-      ? firstIssue.code === "invalid_type" && "received" in firstIssue && firstIssue.received === "undefined"
-        ? `Missing field: ${firstIssue.path.join(".") ?? "body"}`
-        : firstIssue.message
-      : "Invalid request body";
-    return jsonError(detail, 400);
+    // Same generic message as bad credentials: malformed bodies must not be a
+    // distinguishable response class (see the schema comment above).
+    return jsonError("Invalid username or password.", 401);
   }
 
   try {
     const session = await loginUser(parsed.data.username, parsed.data.password);
+    await resetAuthRateLimit("login", ip, parsed.data.username);
     const response = NextResponse.json({ ok: true, username: session.username });
     writeSessionCookie(response, session.token);
     return response;

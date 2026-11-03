@@ -2,6 +2,7 @@ import { resolveMobileAuth } from "@/lib/mobile-auth";
 import { prisma } from "@/lib/prisma";
 import { readFile } from "node:fs/promises";
 import { resolveHostWorkspaceFile } from "@/lib/agent/workspace";
+import { contentDispositionValue, resolveDownloadContent } from "@/lib/download-content";
 
 /**
  * GET /api/mobile/tasks/:id/artifacts/:name
@@ -50,13 +51,20 @@ export async function GET(
     return new Response(JSON.stringify({ error: "Artifact file missing on disk" }), { status: 410, headers: { "Content-Type": "application/json" } });
   }
 
+  // Never echo the stored/agent-supplied MIME type. The extension decides
+  // whether a safe type can be advertised, and the response is always a
+  // download regardless.
+  const content = resolveDownloadContent(artifact.fileName, true);
+
   return new Response(new Uint8Array(bytes), {
     status: 200,
     headers: {
-      "Content-Type": artifact.mimeType || "application/octet-stream",
+      "Content-Type": content.contentType,
       "Content-Length": String(bytes.length),
-      "Content-Disposition": `attachment; filename="${artifact.fileName.replace(/"/g, "")}"`,
+      "Content-Disposition": contentDispositionValue("attachment", artifact.fileName),
       "Cache-Control": "private, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
     },
   });
 }

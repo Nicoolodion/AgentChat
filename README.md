@@ -160,7 +160,9 @@ in both the GitHub secret and Unraid's `.env`.
   and a fresh admin password entry (`ADMIN_PASSWORD_HASH`, Argon2id) that
   expires after 30 minutes; every admin API also re-verifies the session and
   the unlock cookie server-side.
-- Rate limiting on auth endpoints (per-IP).
+- Rate limiting on auth endpoints (per-IP and per-account); successful
+  sign-in/registration clears the counters, and 429 responses expose a
+  `Retry-After` cooldown that the login screen displays.
 
 ## Architecture
 

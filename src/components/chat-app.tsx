@@ -3391,11 +3391,12 @@ function FilePreviewDialog({
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const url = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}&preview=1&mimeType=${encodeURIComponent(file.mimeType)}`;
-  const downloadUrl = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}&mimeType=${encodeURIComponent(file.mimeType)}`;
+  const url = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}&preview=1`;
+  const downloadUrl = `/api/agent/sessions/${sessionId}/files/download?path=${encodeURIComponent(file.path)}`;
 
   const mime = file.mimeType.toLowerCase();
-  const isImage = mime.startsWith("image/");
+  // SVG is markup: render it as text, never as an <img>/inline document.
+  const isImage = mime.startsWith("image/") && mime !== "image/svg+xml";
   const isPdf = mime === "application/pdf";
   const isMarkdown = mime === "text/markdown" || mime.endsWith("/x-markdown") || /\.mdx?$/i.test(file.name);
   const isText =

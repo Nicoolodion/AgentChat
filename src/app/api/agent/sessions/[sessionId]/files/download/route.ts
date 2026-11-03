@@ -17,6 +17,7 @@ import {
   SandboxError,
 } from "@/lib/agent/sandbox";
 import { resolveHostWorkspaceFile, getHostWorkspacePath } from "@/lib/agent/workspace";
+import { contentDispositionValue, resolveDownloadContent } from "@/lib/download-content";
 import { readFile, stat, rm } from "node:fs/promises";
 import path from "node:path";
 
@@ -58,7 +59,7 @@ export async function GET(
     }
 
     try {
-      return await downloadViaSandbox(sessionId, filePath, isPreview, searchParams);
+      return await downloadViaSandbox(sessionId, filePath, isPreview);
     } catch (err) {
       // The sandbox was reached and returned an error (or our own response-cap
       // guard rejected an oversized payload). Surface that — do NOT fall through
@@ -74,7 +75,7 @@ export async function GET(
       }
       // Genuine sandbox-unreachable (network/connection) error — the host
       // read is the legacy fallback for pre-isolation sessions.
-      return await downloadViaHost(sessionId, filePath, isPreview, searchParams);
+      return await downloadViaHost(sessionId, filePath, isPreview);
     }
   } catch (error) {
     console.error("[Agent Files Download Error]", error);
@@ -87,8 +88,7 @@ export async function GET(
 async function downloadViaSandbox(
   sessionId: string,
   filePath: string,
-  isPreview: boolean,
-  searchParams: URLSearchParams
+  isPreview: boolean
 ) {
   const info = await sandboxFileInfo(sessionId, filePath);
 
@@ -113,8 +113,10 @@ async function downloadViaSandbox(
     return new Response(new Uint8Array(binary), {
       headers: {
         "Content-Type": "application/zip",
-        "Content-Disposition": `attachment; filename="${folderName}.zip"`,
+        "Content-Disposition": contentDispositionValue("attachment", `${folderName}.zip`),
         "Content-Length": String(binary.length),
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
       },
     });
   }
@@ -122,13 +124,14 @@ async function downloadViaSandbox(
   const read = await sandboxFileRead(sessionId, filePath, "base64");
   const binary = Buffer.from(read.content, "base64");
   const fileName = filePath.split("/").pop() ?? "download";
-  const mimeType = searchParams.get("mimeType") ?? getMimeType(fileName);
+  const content = resolveDownloadContent(fileName, isPreview);
 
   return new Response(binary, {
     headers: {
-      "Content-Type": mimeType,
-      "Content-Disposition": `${isPreview ? "inline" : "attachment"}; filename="${fileName}"`,
+      "Content-Type": content.contentType,
+      "Content-Disposition": contentDispositionValue(content.disposition, fileName),
       "Content-Length": String(binary.length),
+      ...content.headers,
     },
   });
 }
@@ -185,8 +188,7 @@ function errorMessage(err: unknown): string {
 async function downloadViaHost(
   sessionId: string,
   filePath: string,
-  isPreview: boolean,
-  searchParams: URLSearchParams
+  isPreview: boolean
 ) {
   const resolvedPath = resolveHostWorkspaceFile(sessionId, filePath);
   const pathStat = await stat(resolvedPath).catch(() => null);
@@ -204,20 +206,23 @@ async function downloadViaHost(
     return new Response(binary, {
       headers: {
         "Content-Type": "application/zip",
-        "Content-Disposition": `attachment; filename="${folderName}.zip"`,
+        "Content-Disposition": contentDispositionValue("attachment", `${folderName}.zip`),
         "Content-Length": String(binary.length),
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
       },
     });
   }
 
   const binary = await readFile(resolvedPath);
   const fileName = filePath.split("/").pop() ?? "download";
-  const mimeType = searchParams.get("mimeType") ?? getMimeType(fileName);
+  const content = resolveDownloadContent(fileName, isPreview);
   return new Response(binary, {
     headers: {
-      "Content-Type": mimeType,
-      "Content-Disposition": `${isPreview ? "inline" : "attachment"}; filename="${fileName}"`,
+      "Content-Type": content.contentType,
+      "Content-Disposition": contentDispositionValue(content.disposition, fileName),
       "Content-Length": String(binary.length),
+      ...content.headers,
     },
   });
 }
@@ -276,31 +281,4 @@ async function addDirToZip(zip: JSZipInstance, dir: string, prefix: string): Pro
       zip.file(rel, data);
     }
   }
-}
-
-function getMimeType(fileName: string): string {
-  const ext = fileName.split(".").pop()?.toLowerCase();
-  const map: Record<string, string> = {
-    pdf: "application/pdf",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-    svg: "image/svg+xml",
-    html: "text/html",
-    txt: "text/plain",
-    md: "text/markdown",
-    csv: "text/csv",
-    json: "application/json",
-    js: "text/javascript",
-    ts: "text/typescript",
-    py: "text/x-python",
-    css: "text/css",
-    zip: "application/zip",
-  };
-  return map[ext ?? ""] ?? "application/octet-stream";
 }

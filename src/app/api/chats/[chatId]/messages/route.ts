@@ -32,6 +32,7 @@ import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLe
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
+import { toClientSession } from "@/lib/agent/session-view";
 import { sandboxCreateWorkspace, sandboxFileWrite } from "@/lib/agent/sandbox";
 import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 
@@ -655,7 +656,7 @@ async function handleAgentMessage(input: {
       // error recovery: if the SSE pipe breaks mid-stream, the client can
       // re-attach to the still-running session via the /stream route using
       // this id — without it the client has no way to discover the session.
-      sendSseEvent(controller, "session", { session: agentSession });
+      sendSseEvent(controller, "session", { session: toClientSession(agentSession) });
 
       try {
         const modelContextLength = await resolveModelContextLength(chat.model).catch(() => undefined);

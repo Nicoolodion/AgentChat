@@ -1,27 +1,37 @@
 import type { NextConfig } from "next";
 
-// Basic security response headers applied to every route. The CSP is kept
-// deliberately permissive (it still sets frame-ancestors / object-src /
-// base-uri / form-action / default-src) so it does not break model- and
-// web-rendered markdown content; tighten it once the runtime requirements are
-// confirmed.
+// Basic security response headers applied to every route.
+//
+// The CSP is a defense-in-depth layer behind the file-download hardening
+// (see src/lib/download-content.ts). Key decisions:
+// − `unsafe-eval` is development-only; React/Next.js do not need it in
+//   production.
+// − `unsafe-inline` for scripts is still required because the app does not
+//   generate per-request nonces (that would force every page to dynamic
+//   rendering). It is kept as narrow as Next.js allows.
+// − `connect-src`, `img-src`, `media-src` and `frame-src` are same-origin
+//   only. The previous `https:` wildcards let any external host be reached
+//   (exfiltration / beacon channel) and are no longer needed: all provider
+//   and mail traffic is server-side.
 //
 // frame-ancestors 'self' (and X-Frame-Options SAMEORIGIN) rather than 'none'/
-// DENY: the app frames its own inline file previews (HTML, PDF, ...) via
-// same-origin <iframe src="/api/.../download?preview=1"> and
-// <iframe src="/api/uploads/:id">. 'self' still blocks cross-origin framing
-// (clickjacking protection intact) while letting the app's own previews load.
-// Untrusted HTML previews are additionally sandboxed in the iframe itself.
+// DENY: the app frames its own PDF previews via same-origin
+// <iframe src="/api/.../download?preview=1"> and <iframe src="/api/uploads/:id">.
+// 'self' still blocks cross-origin framing (clickjacking protection intact).
+// Untrusted file types are never served inline — they are forced downloads.
+const isDev = process.env.NODE_ENV !== "production";
+
 function buildCsp(frameAncestors: string): string {
   return [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: http: https:",
-    "font-src 'self' data: https:",
-    "connect-src 'self' https: wss:",
-    "media-src 'self' data: blob: https:",
-    "frame-src 'self' blob: data: https:",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "media-src 'self' data: blob:",
+    "worker-src 'self' blob:",
+    "frame-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

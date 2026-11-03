@@ -29,9 +29,22 @@ function refreshSandboxHealthInBackground(): void {
 export async function GET(request: Request) {
   const auth = await resolveAuthContext(request);
   await reloadAppSettings();
+  const settings = getAppSettings();
+
+  // Unauthenticated callers get the minimum the login page needs. Model ids,
+  // routing prefixes, sandbox state and admin identity are post-auth facts —
+  // exposing them here gives an anonymous visitor a free map of the backend.
+  if (!auth) {
+    return NextResponse.json({
+      authenticated: false,
+      authRequired: env.AUTH_REQUIRED,
+      registrationEnabled: settings.registrationEnabled,
+      user: null,
+    });
+  }
 
   let sandboxOnline = false;
-  if (auth && env.AGENT_ENABLED) {
+  if (env.AGENT_ENABLED) {
     const now = Date.now();
     if (sandboxHealthCache && now - sandboxHealthCache.ts < SANDBOX_HEALTH_TTL_MS) {
       // Fresh enough: serve it.
@@ -47,12 +60,12 @@ export async function GET(request: Request) {
   }
 
   const isAdmin = isAdminIdentity(auth);
-  const configuredDefault = normalizeDefaultModel(getAppSettings().models.default);
+  const configuredDefault = normalizeDefaultModel(settings.models.default);
 
   return NextResponse.json({
-    authenticated: Boolean(auth),
+    authenticated: true,
     authRequired: env.AUTH_REQUIRED,
-    registrationEnabled: getAppSettings().registrationEnabled,
+    registrationEnabled: settings.registrationEnabled,
     agentEnabled: env.AGENT_ENABLED,
     sandboxOnline,
     isAdmin,
@@ -62,12 +75,10 @@ export async function GET(request: Request) {
     // Admin-only defaults are omitted for other users so the client falls
     // through to /api/models' filtered default instead.
     defaultModel: isModelAllowedForViewer(configuredDefault, isAdmin) ? configuredDefault : "",
-    user: auth
-      ? {
-          id: auth.userId,
-          username: auth.username,
-          isGuest: auth.isGuest,
-        }
-      : null,
+    user: {
+      id: auth.userId,
+      username: auth.username,
+      isGuest: auth.isGuest,
+    },
   });
 }

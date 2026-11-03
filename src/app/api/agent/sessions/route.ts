@@ -8,6 +8,7 @@ import { decryptString } from "@/lib/crypto";
 import { prisma } from "@/lib/prisma";
 import { sandboxCreateWorkspace, sandboxHealthCheck } from "@/lib/agent/sandbox";
 import { createHostWorkspace } from "@/lib/agent/workspace";
+import { toClientSession } from "@/lib/agent/session-view";
 
 const createSchema = z.object({
   chatId: z.string().min(1).max(100),
@@ -105,11 +106,11 @@ export async function POST(request: Request) {
           completedAt: null,
         },
       });
-      return NextResponse.json({ session: reactivated }, { status: 200 });
+      return NextResponse.json({ session: toClientSession(reactivated) }, { status: 200 });
     }
 
     if (existing && !["completed", "error"].includes(existing.status)) {
-      return NextResponse.json({ session: existing }, { status: 200 });
+      return NextResponse.json({ session: toClientSession(existing) }, { status: 200 });
     }
 
     if (existing) {
@@ -146,7 +147,7 @@ export async function POST(request: Request) {
       });
     }
 
-    return NextResponse.json({ session: updated }, { status: 201 });
+    return NextResponse.json({ session: toClientSession(updated) }, { status: 201 });
   } catch (error) {
     console.error("[Agent Session Create Error]", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
