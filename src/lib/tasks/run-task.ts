@@ -11,7 +11,8 @@ import {
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
-import { generateChatTitle } from "@/lib/providers";
+import { endLiveRun } from "@/lib/agent/live-state";
+import { generateChatTitle, isPlaceholderChatTitle } from "@/lib/providers";
 
 import type { TaskSource } from "./types";
 
@@ -192,11 +193,15 @@ export async function runTask(taskId: string): Promise<void> {
         userMessage: prompt,
         assistantMessage: completion.content,
         model: effectiveTaskTitleModel(),
+        fallbackModel: task.model ?? getAppSettings().models.default,
       })
         .then((title) =>
           prisma.chat.update({
             where: { id: session.chatId },
-            data: title ? { encryptedTitle: encryptString(title, userKey) } : {},
+            data:
+              title && !isPlaceholderChatTitle(title)
+                ? { encryptedTitle: encryptString(title, userKey) }
+                : {},
           }),
         )
         .catch(() => undefined);
@@ -251,6 +256,7 @@ export async function runTask(taskId: string): Promise<void> {
     if (!aborted) console.error("[Task Run Error]", error);
   } finally {
     agentSignals.delete(session.id);
+    endLiveRun(session.id);
   }
 }
 

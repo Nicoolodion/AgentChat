@@ -28,13 +28,14 @@ import { buildDefaultSystemPrompt } from "@/lib/prompts";
 import { buildCharacterInstructions } from "@/lib/agent/character-prompt";
 import { buildCharacterPromptSection } from "@/lib/character/card";
 import { loadSelectedCharacter } from "@/lib/character/store";
-import { streamCompletionWithCallbacks, generateChatTitle, resolveModelContextLength, describeCompletionError, isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
+import { streamCompletionWithCallbacks, generateChatTitle, isPlaceholderChatTitle, resolveModelContextLength, describeCompletionError, isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 import { prisma } from "@/lib/prisma";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { toClientSession } from "@/lib/agent/session-view";
 import { sandboxCreateWorkspace, sandboxFileWrite } from "@/lib/agent/sandbox";
 import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
+import { endLiveRun } from "@/lib/agent/live-state";
 
 const schema = z.object({
   content: z.string().min(1).max(20_000),
@@ -74,6 +75,28 @@ function sendSseEvent(controller: ReadableStreamDefaultController, event: string
   } else {
     try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
   }
+}
+
+const TITLE_TIMEOUT_MS = 20_000;
+
+/**
+ * Generate a title without ever holding the response open indefinitely. Title
+ * generation is best-effort: a slow/unreachable title model must not delay the
+ * done event or keep the SSE connection alive forever.
+ */
+async function generateTitleWithTimeout(input: {
+  userMessage: string;
+  assistantMessage: string;
+  fallbackModel?: string;
+}): Promise<string | undefined> {
+  return Promise.race([
+    generateChatTitle(input).catch(() => undefined),
+    new Promise<undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), TITLE_TIMEOUT_MS);
+      // Do not keep the process alive just for the timeout.
+      (timer as { unref?: () => void }).unref?.();
+    }),
+  ]);
 }
 
 export async function POST(
@@ -359,27 +382,19 @@ export async function POST(
           return;
         }
 
-        const shouldSetTitle = priorConversation.length <= 1;
-        let generatedTitle: string | undefined;
+        // First exchange only (the user message was appended above, so the
+        // first exchange has a single user turn). Never overwrite a chat the
+        // user already renamed.
+        const userTurns = priorConversation.filter((m) => m.role === "user").length;
+        const shouldSetTitle = userTurns <= 1;
 
-        if (shouldSetTitle) {
-          generatedTitle = await generateChatTitle({
-            userMessage: parsed.data.content,
-            assistantMessage: completion.content,
-          }).catch(() => undefined);
-
-          void updateChatSettingsForUser({
-            userId: auth.userId,
-            chatId: chat.id,
-            userKey: auth.userKey,
-            title: generatedTitle ?? "New chat",
-          }).catch(() => {});
-        }
-
+        // Send `done` before title generation so the stream finishes promptly.
+        // The title arrives as a separate `title` event (and is persisted) —
+        // otherwise a slow title model kept the message in the streaming state
+        // long after the answer was complete.
         sendSseEvent(controller, "done", {
           userMessage,
           assistantMessage,
-          title: generatedTitle,
           meta: {
             selectedModel: effectiveModel,
             webSearchEnabled: chat.webSearchEnabled,
@@ -397,6 +412,23 @@ export async function POST(
             zdrFallback: completion.zdrFallback,
           },
         });
+
+        if (shouldSetTitle) {
+          const generatedTitle = await generateTitleWithTimeout({
+            userMessage: parsed.data.content,
+            assistantMessage: completion.content,
+            fallbackModel: effectiveModel,
+          });
+          if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
+            await updateChatSettingsForUser({
+              userId: auth.userId,
+              chatId: chat.id,
+              userKey: auth.userKey,
+              title: generatedTitle,
+            }).catch(() => {});
+            sendSseEvent(controller, "title", { title: generatedTitle });
+          }
+        }
 
         controller.close();
       },
@@ -547,6 +579,9 @@ async function handleAgentMessage(input: {
       userKey: auth.userKey,
       maxMessages: 30,
     });
+    // Fetched before the new user message is persisted, so an empty user
+    // history means this is the first exchange and the chat needs a title.
+    const isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
 
     // Persist user message (with attachment refs so the UI can render them)
     const userMessage = await appendMessageToChat({
@@ -745,6 +780,26 @@ async function handleAgentMessage(input: {
           userMessage,
         });
 
+        // Title generation runs after `done` so the answer finishes immediately.
+        // It used to be skipped entirely for agent runs, leaving every agent
+        // chat as "New chat".
+        if (isFirstExchange) {
+          const generatedTitle = await generateTitleWithTimeout({
+            userMessage: content,
+            assistantMessage: completionResult.content,
+            fallbackModel: chat.model,
+          });
+          if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
+            await updateChatSettingsForUser({
+              userId: auth.userId,
+              chatId: chat.id,
+              userKey: auth.userKey,
+              title: generatedTitle,
+            }).catch(() => {});
+            sendSseEvent(controller, "title", { title: generatedTitle });
+          }
+        }
+
         controller.close();
       } catch (error) {
         // Surface the artifacts that were produced before the failure/stop so
@@ -795,11 +850,32 @@ async function handleAgentMessage(input: {
             meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
           });
         }
+        // A stopped/failed first run should still get a real title instead of
+        // staying "New chat" forever. Best-effort, after `done`.
+        if (isFirstExchange) {
+          const generatedTitle = await generateTitleWithTimeout({
+            userMessage: content,
+            assistantMessage: completionResult?.content ?? "",
+            fallbackModel: chat.model,
+          });
+          if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
+            await updateChatSettingsForUser({
+              userId: auth.userId,
+              chatId: chat.id,
+              userKey: auth.userKey,
+              title: generatedTitle,
+            }).catch(() => {});
+            sendSseEvent(controller, "title", { title: generatedTitle });
+          }
+        }
         controller.close();
       } finally {
         activeAgents.delete(sessionId);
         agentSignals.delete(sessionId);
         agentLaunchLock.delete(chatId);
+        // Backstop for paths that update the session row directly (abort /
+        // execution error) instead of going through updateSessionStatus.
+        endLiveRun(sessionId);
       }
     },
     });

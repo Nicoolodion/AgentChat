@@ -13,6 +13,7 @@ import { createHostWorkspace } from "@/lib/agent/workspace";
 import { sandboxFileWrite } from "@/lib/agent/sandbox";
 import { toClientSession } from "@/lib/agent/session-view";
 import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
+import { endLiveRun } from "@/lib/agent/live-state";
 
 const executeSchema = z.object({
   message: z.string().min(1).max(20_000),
@@ -328,6 +329,7 @@ export async function POST(
         } finally {
           activeAgents.delete(sessionId);
           agentSignals.delete(sessionId);
+          endLiveRun(sessionId);
         }
       },
     });

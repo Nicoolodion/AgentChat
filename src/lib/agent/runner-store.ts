@@ -2,6 +2,8 @@
  * Shared registry to track active agent execution runs so they can be stopped.
  */
 
+import { endLiveRun } from "./live-state";
+
 export const agentSignals = new Map<string, AbortController>();
 export const activeAgents = agentSignals;
 
@@ -111,6 +113,7 @@ export async function resetStuckSessions(): Promise<number> {
   for (const id of ids) {
     agentSignals.delete(id);
     agentGracefulStops.delete(id);
+    endLiveRun(id);
   }
   await prisma.agentToolCall.updateMany({
     where: {

@@ -1171,14 +1171,29 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   const agent = useAgent(activeChat?.id);
 
+  // Latest active chat id, read from async callbacks (title events, refreshes)
+  // that may have been created before a transient chat adopted its real id.
+  const activeChatIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeChatIdRef.current = activeChat?.id ?? null;
+  }, [activeChat?.id]);
+  // A first message creates the chat row synchronously, but we only swap the
+  // in-memory active chat to its real id once the server has started the run
+  // (first SSE event). Switching earlier lets the agent hook's chat-restore
+  // effect race the request and briefly reset the locked mode.
+  const pendingChatAdoptionRef = useRef<{ id: string; agentModeLocked: boolean } | null>(null);
+
   // Stream hook
   const stream = useChatStream({
     chat: activeChat ?? { id: "", messages: [] } as unknown as ChatDetail,
     agentEnabled: agent.isAgentMode,
     onTitleUpdate: (title) => {
-      setActiveChat((c) => (c ? { ...c, title } : c));
+      const chatId = activeChatIdRef.current;
+      setActiveChat((c) => (c && c.id === chatId ? { ...c, title } : c));
       setChats((prev) =>
-        prev.map((c) => (activeChat && c.id === activeChat.id ? { ...c, title, updatedAt: new Date().toISOString() } : c)),
+        prev.map((c) =>
+          c.id === chatId ? { ...c, title, updatedAt: new Date().toISOString() } : c,
+        ),
       );
     },
     onChatsRefresh: async () => {
@@ -1190,6 +1205,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       setChatsNextCursor(page.nextCursor ?? null);
     },
     onSseEvent: (event, data) => {
+      // The first event proves the server has persisted the user message and
+      // locked the run mode, so it is safe to switch the active chat id now.
+      adoptPendingChat();
       // Forward every agent-relevant event to the sidebar terminal so the
       // operator sees tool calls appear the moment they happen. Character
       // bookkeeping below must run even if `agent.isAgentMode` briefly lags.
@@ -1227,6 +1245,22 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       setPendingAttachments((current) => (current.length > 0 ? current : attachments));
     },
   });
+
+  // Swap a freshly-created chat into the active slot. Called from the first
+  // SSE event of the first message (and as a post-send fallback). Marking the
+  // id as synced first keeps useChatStream's chat-switch effect from wiping the
+  // optimistic messages/bubbles that are currently streaming.
+  function adoptPendingChat() {
+    const pending = pendingChatAdoptionRef.current;
+    if (!pending) return;
+    pendingChatAdoptionRef.current = null;
+    stream.adoptChatId(pending.id);
+    setActiveChat((c) =>
+      c && c.id === NEW_CHAT_ID
+        ? { ...c, id: pending.id, agentModeLocked: pending.agentModeLocked }
+        : c,
+    );
+  }
 
   // ── URL helpers ────────────────────────────────────────────────────────
   // Chat switches stay in-memory (instant) while the address bar is kept in
@@ -1931,13 +1965,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   // ── Send message ─────────────────────────────────────────────────────────
   async function sendMessage() {
-    if (!activeChat || stream.sending) return;
+    if (
+      !activeChat ||
+      stream.sending ||
+      (agent.isAgentMode && (agent.stopping || agent.isExecuting))
+    ) {
+      return;
+    }
     if (!messageInput.trim() && !pendingAttachments.length) return;
 
     const atts = [...pendingAttachments];
     const text = messageInput;
     setMessageInput("");
     setPendingAttachments([]);
+    // A new send starts a fresh run; clear any leftover stop-pending flag.
+    agent.clearStopping();
 
     const effort = reasoningEffort === "none" ? undefined : reasoningEffort;
 
@@ -1957,6 +1999,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           customAgentId: activeChat.customAgentId ?? null,
         });
 
+        // Point the address bar and sidebar at the persisted chat immediately.
+        // The in-memory active id is adopted on the first stream event (see
+        // adoptPendingChat) so useAgent's chat-restore effect cannot race the
+        // first request's mode lock.
+        pendingChatAdoptionRef.current = { id: created.id, agentModeLocked: usingAgent };
+        pushChatUrl(created.id, { replace: true });
+        setChats((prev) => mergeChats(prev, [created]));
+
         // For agent runs, materialize the agent session up front so the
         // sidebar (which needs a session id) is live during the first run.
         if (usingAgent) {
@@ -1967,7 +2017,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               body: JSON.stringify({ chatId: created.id }),
             });
             const data = (await res.json().catch(() => ({}))) as { session?: { id: string; status: string } };
-            if (data.session) void agent.loadSession(data.session.id);
+            // Wait for the session to land in agent state so Stop can target it
+            // immediately, even before the stream's `session` event arrives.
+            if (data.session) await agent.loadSession(data.session.id);
           } catch {
             // The message endpoint will upsert a session as a fallback.
           }
@@ -1983,21 +2035,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             : undefined,
         });
 
-        // Adopt the real id so the resync effect does not wipe the just-streamed
-        // messages, then mirror the URL and refresh the sidebar so the chat (now
-        // with a message) appears.
-        stream.adoptChatId(created.id);
-        setActiveChat((c) =>
-          c
-            ? {
-                ...c,
-                id: created.id,
-                agentModeLocked: usingAgent ? true : c.agentModeLocked,
-                webSearchEnabled: false,
-              }
-            : c,
-        );
-        pushChatUrl(created.id, { replace: true });
+        // Fallback for a stream that produced no event at all (e.g. an
+        // immediate network failure): still leave the real chat active.
+        adoptPendingChat();
         await reloadChats();
       } catch (err) {
         // Restore the composer contents so the user can retry.
@@ -2026,6 +2066,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     const target = stream.messages[index];
     if (!target || target.role !== "assistant") return;
     if (activeChat.id === NEW_CHAT_ID) return;
+    agent.clearStopping();
     await stream.continueGeneration({
       messageId: target.id,
       characterPath: isCharacterMode
@@ -2038,6 +2079,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     if (!activeChat || stream.sending) return;
     const target = stream.messages[index];
     if (!target || target.role !== "assistant") return;
+    agent.clearStopping();
     let userIdx = -1;
     for (let i = index - 1; i >= 0; i--) {
       if (stream.messages[i]!.role === "user") {
@@ -2194,6 +2236,11 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const showCharacterRail = isCharacterMode && !!agent.agentSession;
   const showRightRail = showAgentSidebar || showCharacterRail;
   const rightRailOpen = isCharacterMode ? true : agent.sidebarOpen;
+  // One source of truth for the composer's primary action. Includes the
+  // pending-stop state so the button can never flip back to "Run Agent" while
+  // the server is settling a stop request.
+  const runInProgress = stream.sending || (agent.isAgentMode && (agent.isExecuting || agent.stopping));
+  const canSubmit = messageInput.trim().length > 0 || pendingAttachments.length > 0;
 
   if (loading) {
     return (
@@ -3059,52 +3106,78 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
+                    type="button"
                     onClick={() => {
-                      if (agent.isAgentMode && (stream.sending || agent.isExecuting)) {
-                        stream.cancel();
-                        void agent.stopAgent();
-                      } else if (stream.sending) {
-                        stream.cancel();
-                      } else {
-                        void sendMessage();
+                      if (runInProgress) {
+                        if (agent.isAgentMode) {
+                          // Keep the SSE connection open so the server's
+                          // terminal event settles the timeline and button
+                          // state; aborting the client fetch here was what
+                          // made Stop feel glitchy. A safety timer releases a
+                          // hung connection if the server never settles.
+                          const stopSessionId =
+                            stream.getActiveSessionId() ?? agent.agentSession?.id ?? undefined;
+                          void agent.stopAgent(undefined, stopSessionId);
+                          if (stopSessionId) {
+                            window.setTimeout(() => {
+                              if (stream.getActiveSessionId() === stopSessionId) stream.cancel();
+                            }, 12_000);
+                          }
+                        } else {
+                          stream.cancel();
+                        }
+                        return;
                       }
+                      void sendMessage();
                     }}
-                    disabled={!stream.sending && !messageInput.trim() && !pendingAttachments.length}
-                    className="pressable inline-flex h-8 items-center gap-1.5 border border-accent bg-accent px-3 font-mono text-[11px] font-semibold uppercase tracking-wide text-[#04121a] hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-accent"
-                  >
-                    {stream.sending || agent.isExecuting ? (
-                      agent.isAgentMode ? (
-                        <>
-                      <Square className="mt-px h-3 w-3 fill-current" />
-                      Run Agent
-                    </>
-                  ) : (
-                    <>
-                      <Square className="mt-px h-3 w-3 fill-current" />
-                          Stop
-                        </>
-                      )
-                    ) : agent.isAgentMode ? (
-                      <Bot className="mt-px h-3.5 w-3.5" />
-                    ) : (
-                      <CornerDownLeft className="mt-px h-3.5 w-3.5" />
+                    disabled={agent.stopping || (!runInProgress && !canSubmit)}
+                    aria-label={
+                      agent.stopping
+                        ? "Stopping"
+                        : runInProgress
+                          ? "Stop"
+                          : agent.isAgentMode
+                            ? "Run Agent"
+                            : "Send"
+                    }
+                    title={
+                      agent.stopping
+                        ? "Stopping the agent…"
+                        : runInProgress
+                          ? "Stop"
+                          : agent.isAgentMode
+                            ? "Run Agent"
+                            : "Send"
+                    }
+                    className={cn(
+                      "pressable inline-flex h-8 items-center gap-1.5 border px-3 font-mono text-[11px] font-semibold uppercase tracking-wide transition disabled:cursor-not-allowed disabled:opacity-50",
+                      runInProgress
+                        ? "border-danger/60 bg-danger/15 text-danger hover:bg-danger/25"
+                        : "border-accent bg-accent text-[#04121a] hover:bg-accent/90",
                     )}
-                    {!(stream.sending || agent.isExecuting) && (agent.isAgentMode ? "Run Agent" : "Send")}
+                  >
+                    {agent.stopping ? (
+                      <>
+                        <Loader2 className="mt-px h-3.5 w-3.5 animate-spin" />
+                        Stopping…
+                      </>
+                    ) : runInProgress ? (
+                      <>
+                        <Square className="mt-px h-3 w-3 fill-current" />
+                        Stop
+                      </>
+                    ) : agent.isAgentMode ? (
+                      <>
+                        <Bot className="mt-px h-3.5 w-3.5" />
+                        Run Agent
+                      </>
+                    ) : (
+                      <>
+                        <CornerDownLeft className="mt-px h-3.5 w-3.5" />
+                        Send
+                      </>
+                    )}
                   </button>
-                  {agent.isAgentMode && agent.isExecuting && (
-                    <button
-                      onClick={() => {
-                        stream.cancel();
-                        void agent.stopAgent(true);
-                      }}
-                      className="pressable inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 font-mono text-[11px] text-slate-400 transition hover:border-line-strong hover:text-slate-200"
-                      title="Finish the current tool, then stop"
-                      aria-label="Stop after current tool"
-                    >
-                      <Square className="mt-px h-3 w-3 fill-current" />
-                      <span className="hidden sm:inline">Stop after tool</span>
-                    </button>
-                  )}
                 </div>
               </div>
             </div>
@@ -3114,13 +3187,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 <span className="min-w-0 flex-1 font-mono text-xs text-danger">{stream.error}</span>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    agent.clearStopping();
                     stream.retry({
                       characterPath: isCharacterMode
                         ? characterSheet.selectedPath ?? undefined
                         : undefined,
-                    })
-                  }
+                    });
+                  }}
                   className="shrink-0 border border-danger/40 bg-danger/10 px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-danger transition hover:bg-danger/20"
                 >
                   Retry

@@ -475,72 +475,112 @@ export async function streamCompletionWithCallbacks(
 const TITLE_SYSTEM_PROMPT =
   "You are a title generator. Given a user's first message and the AI's response, generate a concise descriptive title for this chat. Output ONLY the title - no quotes, no explanation, no extra text. Keep it to 6 words or fewer. Use title case.";
 
-function countWords(str: string): number {
-  return str
+const PLACEHOLDER_TITLES = new Set(["new chat", "untitled", "untitled chat", "chat"]);
+
+/** True when a title is a generated placeholder rather than a real title. */
+export function isPlaceholderChatTitle(title: string | undefined | null): boolean {
+  if (typeof title !== "string") return true;
+  return PLACEHOLDER_TITLES.has(title.trim().toLowerCase());
+}
+
+/**
+ * Normalize a raw model title. Models frequently wrap titles in quotes,
+ * emit a "Title:" prefix, add markdown, or return a whole sentence — all of
+ * which previously failed validation and fell back to "New chat".
+ * Returns "" when nothing usable remains.
+ */
+export function sanitizeGeneratedTitle(raw: string): string {
+  if (typeof raw !== "string") return "";
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return "";
+
+  let title = firstLine
+    // markdown heading / list markers first, so "### Title: …" also matches
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    // "Title: ..." / "Chat title - ..." prefixes
+    .replace(/^(?:chat\s+)?title\s*[:=-]\s*/i, "")
+    // wrapping quotes/backticks/emphasis
+    .replace(/^["'`“”‘’*_]+/, "")
+    .replace(/["'`“”‘’*_]+$/, "")
+    .replace(/\s+/g, " ")
     .trim()
-    .split(/\s+/)
-    .filter((w) => w.length > 0).length;
+    // trailing sentence punctuation
+    .replace(/[.,;:!?]+$/, "")
+    .trim();
+
+  if (!title || isPlaceholderChatTitle(title)) return "";
+  const words = title.split(" ").filter(Boolean);
+  if (words.length > 12) title = words.slice(0, 12).join(" ");
+  if (title.length > 80) title = title.slice(0, 80).trim();
+  return title.length >= 2 ? title : "";
 }
 
 export async function generateChatTitle({
   userMessage,
   assistantMessage,
   model,
+  fallbackModel,
 }: {
   userMessage: string;
   assistantMessage: string;
   /** Optional model override (e.g. TASK_TITLE_MODEL); defaults to TITLE_MODEL. */
   model?: string;
+  /**
+   * Model to try when the configured title model is unavailable, inactive, or
+   * returns nothing. Pass the chat's own model so title generation works even
+   * when TITLE_MODEL was never configured for the providers in use.
+   */
+  fallbackModel?: string;
 }): Promise<string> {
   await reloadProviders();
   await reloadAppSettings();
-  const titleModel = normalizeDefaultModel(model || getAppSettings().models.title);
-  const route = resolveProviderForModel(titleModel);
-  if (!route || !route.provider.active) {
-    return "New chat";
+
+  const candidates: string[] = [];
+  for (const candidate of [model || getAppSettings().models.title, fallbackModel]) {
+    const normalized = normalizeDefaultModel(candidate ?? "");
+    if (normalized && !candidates.includes(normalized)) candidates.push(normalized);
   }
 
-  const apiModel = route.apiModelId;
-  const wireFormat = await resolveWireFormatForModel(titleModel);
+  for (const titleModel of candidates) {
+    const route = resolveProviderForModel(titleModel);
+    if (!route || !route.provider.active) continue;
 
-  const maxAttempts = 3;
-  let lastResult = "";
+    const apiModel = route.apiModelId;
+    const wireFormat = await resolveWireFormatForModel(titleModel);
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      const { result: response } = await createWithZdrFallback(
-        route.provider,
-        (client) =>
-          client.chat.completions.create({
-            model: apiModel,
-            messages: [
-              { role: "system", content: TITLE_SYSTEM_PROMPT },
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { result: response } = await createWithZdrFallback(
+          route.provider,
+          (client) =>
+            client.chat.completions.create(
               {
-                role: "user",
-                content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
+                model: apiModel,
+                messages: [
+                  { role: "system", content: TITLE_SYSTEM_PROMPT },
+                  {
+                    role: "user",
+                    content: `User: ${userMessage.replace(/\n/g, " ")}\nAI: ${assistantMessage.replace(/\n/g, " ").slice(0, 500)}`,
+                  },
+                ],
+                max_tokens: 60,
+                temperature: 0.3,
               },
-            ],
-            max_tokens: 60,
-            temperature: 0.3,
-          }),
-        { wireFormat },
-      );
+              { signal: AbortSignal.timeout(15_000) },
+            ),
+          { wireFormat },
+        );
 
-      const rawTitle =
-        response.choices?.[0]?.message?.content?.trim() ?? "";
-
-      if (countWords(rawTitle) >= 2 && countWords(rawTitle) <= 10) {
-        return rawTitle;
+        const title = sanitizeGeneratedTitle(response.choices?.[0]?.message?.content ?? "");
+        if (title) return title;
+      } catch {
+        // Try the next attempt, then the fallback model.
       }
-
-      lastResult = rawTitle;
-    } catch {
-      lastResult = "";
     }
-  }
-
-  if (lastResult && countWords(lastResult) >= 2 && countWords(lastResult) <= 14) {
-    return lastResult;
   }
 
   return "New chat";

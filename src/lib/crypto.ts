@@ -40,7 +40,22 @@ function decodePayload(cipherText: string): EncryptedPayload {
   } catch {
     throw new Error("Invalid encrypted payload format.");
   }
-  if (!parsed || typeof parsed.v !== "number" || parsed.v !== 1 || !parsed.data || !parsed.iv || !parsed.tag) {
+  // `data` is base64 ciphertext and MUST be an empty string for an empty
+  // plaintext (AES-GCM emits no ciphertext bytes for a zero-length message).
+  // Only require the field to be present and a string — a truthiness check
+  // would reject every empty value and make an otherwise valid envelope
+  // undecryptable, which is what bricked chats whose final assistant turn had
+  // no text (e.g. a run that only produced tool calls).
+  if (
+    !parsed
+    || typeof parsed.v !== "number"
+    || parsed.v !== 1
+    || typeof parsed.data !== "string"
+    || typeof parsed.iv !== "string"
+    || !parsed.iv
+    || typeof parsed.tag !== "string"
+    || !parsed.tag
+  ) {
     throw new Error("Invalid encrypted payload format.");
   }
 

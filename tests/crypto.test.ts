@@ -20,6 +20,24 @@ describe("crypto helpers", () => {
     expect(decrypted).toBe(plain);
   });
 
+  it("encrypts and decrypts an empty plaintext", () => {
+    const key = decodeKeyFromBase64(generateRandomKeyBase64(), "test-key");
+
+    const cipher = encryptString("", key);
+    const envelope = JSON.parse(Buffer.from(cipher, "base64").toString("utf8")) as {
+      v: number;
+      data: string;
+      iv: string;
+      tag: string;
+    };
+
+    // AES-GCM produces no ciphertext bytes for an empty message; the envelope
+    // is still valid and must decrypt back to "" rather than be rejected.
+    expect(envelope.v).toBe(1);
+    expect(envelope.data).toBe("");
+    expect(decryptString(cipher, key)).toBe("");
+  });
+
   it("fails to decrypt with the wrong key", () => {
     const keyA = decodeKeyFromBase64(generateRandomKeyBase64(), "test-key-a");
     const keyB = decodeKeyFromBase64(generateRandomKeyBase64(), "test-key-b");

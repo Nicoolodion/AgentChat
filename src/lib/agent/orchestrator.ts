@@ -29,6 +29,15 @@ import {
 import { prisma } from "@/lib/prisma";
 import { consumeGracefulStop } from "./runner-store";
 import {
+  appendLiveContent,
+  appendLiveReasoning,
+  beginLiveRun,
+  endLiveRun,
+  flushLiveSegments,
+  markLiveToolStarted,
+  truncateLiveContent,
+} from "./live-state";
+import {
   AgentArtifactKind,
   AgentSseEvent,
   AgentSessionStatus,
@@ -816,6 +825,9 @@ export async function runAgentExecution(input: {
 
   // Update session status
   await updateSessionStatus(sessionId, "thinking");
+  // Publish a live snapshot from the first token so a client that refreshes
+  // mid-run can rebuild the assistant turn (see live-state.ts).
+  beginLiveRun(sessionId);
   sendEvent({ type: "status", data: { status: "thinking", step: "Analyzing request and planning steps" } });
 
   // Restore persistent memory + working plan from the sandbox (survives
@@ -990,6 +1002,7 @@ export async function runAgentExecution(input: {
     }
     currentReasoningSeg = "";
     currentContentSeg = "";
+    flushLiveSegments(sessionId);
   };
 
   /** Assemble the real provider usage/energy metadata for the persisted
@@ -1042,6 +1055,7 @@ export async function runAgentExecution(input: {
       const notice = "\n\n[Stopped: agent run time budget exceeded.]";
       finalContent += notice;
       currentContentSeg += notice;
+      appendLiveContent(sessionId, notice);
       await updateSessionStatus(sessionId, "completed");
       sendEvent({ type: "status", data: { status: "completed", step: "Run time budget exceeded" } });
       break;
@@ -1087,11 +1101,13 @@ export async function runAgentExecution(input: {
       contentBuffer += text;
       finalContent += text;
       currentContentSeg += text;
+      appendLiveContent(sessionId, text);
       sendEvent({ type: "content", data: { text } });
     };
     const onReasoning = (text: string) => {
       finalReasoning += text;
       currentReasoningSeg += text;
+      appendLiveReasoning(sessionId, text);
       sendEvent({ type: "reasoning", data: { text } });
     };
     const thinker = new ThinkingSplitter(onContent, onReasoning);
@@ -1137,6 +1153,7 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      truncateLiveContent(sessionId, finalContentStartLen);
       // Emit a retry marker so the client can discard the partial content it
       // already rendered for this turn and resync to the truncated length.
       // Without this the client kept the rolled-back text on screen (desync).
@@ -1207,6 +1224,7 @@ export async function runAgentExecution(input: {
           if (!ttftEmitted) { ttftMs = Date.now() - runStartMs; ttftEmitted = true; }
           finalReasoning += reasoningDelta;
           currentReasoningSeg += reasoningDelta;
+          appendLiveReasoning(sessionId, reasoningDelta);
           sendEvent({ type: "reasoning", data: { text: reasoningDelta } });
         }
 
@@ -1261,6 +1279,7 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      truncateLiveContent(sessionId, finalContentStartLen);
       // Emit a retry marker so the client can discard the partial content it
       // already rendered for this turn and resync to the truncated length.
       // Without this the client kept the rolled-back text on screen (desync).
@@ -1285,6 +1304,7 @@ export async function runAgentExecution(input: {
       const notice = `\n\n[Stopped: token budget exceeded (${usageTotalTokens} > ${tokenBudget}).]`;
       finalContent += notice;
       currentContentSeg += notice;
+      appendLiveContent(sessionId, notice);
       await updateSessionStatus(sessionId, "completed");
       sendEvent({ type: "status", data: { status: "completed", step: "Token budget exceeded" } });
       sendEvent({ type: "budget_exceeded", data: { used: usageTotalTokens, budget: tokenBudget } });
@@ -1317,6 +1337,7 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       currentContentSeg = "";
       contentBuffer = "";
+      truncateLiveContent(sessionId, finalContentStartLen);
       sendEvent({ type: "retry_marker", data: { reason: "malformed tool-call arguments", contentTruncatedTo: finalContentStartLen } });
       continue;
     }
@@ -1414,6 +1435,7 @@ export async function runAgentExecution(input: {
         },
       });
       startedToolCount++;
+      markLiveToolStarted(sessionId);
 
       const startMs = Date.now();
       let result: { ok: boolean; result?: unknown; error?: string };
@@ -1575,6 +1597,7 @@ export async function runAgentExecution(input: {
       const notice = "\n\n[Stopped after current tool as requested.]";
       finalContent += notice;
       currentContentSeg += notice;
+      appendLiveContent(sessionId, notice);
       await updateSessionStatus(sessionId, "completed");
       sendEvent({ type: "status", data: { status: "completed", step: "Stopped after current tool" } });
       break;
@@ -1601,6 +1624,7 @@ export async function runAgentExecution(input: {
       const notice = "\n\n[Reached maximum number of tool calls for this session.]";
       finalContent += notice;
       currentContentSeg += notice;
+      appendLiveContent(sessionId, notice);
       break;
     }
 
@@ -1609,6 +1633,7 @@ export async function runAgentExecution(input: {
       const notice = "\n\n[Stopped: agent run time budget exceeded.]";
       finalContent += notice;
       currentContentSeg += notice;
+      appendLiveContent(sessionId, notice);
       await updateSessionStatus(sessionId, "completed");
       sendEvent({ type: "status", data: { status: "completed", step: "Run time budget exceeded" } });
       break;
@@ -1627,6 +1652,7 @@ export async function runAgentExecution(input: {
     const notice = "\n\n[Session stopped by user.]";
     finalContent += notice;
     currentContentSeg += notice;
+    appendLiveContent(sessionId, notice);
   } else {
     // Final plan sync + deadline cleanup.
     try {
@@ -3979,6 +4005,11 @@ async function updateSessionStatus(sessionId: string, status: AgentSessionStatus
   } catch {
     // Status updates are best-effort: a transient DB error (e.g. SQLite
     // momentarily locked) must not propagate and kill the in-flight run.
+  }
+  // Terminal status = the final assistant message is about to be (or already
+  // was) persisted, so the live snapshot is no longer needed.
+  if (status === "idle" || status === "completed" || status === "error") {
+    endLiveRun(sessionId);
   }
 }
 

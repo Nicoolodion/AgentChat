@@ -37,6 +37,8 @@ export type AgentUIState = {
   terminalEntries: TerminalEntry[];
   artifacts: AgentArtifact[];
   isExecuting: boolean;
+  /** A stop was requested and we are waiting for the server to settle. */
+  stopping: boolean;
   currentStep: { number: number; total: number; description: string } | null;
   plan: { content: string; step: string } | null;
   error: string | null;
@@ -53,12 +55,14 @@ export function useAgent(chatId: string | undefined) {
     terminalEntries: [],
     artifacts: [],
     isExecuting: false,
+    stopping: false,
     currentStep: null,
     plan: null,
     error: null,
   });
 
   const restoringRef = useRef(false);
+  const stopTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const toggleAgentMode = useCallback(async () => {
     if (!chatId) return;
@@ -217,20 +221,32 @@ export function useAgent(chatId: string | undefined) {
           }
 
           const session = data.session;
+          const live = ["thinking", "executing"].includes(session.status);
+          if (!live && stopTimeoutRef.current) {
+            clearTimeout(stopTimeoutRef.current);
+            stopTimeoutRef.current = null;
+          }
 
-          setState((s) => ({
-            ...s,
-            isExecuting: ["thinking", "executing"].includes(session.status),
-            currentStep: ["thinking", "executing"].includes(session.status) ? s.currentStep : null,
-            // Refresh the working-plan snapshot so the Plan panel keeps
-            // updating live while the run is active (the poll is the only
-            // live source after a refresh/re-attach — the /stream route
-            // replays tool calls but never re-emits plan_update).
-            plan:
-              typeof session.planSnapshot === "string" && session.planSnapshot.length > 0
-                ? { content: session.planSnapshot, step: session.lastStep ?? "" }
-                : s.plan,
-          }));
+          setState((s) => {
+            // While a stop is pending, do not let a poll of the still-live
+            // session resurrect the Stop button. Only a terminal status (or
+            // the safety timeout) clears `stopping`.
+            const stillStopping = s.stopping && live;
+            return {
+              ...s,
+              isExecuting: stillStopping ? false : live,
+              stopping: live ? s.stopping : false,
+              currentStep: live && !stillStopping ? s.currentStep : null,
+              // Refresh the working-plan snapshot so the Plan panel keeps
+              // updating live while the run is active (the poll is the only
+              // live source after a refresh/re-attach — the /stream route
+              // replays tool calls but never re-emits plan_update).
+              plan:
+                typeof session.planSnapshot === "string" && session.planSnapshot.length > 0
+                  ? { content: session.planSnapshot, step: session.lastStep ?? "" }
+                  : s.plan,
+            };
+          });
         } catch {
           // ignore poll errors
         }
@@ -239,22 +255,51 @@ export function useAgent(chatId: string | undefined) {
     [stopPolling, setArtifacts]
   );
 
-  const stopAgent = useCallback(async (graceful?: boolean) => {
-    if (!state.agentSession) return;
-    try {
-      const res = await fetch(`/api/agent/sessions/${state.agentSession.id}/stop`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
-        body: graceful ? JSON.stringify({ graceful: true }) : undefined,
-      });
-      if (!res.ok) console.warn("[Agent Stop] failed", res.status);
-    } catch {}
-    // For a graceful stop the run continues until the current tool finishes;
-    // keep isExecuting true so the UI reflects that.
-    if (!graceful) {
-      setState((s) => ({ ...s, isExecuting: false, currentStep: null }));
+  // Clear a pending stop flag (e.g. when starting a new run, or on chat switch).
+  const clearStopping = useCallback(() => {
+    if (stopTimeoutRef.current) {
+      clearTimeout(stopTimeoutRef.current);
+      stopTimeoutRef.current = null;
     }
-  }, [state.agentSession]);
+    setState((s) => (s.stopping ? { ...s, stopping: false } : s));
+  }, []);
+
+  const stopAgent = useCallback(
+    async (graceful?: boolean, sessionIdOverride?: string) => {
+      const sessionId = sessionIdOverride ?? state.agentSession?.id;
+      if (!sessionId) return;
+
+      if (!graceful) {
+        // Flip the UI immediately so the button cannot stay in "Run Agent"
+        // while the abort round-trip is in flight, then hold a "Stopping…"
+        // state until the server reports a terminal session status. A safety
+        // timeout releases it if the session row never settles.
+        if (stopTimeoutRef.current) clearTimeout(stopTimeoutRef.current);
+        setState((s) => ({ ...s, stopping: true, isExecuting: false, currentStep: null }));
+        stopTimeoutRef.current = setTimeout(() => {
+          stopTimeoutRef.current = null;
+          setState((s) => (s.stopping ? { ...s, stopping: false } : s));
+        }, 20_000);
+      }
+
+      try {
+        const res = await fetch(`/api/agent/sessions/${sessionId}/stop`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+          body: graceful ? JSON.stringify({ graceful: true }) : undefined,
+        });
+        if (!res.ok) {
+          console.warn("[Agent Stop] failed", res.status);
+          if (!graceful) clearStopping();
+        }
+      } catch {
+        if (!graceful) clearStopping();
+      }
+      // For a graceful stop the run continues until the current tool finishes;
+      // keep isExecuting true so the UI reflects that.
+    },
+    [state.agentSession, clearStopping],
+  );
 
   const loadSession = useCallback(async (sessionId: string) => {
     try {
@@ -318,7 +363,8 @@ export function useAgent(chatId: string | undefined) {
         agentSession: data.session,
         artifacts: data.artifacts,
         terminalEntries: entries,
-        isExecuting: isRunning ? true : s.isExecuting,
+        isExecuting: Boolean(isRunning),
+        stopping: isRunning ? s.stopping : false,
         plan:
           typeof data.session.planSnapshot === "string" && data.session.planSnapshot.length > 0
             ? { content: data.session.planSnapshot, step: data.session.lastStep ?? "" }
@@ -469,6 +515,7 @@ export function useAgent(chatId: string | undefined) {
         sidebarOpen: false,
         isInitializing: false,
         isExecuting: false,
+        stopping: false,
         currentStep: null,
         agentSession: null,
         terminalEntries: [],
@@ -594,6 +641,7 @@ export function useAgent(chatId: string | undefined) {
     loadSession,
     syncChatMode,
     stopAgent,
+    clearStopping,
     processSseEvent: (eventType: string, data: Record<string, unknown>) => handleSseEvent(eventType, data, setState),
   };
 }
@@ -618,17 +666,23 @@ function handleSseEvent(
       const status = String((data as { status?: string }).status ?? "");
       const step = String((data as { step?: string }).step ?? "");
       const active = ["thinking", "executing"].includes(status);
-      setState((s) => ({
-        ...s,
-        isExecuting: active,
-        // Terminal statuses (completed/error/idle) end the run — drop the
-        // stale progress-bar step so it can't linger after completion.
-        currentStep: active ? s.currentStep : null,
-        terminalEntries: appendCapped(
-          s.terminalEntries,
-          { type: "status", message: step || status, timestamp: now }
-        ),
-      }));
+      setState((s) => {
+        // A status event from the still-live server run must not resurrect the
+        // Stop button after the user requested a stop.
+        const stillStopping = s.stopping && active;
+        return {
+          ...s,
+          isExecuting: stillStopping ? false : active,
+          stopping: active ? s.stopping : false,
+          // Terminal statuses (completed/error/idle) end the run — drop the
+          // stale progress-bar step so it can't linger after completion.
+          currentStep: active && !stillStopping ? s.currentStep : null,
+          terminalEntries: appendCapped(
+            s.terminalEntries,
+            { type: "status", message: step || status, timestamp: now }
+          ),
+        };
+      });
       break;
     }
     case "tool_start": {
@@ -750,6 +804,7 @@ function handleSseEvent(
       setState((s) => ({
         ...s,
         isExecuting: false,
+        stopping: false,
         currentStep: null,
         terminalEntries: appendCapped(s.terminalEntries, { type: "error", message: msg, timestamp: now }),
       }));
@@ -759,6 +814,7 @@ function handleSseEvent(
       setState((s) => ({
         ...s,
         isExecuting: false,
+        stopping: false,
         currentStep: null,
         error: String((data as { message?: string }).message ?? "Unknown error"),
       }));
@@ -772,6 +828,7 @@ function handleSseEvent(
       setState((s) => ({
         ...s,
         isExecuting: false,
+        stopping: false,
         currentStep: null,
         // The terminal `done` event carries the authoritative artifacts list
         // (and the final session row), so replace — not append — to avoid

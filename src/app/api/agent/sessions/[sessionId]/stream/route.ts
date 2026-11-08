@@ -14,6 +14,7 @@ import { resolveAuthContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { safeParseArgs } from "@/lib/agent/parse-args";
 import { toClientSession } from "@/lib/agent/session-view";
+import { getLiveSnapshot, subscribeLiveRun } from "@/lib/agent/live-state";
 
 const querySchema = z.object({
   fromCreatedAt: z.string().datetime().optional(),
@@ -97,11 +98,29 @@ export async function GET(
 
       // Declared before safeClose so every close path clears it.
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+      let liveFlushTimer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribeLive: (() => void) | undefined;
+      let lastLiveVersion = -1;
+
+      // Push the in-progress assistant turn (content + reasoning + ordered
+      // segments) so a client that just refreshed does not see only tool calls
+      // until the run finishes. Snapshots are coalesced on the orchestrator's
+      // change notifications to at most ~6/sec.
+      const pushLiveState = () => {
+        if (closed) return;
+        const snapshot = getLiveSnapshot(sessionId);
+        if (!snapshot || snapshot.version === lastLiveVersion) return;
+        lastLiveVersion = snapshot.version;
+        sse(controller, "live_state", { state: snapshot });
+      };
 
       const safeClose = () => {
         if (closed) return;
         closed = true;
         if (heartbeatTimer) clearInterval(heartbeatTimer);
+        if (liveFlushTimer) clearTimeout(liveFlushTimer);
+        unsubscribeLive?.();
+        unsubscribeLive = undefined;
         try { controller.close(); } catch {}
       };
 
@@ -213,6 +232,14 @@ export async function GET(
         // carries its tool calls — replaying here would duplicate them.
         if (isLive) {
           emitTransitions(toolCalls, true);
+          pushLiveState();
+          unsubscribeLive = subscribeLiveRun(sessionId, () => {
+            if (closed || liveFlushTimer) return;
+            liveFlushTimer = setTimeout(() => {
+              liveFlushTimer = undefined;
+              pushLiveState();
+            }, 150);
+          });
         }
 
         // 2. If the session is no longer running, we're done.
@@ -262,6 +289,10 @@ export async function GET(
               orderBy: [{ createdAt: "asc" }, { id: "asc" }],
             });
             emitTransitions(fresh, false);
+            // Fallback: the subscription handles token-level updates; this
+            // catches a snapshot created between subscription setup and the
+            // first token, or a notification dropped while backpressured.
+            pushLiveState();
 
             const cur = await prisma.agentSession.findUnique({ where: { id: sessionId } });
             if (cur) {

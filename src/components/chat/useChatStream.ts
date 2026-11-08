@@ -81,6 +81,8 @@ export type UseChatStream = {
     characterPath?: string;
   }) => Promise<void>;
   cancel: () => void;
+  /** Session id of the in-flight (or just-finished) agent run, if known. */
+  getActiveSessionId: () => string | null;
   restore: (sessionIdOverride?: string) => void;
   /** Retry the last failed exchange by re-sending the most recent user message. */
   retry: (input?: { characterPath?: string }) => void;
@@ -120,6 +122,9 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     messagesRef.current = messages;
   }, [messages]);
   const lastSyncedChatIdRef = useRef<string | null>(null);
+  // Mirrors the current chat id, including a just-adopted transient -> real id
+  // swap that has not rendered yet. Used by restore()'s chat-detail fetch.
+  const currentChatIdRef = useRef<string>(chat.id);
   // The chat id an in-flight send is streaming against. Lets the resync
   // effect abort only sends that belong to a *different* chat than the one we
   // are switching to (so flipping chats cancels the old stream instead of
@@ -147,6 +152,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   // re-render loop. The ref guards against running the sync more than once
   // per chatId even if React fires the effect twice in StrictMode.
   useEffect(() => {
+    currentChatIdRef.current = chat.id;
     if (lastSyncedChatIdRef.current === chat.id) return;
     // Abort any in-flight send that belongs to the chat we are leaving. A
     // send for the *new* chat is never in-flight yet at this point (it is
@@ -178,7 +184,10 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
 
   const adoptChatId = useCallback((chatId: string) => {
     lastSyncedChatIdRef.current = chatId;
+    currentChatIdRef.current = chatId;
   }, []);
+
+  const getActiveSessionId = useCallback(() => activeSessionIdRef.current, []);
 
   const cancel = useCallback(() => {
     sendAbortRef.current?.abort();
@@ -483,6 +492,18 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             // user-initiated stop ("Stopped by user") or a recovered blip
             // doesn't leave a stale Retry prompt after completion.
             setError(null);
+            // Release the composer immediately. The server may keep this SSE
+            // connection open briefly to deliver the optional `title` event;
+            // the user should not see a Stop button / streaming state while
+            // that best-effort work finishes.
+            if (sendAbortRef.current === controller) {
+              sendingRef.current = false;
+              // The run is terminal. Clearing the session id prevents the
+              // Stop safety timer from aborting this connection while the
+              // optional title event is still being generated.
+              activeSessionIdRef.current = null;
+              setSending(false);
+            }
             const asst = data.assistantMessage as ChatMessage | undefined;
             const usr = data.userMessage as ChatMessage | undefined;
             // Replace the optimistic user message id with the persisted one so
@@ -524,6 +545,11 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             }
             if (data.title) onTitleUpdate?.(data.title as string);
             if (onChatsRefresh) void onChatsRefresh();
+            return;
+          }
+          if (event === "title" && typeof data.title === "string" && data.title.length > 0) {
+            onTitleUpdate?.(data.title);
+            return;
           }
         });
       } catch (err) {
@@ -766,9 +792,16 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                 setMessages((current) => {
                   const copy = current.slice();
                   const idx = copy.length - 1;
-                  if (idx < 0) return current;
-                  const last = copy[idx]!;
-                  if (last.role === "assistant") {
+                  const last = idx >= 0 ? copy[idx]! : null;
+                  // Reuse only our own in-flight placeholder. A completed
+                  // assistant row from an earlier turn must never be switched
+                  // to "streaming" — that corrupted its content when a refresh
+                  // happened before the new user message was persisted.
+                  if (
+                    last &&
+                    last.role === "assistant" &&
+                    (last._isStreaming || last.id.startsWith("temp-restore-"))
+                  ) {
                     copy[idx] = { ...last, _isStreaming: true };
                     return copy;
                   }
@@ -782,6 +815,62 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                   return copy;
                 });
               }
+              return;
+            }
+            if (event === "live_state") {
+              // Server-side live snapshot of the in-progress assistant turn
+              // (content + reasoning + ordered segments). Without this a page
+              // refresh during an agent run showed only replayed tool calls,
+              // with the reasoning/content missing until the run finished.
+              const state = data.state as
+                | {
+                    content?: string;
+                    reasoning?: string;
+                    contentSegments?: ChatMessage["contentSegments"];
+                    reasoningSegments?: ChatMessage["reasoningSegments"];
+                  }
+                | undefined;
+              if (!state) return;
+              setMessages((current) => {
+                const copy = current.slice();
+                let idx = copy.length - 1;
+                let last = idx >= 0 ? copy[idx]! : null;
+                const reusable =
+                  last?.role === "assistant" &&
+                  (last._isStreaming || last.id.startsWith("temp-restore-"));
+                if (!reusable) {
+                  // A live snapshot always belongs to the current run, so it
+                  // gets its own placeholder even if the new user message has
+                  // not been persisted yet (or the transcript is empty).
+                  const placeholder: ChatMessage = {
+                    id: `temp-restore-${agentSessionId}`,
+                    role: "assistant",
+                    content: "",
+                    createdAt: new Date().toISOString(),
+                    _isStreaming: true,
+                  };
+                  copy.push(placeholder);
+                  idx = copy.length - 1;
+                  last = placeholder;
+                }
+                if (!last || last.role !== "assistant") return current;
+                copy[idx] = {
+                  ...last,
+                  content: typeof state.content === "string" ? state.content : last.content,
+                  reasoning:
+                    typeof state.reasoning === "string" && state.reasoning.length > 0
+                      ? state.reasoning
+                      : last.reasoning,
+                  contentSegments: Array.isArray(state.contentSegments)
+                    ? state.contentSegments
+                    : last.contentSegments,
+                  reasoningSegments: Array.isArray(state.reasoningSegments)
+                    ? state.reasoningSegments
+                    : last.reasoningSegments,
+                  _isStreaming: true,
+                };
+                return copy;
+              });
               return;
             }
             if (event === "replay_tool_start") {
@@ -843,7 +932,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                   for (let attempt = 0; attempt < 15; attempt++) {
                     if (ac.signal.aborted) return;
                     try {
-                      const res = await fetch(`/api/chats/${chat.id}`, {
+                      const res = await fetch(`/api/chats/${currentChatIdRef.current}`, {
                         headers: { "X-Requested-With": "ChatInterface" },
                         signal: ac.signal,
                       });
@@ -890,7 +979,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             liveRestoreRef.current = false;
             setSending(false);
             try {
-              const res = await fetch(`/api/chats/${chat.id}`, {
+              const res = await fetch(`/api/chats/${currentChatIdRef.current}`, {
                 headers: { "X-Requested-With": "ChatInterface" },
                 signal: ac.signal,
               });
@@ -922,7 +1011,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             liveRestoreRef.current = false;
             setSending(false);
             try {
-              const res = await fetch(`/api/chats/${chat.id}`, {
+              const res = await fetch(`/api/chats/${currentChatIdRef.current}`, {
                 headers: { "X-Requested-With": "ChatInterface" },
                 signal: ac.signal,
               });
@@ -952,7 +1041,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         setSending(false);
       }
     });
-  }, [chat.id, chat.agentSession?.id, onChatsRefresh, onSseEvent]);
+  }, [chat.agentSession?.id, onChatsRefresh, onSseEvent]);
 
   // Keep restoreRef in sync so send()'s catch block can call the latest
   // restore() without referencing `restore` in send()'s dependency array
@@ -986,6 +1075,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     error,
     send,
     cancel,
+    getActiveSessionId,
     restore,
     retry,
     applyAssistantMessage,
