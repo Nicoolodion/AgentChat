@@ -10,6 +10,7 @@ import {
 } from "react";
 import {
   ArrowLeft,
+  Check,
   ChevronRight,
   Clock,
   Download,
@@ -228,9 +229,6 @@ function ActivityDrawer({
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div>
             <div className="font-display text-sm font-semibold text-white">Workspace activity</div>
-            <div className="font-mono text-[9px] uppercase tracking-[0.16em] text-slate-600">
-              messages decrypted locally
-            </div>
           </div>
           <button
             type="button"
@@ -327,7 +325,7 @@ function GlobalSearchModal({
       open={open}
       onClose={onClose}
       title="Search this workspace"
-      subtitle="Every name is decrypted in this tab. The server only holds ciphertext."
+      subtitle="Names are decrypted locally."
       width="max-w-2xl"
       footer={
         <button type="button" onClick={onClose} className={secondaryButtonClass}>
@@ -412,6 +410,8 @@ export function EntryBrowser({
     trashEntry,
     restoreEntry,
     purgeEntry,
+    downloadEntry,
+    downloadEntryClean,
     downloadZip,
     renameWorkspace,
     payload,
@@ -426,7 +426,7 @@ export function EntryBrowser({
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window === "undefined") return "grid";
     const stored = window.localStorage.getItem(VIEW_MODE_KEY);
-    return stored === "grid" || stored === "list" ? stored : "grid";
+    return stored === "grid" || stored === "list" ? stored : "list";
   });
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -434,6 +434,7 @@ export function EntryBrowser({
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
   const [trashMode, setTrashMode] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -506,26 +507,27 @@ export function EntryBrowser({
     [entries],
   );
 
-  const selectEntry = useCallback(
-    (entry: EntryView, event?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }) => {
+  const toggleSelection = useCallback((entry: EntryView) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(entry.id)) next.delete(entry.id);
+      else next.add(entry.id);
+      return next;
+    });
+    setLastSelectedId(entry.id);
+  }, []);
+
+  const extendSelection = useCallback(
+    (entry: EntryView) => {
       setSelectedIds((current) => {
-        if (event?.shiftKey && lastSelectedId) {
-          const from = sorted.findIndex((item) => item.id === lastSelectedId);
-          const to = sorted.findIndex((item) => item.id === entry.id);
-          if (from >= 0 && to >= 0) {
-            const [start, end] = from < to ? [from, to] : [to, from];
-            const next = new Set(current);
-            for (let index = start; index <= end; index += 1) next.add(sorted[index].id);
-            return next;
-          }
-        }
-        if (event?.metaKey || event?.ctrlKey) {
-          const next = new Set(current);
-          if (next.has(entry.id)) next.delete(entry.id);
-          else next.add(entry.id);
-          return next;
-        }
-        return new Set([entry.id]);
+        const anchor = lastSelectedId ?? entry.id;
+        const from = sorted.findIndex((item) => item.id === anchor);
+        const to = sorted.findIndex((item) => item.id === entry.id);
+        if (from < 0 || to < 0) return new Set([entry.id]);
+        const [start, end] = from < to ? [from, to] : [to, from];
+        const next = new Set(current);
+        for (let index = start; index <= end; index += 1) next.add(sorted[index].id);
+        return next;
       });
       setLastSelectedId(entry.id);
     },
@@ -542,6 +544,26 @@ export function EntryBrowser({
     setPreview(entry);
     setContextMenu(null);
   }, []);
+
+  const activateEntry = useCallback(
+    (
+      event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; preventDefault: () => void },
+      entry: EntryView,
+    ) => {
+      if (event.shiftKey) {
+        event.preventDefault();
+        extendSelection(entry);
+        return;
+      }
+      if (event.metaKey || event.ctrlKey) {
+        event.preventDefault();
+        toggleSelection(entry);
+        return;
+      }
+      openEntry(entry);
+    },
+    [extendSelection, openEntry, toggleSelection],
+  );
 
   const startUpload = useCallback(
     async (files: File[], targetParentId: string | null) => {
@@ -655,65 +677,152 @@ export function EntryBrowser({
   }, [selectedEntries, sorted, trashMode]);
 
   // ── Drag & drop ─────────────────────────────────────────────────────────
+  const INTERNAL_TYPE = "application/x-filespace-entries";
+
+  const isInternalDrag = (dataTransfer: DataTransfer) =>
+    dataTransfer.types.includes(INTERNAL_TYPE) ||
+    dataTransfer.types.includes("application/x-filespace-entry");
+
+  const readDraggedIds = (dataTransfer: DataTransfer): string[] => {
+    const raw = dataTransfer.getData(INTERNAL_TYPE);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((value): value is string => typeof value === "string");
+        }
+      } catch {
+        // Fall through to the legacy single-id field.
+      }
+    }
+    const legacy = dataTransfer.getData("application/x-filespace-entry");
+    return legacy ? [legacy] : [];
+  };
+
+  const beginDrag = (event: DragEvent, entry: EntryView) => {
+    if (trashMode) {
+      event.preventDefault();
+      return;
+    }
+    const candidates =
+      selectedIds.has(entry.id) && selectedIds.size > 0
+        ? Array.from(selectedIds).filter((id) => entries.some((item) => item.id === id))
+        : [entry.id];
+    const ids = candidates.length > 0 ? candidates : [entry.id];
+    event.dataTransfer.setData("application/x-filespace-entry", entry.id);
+    event.dataTransfer.setData(INTERNAL_TYPE, JSON.stringify(ids));
+    event.dataTransfer.setData("text/plain", entry.meta.name);
+    event.dataTransfer.effectAllowed = "move";
+  };
+
+  const moveDraggedTo = async (targetParentId: string | null, dataTransfer: DataTransfer) => {
+    const files = Array.from(dataTransfer.files ?? []);
+    if (files.length > 0) {
+      await startUpload(files, targetParentId);
+      return;
+    }
+    if (trashMode) return;
+
+    const ids = readDraggedIds(dataTransfer);
+    const targets = entries.filter(
+      (entry) => ids.includes(entry.id) && entry.id !== targetParentId,
+    );
+    if (targets.length === 0) return;
+
+    const failures: string[] = [];
+    for (const entry of targets) {
+      try {
+        await moveEntry(workspace.id, entry, targetParentId);
+      } catch (moveError) {
+        failures.push(
+          `${entry.meta.name}: ${
+            moveError instanceof Error ? moveError.message : "could not move"
+          }`,
+        );
+      }
+    }
+    setSelectedIds(new Set());
+    setLastSelectedId(null);
+    await reload();
+    if (failures.length > 0) setError(failures.join(" · "));
+  };
+
   const onDragEnter = (event: DragEvent) => {
     event.preventDefault();
     dragDepthRef.current += 1;
-    if (event.dataTransfer.types.includes("Files") || event.dataTransfer.types.includes("application/x-filespace-entry")) {
+    const dataTransfer = event.dataTransfer;
+    if (isInternalDrag(dataTransfer) || dataTransfer.types.includes("Files")) {
       setDragging(true);
     }
   };
   const onDragLeave = (event: DragEvent) => {
     event.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDragging(false);
+    if (dragDepthRef.current === 0) {
+      setDragging(false);
+      setDragOverId(null);
+    }
   };
   const onDragOver = (event: DragEvent) => {
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
+    event.dataTransfer.dropEffect = isInternalDrag(event.dataTransfer) ? "move" : "copy";
   };
   const onDrop = async (event: DragEvent) => {
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
-    const files = Array.from(event.dataTransfer.files ?? []);
-    if (files.length > 0) {
-      await startUpload(files, parentId);
-      return;
-    }
-    const entryId = event.dataTransfer.getData("application/x-filespace-entry");
-    if (entryId && !trashMode) {
-      const entry = entries.find((item) => item.id === entryId);
-      if (entry) {
-        try {
-          await moveEntry(workspace.id, entry, parentId);
-          await reload();
-        } catch (moveError) {
-          setError(moveError instanceof Error ? moveError.message : "Could not move the entry.");
-        }
-      }
-    }
+    setDragOverId(null);
+    await moveDraggedTo(parentId, event.dataTransfer);
   };
-
-  const dropOnFolder = async (event: DragEvent, folder: EntryView) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const onDragEnd = () => {
     dragDepthRef.current = 0;
     setDragging(false);
-    const files = Array.from(event.dataTransfer.files ?? []);
-    if (files.length > 0) {
-      await startUpload(files, folder.id);
-      return;
-    }
-    const entryId = event.dataTransfer.getData("application/x-filespace-entry");
-    if (!entryId || entryId === folder.id || trashMode) return;
-    const entry = entries.find((item) => item.id === entryId);
-    if (!entry) return;
-    try {
-      await moveEntry(workspace.id, entry, folder.id);
-      await reload();
-    } catch (moveError) {
-      setError(moveError instanceof Error ? moveError.message : "Could not move the entry.");
-    }
+    setDragOverId(null);
+  };
+
+  const folderDropProps = (entry: EntryView) => {
+    if (entry.kind !== "folder" || trashMode) return {};
+    return {
+      onDragOver: (event: DragEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = isInternalDrag(event.dataTransfer) ? "move" : "copy";
+        setDragOverId(entry.id);
+      },
+      onDragLeave: (event: DragEvent) => {
+        const next = event.relatedTarget as Node | null;
+        if (next && event.currentTarget.contains(next)) return;
+        setDragOverId((current) => (current === entry.id ? null : current));
+      },
+      onDrop: (event: DragEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        dragDepthRef.current = 0;
+        setDragging(false);
+        setDragOverId(null);
+        void moveDraggedTo(entry.id, event.dataTransfer);
+      },
+    };
+  };
+
+  const crumbDropProps = (targetId: string | null) => {
+    if (trashMode) return {};
+    return {
+      onDragOver: (event: DragEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = isInternalDrag(event.dataTransfer) ? "move" : "copy";
+      },
+      onDrop: (event: DragEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        dragDepthRef.current = 0;
+        setDragging(false);
+        setDragOverId(null);
+        // eslint-disable-next-line react-hooks/refs -- runs from a drop event, not during render
+        void moveDraggedTo(targetId, event.dataTransfer);
+      },
+    };
   };
 
   const openMoveDialog = async (entry: EntryView) => {
@@ -812,6 +921,7 @@ export function EntryBrowser({
       onDragLeave={onDragLeave}
       onDragOver={onDragOver}
       onDrop={(event) => void onDrop(event)}
+      onDragEnd={onDragEnd}
     >
       <input
         ref={fileInputRef}
@@ -864,8 +974,7 @@ export function EntryBrowser({
               <span className="inline-flex items-center gap-1">
                 <LockKeyhole className="h-3 w-3" />
                 key in this tab
-              </span>
-            </div>
+              </span>            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1034,6 +1143,7 @@ export function EntryBrowser({
               setParentId(null);
               setSelectedIds(new Set());
             }}
+            {...crumbDropProps(null)}
             className={cn(
               "border border-line bg-surface px-2 py-1 hover:text-white",
               parentId === null && !trashMode && "text-slate-200",
@@ -1051,6 +1161,7 @@ export function EntryBrowser({
                       setParentId(ancestor.id);
                       setSelectedIds(new Set());
                     }}
+                    {...crumbDropProps(ancestor.id)}
                     className="border border-line bg-surface px-2 py-1 hover:text-white"
                   >
                     {ancestor.name}
@@ -1089,15 +1200,35 @@ export function EntryBrowser({
           <div className="flex flex-wrap items-center gap-2">
             {!trashMode ? (
               <>
-                <button
-                  type="button"
-                  onClick={() => void doDownloadSelection()}
-                  disabled={busyAction === "download"}
-                  className={secondaryButtonClass}
-                >
-                  {busyAction === "download" ? <Spinner /> : <Download className="h-3.5 w-3.5" />}
-                  Download zip
-                </button>
+                {selectedEntries.length === 1 && selectedEntries[0].kind === "file" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void downloadEntry(workspace.id, selectedEntries[0])}
+                      className={secondaryButtonClass}
+                    >
+                      <Download className="h-3.5 w-3.5" /> Download
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void downloadEntryClean(workspace.id, selectedEntries[0])}
+                      className={secondaryButtonClass}
+                      title="Remove embedded metadata where the format allows it"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" /> Clean
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void doDownloadSelection()}
+                    disabled={busyAction === "download"}
+                    className={secondaryButtonClass}
+                  >
+                    {busyAction === "download" ? <Spinner /> : <Download className="h-3.5 w-3.5" />}
+                    Download zip
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={async () => {
@@ -1143,7 +1274,12 @@ export function EntryBrowser({
       ) : null}
 
       {/* ── Entry area ────────────────────────────────────────────────── */}
-      <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
+      <div
+        className="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) setSelectedIds(new Set());
+        }}
+      >
         {error ? (
           <div className="mb-3 flex items-start justify-between gap-3 border border-danger/30 bg-danger/10 p-3 text-xs text-danger">
             <span>{error}</span>
@@ -1177,7 +1313,7 @@ export function EntryBrowser({
             description={
               trashMode
                 ? "Deleted items stay recoverable until you purge them."
-                : "Drop files here or use Upload. Everything is encrypted in this browser before it is sent, and file names are encrypted too."
+                : "Drop files here or use Upload."
             }
             action={
               trashMode ? undefined : (
@@ -1208,27 +1344,10 @@ export function EntryBrowser({
                 <div
                   key={entry.id}
                   draggable={!trashMode}
-                  onDragStart={(event) => {
-                    event.dataTransfer.setData("application/x-filespace-entry", entry.id);
-                    event.dataTransfer.effectAllowed = "move";
-                  }}
-                  onDragOver={(event) => {
-                    if (entry.kind === "folder" && !trashMode) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }
-                  }}
-                  onDrop={(event) => {
-                    if (entry.kind === "folder" && !trashMode) void dropOnFolder(event, entry);
-                  }}
-                  onClick={(event) =>
-                    selectEntry(entry, {
-                      metaKey: event.metaKey,
-                      ctrlKey: event.ctrlKey,
-                      shiftKey: event.shiftKey,
-                    })
-                  }
-                  onDoubleClick={() => openEntry(entry)}
+                  onDragStart={(event) => beginDrag(event, entry)}
+                  onDragEnd={onDragEnd}
+                  {...folderDropProps(entry)}
+                  onClick={(event) => activateEntry(event, entry)}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     setContextMenu({ x: event.clientX, y: event.clientY, entry });
@@ -1238,6 +1357,7 @@ export function EntryBrowser({
                     selected
                       ? "border-accent/60 shadow-[0_0_0_1px_rgba(45,212,191,0.2)]"
                       : "border-line hover:border-line-strong hover:bg-surface-soft",
+                    dragOverId === entry.id && !selected && "border-accent bg-accent/10",
                   )}
                 >
                   <div className="relative h-24 border-b border-line">
@@ -1246,7 +1366,7 @@ export function EntryBrowser({
                       <input
                         type="checkbox"
                         checked={selected}
-                        onChange={() => selectEntry(entry)}
+                        onChange={() => toggleSelection(entry)}
                         onClick={(event) => event.stopPropagation()}
                         className="h-3.5 w-3.5 accent-teal-400"
                         aria-label={`Select ${entry.meta.name}`}
@@ -1295,41 +1415,28 @@ export function EntryBrowser({
                 <div
                   key={entry.id}
                   draggable={!trashMode}
-                  onDragStart={(event) => {
-                    event.dataTransfer.setData("application/x-filespace-entry", entry.id);
-                    event.dataTransfer.effectAllowed = "move";
-                  }}
-                  onDragOver={(event) => {
-                    if (entry.kind === "folder" && !trashMode) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                    }
-                  }}
-                  onDrop={(event) => {
-                    if (entry.kind === "folder" && !trashMode) void dropOnFolder(event, entry);
-                  }}
-                  onClick={(event) =>
-                    selectEntry(entry, {
-                      metaKey: event.metaKey,
-                      ctrlKey: event.ctrlKey,
-                      shiftKey: event.shiftKey,
-                    })
-                  }
-                  onDoubleClick={() => openEntry(entry)}
+                  onDragStart={(event) => beginDrag(event, entry)}
+                  onDragEnd={onDragEnd}
+                  {...folderDropProps(entry)}
+                  onClick={(event) => activateEntry(event, entry)}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     setContextMenu({ x: event.clientX, y: event.clientY, entry });
                   }}
                   className={cn(
                     "group grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-line px-3 py-2 text-xs transition last:border-b-0 sm:grid-cols-[minmax(0,1fr)_90px_110px_110px_40px]",
-                    selected ? "bg-accent/5" : "bg-surface hover:bg-surface-soft",
+                    selected
+                      ? "bg-accent/5"
+                      : dragOverId === entry.id
+                        ? "bg-accent/10"
+                        : "bg-surface hover:bg-surface-soft",
                   )}
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <input
                       type="checkbox"
                       checked={selected}
-                      onChange={() => selectEntry(entry)}
+                      onChange={() => toggleSelection(entry)}
                       onClick={(event) => event.stopPropagation()}
                       className="h-3.5 w-3.5 shrink-0 accent-teal-400"
                       aria-label={`Select ${entry.meta.name}`}
@@ -1386,11 +1493,10 @@ export function EntryBrowser({
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 font-mono text-[9px] uppercase tracking-[0.14em] text-slate-700">
           <span>
-            {entries.length} item{entries.length === 1 ? "" : "s"} · {formatBytes(totalSize)}{" "}
-            ciphertext
+            {entries.length} item{entries.length === 1 ? "" : "s"} · {formatBytes(totalSize)}
           </span>
           <span className="inline-flex items-center gap-1 text-accent/60">
-            <ShieldCheck className="h-3 w-3" /> AES-256-GCM · ECDH P-256
+            <ShieldCheck className="h-3 w-3" /> server-blind
           </span>
         </div>
       </div>
@@ -1400,9 +1506,7 @@ export function EntryBrowser({
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-background/70 backdrop-blur-[1px]">
           <div className="animate-drop-glow border-2 border-dashed border-accent/60 bg-surface/90 px-10 py-8 text-center">
             <Upload className="mx-auto h-8 w-8 text-accent" />
-            <div className="mt-3 font-display text-lg font-semibold text-white">
-              Drop to encrypt & upload
-            </div>
+            <div className="mt-3 font-display text-lg font-semibold text-white">Drop to upload</div>
             <div className="mt-1 font-mono text-[10px] text-slate-500">
               into {ancestors.length > 0 ? ancestors[ancestors.length - 1].name : workspace.metadata.name}
             </div>
@@ -1519,11 +1623,36 @@ export function EntryBrowser({
                 type="button"
                 onClick={() => {
                   setContextMenu(null);
-                  void downloadZip(workspace.id, [contextMenu.entry], contextMenu.entry.meta.name);
+                  void downloadEntry(workspace.id, contextMenu.entry);
                 }}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-300 hover:bg-surface-soft hover:text-white"
               >
                 <Download className="h-3.5 w-3.5" /> Download
+              </button>
+            ) : null}
+            {!trashMode && contextMenu.entry.kind === "file" ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  void downloadEntryClean(workspace.id, contextMenu.entry);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-300 hover:bg-surface-soft hover:text-white"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" /> Download clean
+              </button>
+            ) : null}
+            {!trashMode ? (
+              <button
+                type="button"
+                onClick={() => {
+                  toggleSelection(contextMenu.entry);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-300 hover:bg-surface-soft hover:text-white"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {selectedIds.has(contextMenu.entry.id) ? "Deselect" : "Select"}
               </button>
             ) : null}
             {!trashMode && contextMenu.entry.kind === "folder" ? (
@@ -1737,7 +1866,7 @@ export function EntryBrowser({
         open
         onClose={() => setMoveTarget(null)}
         title={`Move “${moveTarget?.meta.name ?? ""}”`}
-        subtitle="Pick a destination folder. The name stays encrypted."
+        subtitle="Pick a destination folder."
         footer={
           <button type="button" onClick={() => setMoveTarget(null)} className={secondaryButtonClass}>
             Cancel

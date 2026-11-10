@@ -11,27 +11,26 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * GET /api/filespace/users?q=...
- * Directory of other accounts that can be invited to a workspace. Only the
- * public half of a vault is exposed (by design); private keys never leave the
- * browser even for the owner's own account.
+ * GET /api/filespace/users?q=<exact username>
+ * Exact-username lookup for invites. There is deliberately no directory/list
+ * mode: an account can only be found by typing its exact username, so the
+ * endpoint cannot be used to enumerate every user on the instance.
  */
 export async function GET(request: Request) {
   try {
     const auth = await requireFilespaceAuth(request);
-    await enforceFilespaceRateLimit(auth.userId, "read");
+    await enforceFilespaceRateLimit(auth.userId, "invite");
 
     const { searchParams } = new URL(request.url);
-    const query = (searchParams.get("q") ?? "").trim().toLowerCase().slice(0, 40);
+    const query = (searchParams.get("q") ?? "").trim().slice(0, 64);
+    if (!query) return NextResponse.json({ users: [] });
 
-    const users = await prisma.user.findMany({
+    const user = await prisma.user.findFirst({
       where: {
         id: { not: auth.userId },
         isSystem: false,
-        ...(query ? { username: { contains: query } } : {}),
+        username: query,
       },
-      orderBy: { username: "asc" },
-      take: 30,
       select: {
         id: true,
         username: true,
@@ -40,12 +39,16 @@ export async function GET(request: Request) {
     });
 
     return NextResponse.json({
-      users: users.map((user) => ({
-        id: user.id,
-        username: user.username,
-        hasVault: user.filespaceVault !== null,
-        publicKey: user.filespaceVault?.publicKey ?? null,
-      })),
+      users: user
+        ? [
+            {
+              id: user.id,
+              username: user.username,
+              hasVault: user.filespaceVault !== null,
+              publicKey: user.filespaceVault?.publicKey ?? null,
+            },
+          ]
+        : [],
     });
   } catch (error) {
     return filespaceErrorResponse(error);

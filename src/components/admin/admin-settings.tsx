@@ -9,6 +9,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  FolderLock,
   Globe,
   KeyRound,
   Lock,
@@ -37,6 +38,7 @@ import { ModelsPanel } from "./models-panel";
 import { invalidateModelSelectCache } from "./model-select";
 import { ProvidersPanel } from "./providers-panel";
 import { UsersPanel } from "./users-panel";
+import { FilespacePanel } from "./filespace-panel";
 
 type AdminProviderView = {
   id: string;
@@ -70,13 +72,14 @@ type SettingsResponse = {
   };
 };
 
-type Tab = "general" | "providers" | "models" | "users";
+type Tab = "general" | "providers" | "models" | "users" | "filespace";
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof SlidersHorizontal }> = [
   { id: "general", label: "General", icon: SlidersHorizontal },
   { id: "providers", label: "Providers", icon: Server },
   { id: "models", label: "Models", icon: Zap },
   { id: "users", label: "Users", icon: Users },
+  { id: "filespace", label: "Filespace", icon: FolderLock },
 ];
 
 function SystemFlag({ label, ok, hint }: { label: string; ok: boolean; hint?: string }) {
@@ -303,7 +306,7 @@ export function AdminSettingsPanel({
             <Badge tone="accent">{adminUsername}</Badge>
           </div>
           <p className="mt-1 font-mono text-[10px] text-slate-500">
-            provider routing · models · registration · user accounts
+            provider routing · models · users · encrypted workspaces
             {data ? ` · v${data.system.version}` : ""}
           </p>
         </div>
@@ -447,6 +450,8 @@ export function AdminSettingsPanel({
       )}
 
       {tab === "users" && <UsersPanel />}
+
+      {tab === "filespace" && <FilespacePanel />}
 
       <footer className="mt-6 flex items-center justify-between font-mono text-[10px] text-slate-600">
         <span>data/settings.json · data/providers.json</span>

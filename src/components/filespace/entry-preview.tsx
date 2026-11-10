@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Download,
-  Eye,
   History,
   LoaderCircle,
   RotateCcw,
@@ -42,9 +41,45 @@ import { cn } from "@/lib/ui";
 
 type PreviewKind = "image" | "pdf" | "video" | "audio" | "text" | "none";
 
+const BINARY_EXTENSIONS = new Set([
+  "exe",
+  "dll",
+  "sys",
+  "msi",
+  "com",
+  "bat",
+  "cmd",
+  "scr",
+  "bin",
+  "so",
+  "dylib",
+  "iso",
+  "dmg",
+  "deb",
+  "rpm",
+  "apk",
+  "jar",
+  "class",
+  "zip",
+  "7z",
+  "rar",
+  "gz",
+  "tgz",
+  "bz2",
+  "xz",
+  "cab",
+  "psd",
+  "ico",
+  "ttf",
+  "otf",
+  "woff",
+  "woff2",
+]);
+
 function previewKind(mime: string | undefined, name: string): PreviewKind {
   const normalized = (mime ?? "").toLowerCase();
   const extension = name.split(".").pop()?.toLowerCase() ?? "";
+  if (BINARY_EXTENSIONS.has(extension)) return "none";
   if (normalized.startsWith("image/")) return "image";
   if (normalized === "application/pdf" || extension === "pdf") return "pdf";
   if (normalized.startsWith("video/")) return "video";
@@ -72,6 +107,7 @@ export function EntryPreviewModal({
   const {
     loadEntryBlob,
     downloadEntry,
+    downloadEntryClean,
     fetchVersions,
     restoreVersion,
     deleteVersion,
@@ -105,13 +141,20 @@ export function EntryPreviewModal({
     void (async () => {
       await Promise.resolve();
       if (cancelled) return;
-      setLoading(true);
       setError(null);
       setProgress(0);
       setBlob(null);
       setText(null);
       setUrl(null);
 
+      if (kind === "none") {
+        // Do not download/decrypt binaries just to tell the user they cannot be
+        // previewed. The download buttons fetch them only when asked.
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
       try {
         const { blob: decrypted } = await loadEntryBlob(
           workspace.id,
@@ -278,6 +321,15 @@ export function EntryPreviewModal({
             </button>
             <button
               type="button"
+              onClick={() => void downloadEntryClean(workspace.id, entry)}
+              className={secondaryButtonClass}
+              title="Download with embedded metadata removed where the format allows it"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Clean download</span>
+            </button>
+            <button
+              type="button"
               onClick={() => versionInputRef.current?.click()}
               disabled={versionBusy}
               className={secondaryButtonClass}
@@ -329,9 +381,8 @@ export function EntryPreviewModal({
               />
             ) : kind === "pdf" && url ? (
               <iframe
-                src={url}
+                src={`${url}#toolbar=1&navpanes=0&view=FitH`}
                 title={entry.meta.name}
-                sandbox=""
                 referrerPolicy="no-referrer"
                 className="h-full min-h-[500px] w-full bg-white"
               />
@@ -353,16 +404,24 @@ export function EntryPreviewModal({
               <div className="flex max-w-sm flex-col items-center gap-3 text-center">
                 <TriangleAlert className="h-10 w-10 text-slate-600" />
                 <div className="text-xs text-slate-400">
-                  No in-browser preview for this file type. The bytes are decrypted here, so you can
-                  still download them safely.
+                  This file type has no in-browser preview.
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void downloadEntry(workspace.id, entry)}
-                  className={primaryButtonClass}
-                >
-                  <Download className="h-3.5 w-3.5" /> Download decrypted file
-                </button>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void downloadEntry(workspace.id, entry)}
+                    className={primaryButtonClass}
+                  >
+                    <Download className="h-3.5 w-3.5" /> Download
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void downloadEntryClean(workspace.id, entry)}
+                    className={secondaryButtonClass}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" /> Download clean
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -410,11 +469,6 @@ export function EntryPreviewModal({
                   ))}
                 </div>
               ) : null}
-
-              <div className="border border-accent/20 bg-accent/5 p-2.5 font-mono text-[9px] leading-relaxed text-accent/80">
-                <Eye className="mb-1 h-3 w-3" /> Preview data exists only in this tab&apos;s
-                memory. Closing it revokes the object URL.
-              </div>
 
               {showVersions ? (
                 <div className="border-t border-line pt-3">

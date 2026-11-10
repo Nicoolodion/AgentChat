@@ -7,6 +7,7 @@ import {
   KeyRound,
   Link2,
   LockKeyhole,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -36,36 +37,13 @@ import type {
 } from "@/components/filespace/types";
 import { cn } from "@/lib/ui";
 
-function useDirectory(open: boolean, query: string) {
-  const [users, setUsers] = useState<UserDirectoryRow[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      setLoading(true);
-      fsJson<{ users: UserDirectoryRow[] }>(
-        `/api/filespace/users${query.trim() ? `?q=${encodeURIComponent(query.trim())}` : ""}`,
-      )
-        .then((response) => {
-          if (!cancelled) setUsers(response.users);
-        })
-        .catch(() => {
-          if (!cancelled) setUsers([]);
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, 180);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [open, query]);
-
-  return { users, loading };
+async function lookupUser(username: string): Promise<UserDirectoryRow | null> {
+  const query = username.trim();
+  if (!query) return null;
+  const response = await fsJson<{ users: UserDirectoryRow[] }>(
+    `/api/filespace/users?q=${encodeURIComponent(query)}`,
+  );
+  return response.users[0] ?? null;
 }
 
 function UserRow({
@@ -116,8 +94,7 @@ export function NewWorkspaceDialog({
   const { createWorkspace } = useFilespace();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<UserDirectoryRow | null>(null);
+  const [inviteName, setInviteName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{
@@ -126,23 +103,26 @@ export function NewWorkspaceDialog({
     inviteLink: string | null;
     invitee: string | null;
   } | null>(null);
-  const { users, loading } = useDirectory(open && !result, query);
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setBusy(true);
     try {
+      const invitee = inviteName.trim() ? await lookupUser(inviteName) : null;
+      if (inviteName.trim() && !invitee) {
+        throw new Error("No account with that exact username.");
+      }
       const created = await createWorkspace({
         name,
         description,
-        invitee: selected,
+        invitee,
       });
       setResult({
         workspaceId: created.workspaceId,
         inviteCode: created.inviteCode,
         inviteLink: created.inviteLink,
-        invitee: selected?.username ?? null,
+        invitee: invitee?.username ?? null,
       });
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "Could not create workspace.");
@@ -158,8 +138,8 @@ export function NewWorkspaceDialog({
       title={result ? "Workspace created" : "New shared workspace"}
       subtitle={
         result
-          ? "The workspace key exists only in your browsers. Nothing readable was sent to the server."
-          : "Pick one person to share with. You can invite more later."
+          ? "Workspace created."
+          : "Optionally share it with one person now."
       }
       width="max-w-2xl"
       footer={
@@ -218,9 +198,7 @@ export function NewWorkspaceDialog({
                 </div>
               </div>
               <p className="text-[11px] leading-relaxed text-slate-500">
-                Send the link or code through a different channel (Signal, in person, etc.).
-                The code decrypts the workspace key once and is not stored by the server. It
-                expires automatically.
+                Send the code through a different channel. It expires automatically.
               </p>
             </>
           ) : null}
@@ -260,58 +238,19 @@ export function NewWorkspaceDialog({
             </Field>
           </div>
 
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-slate-500">
-                Share with
-              </span>
-              {selected ? (
-                <button
-                  type="button"
-                  onClick={() => setSelected(null)}
-                  className="font-mono text-[10px] text-slate-500 hover:text-slate-200"
-                >
-                  clear
-                </button>
-              ) : null}
-            </div>
+          <Field
+            label="Share with (optional)"
+            hint="Type the exact username. Accounts are not listed."
+          >
             <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              className={cn(inputClass, "mb-2")}
-              placeholder="Search accounts…"
+              value={inviteName}
+              onChange={(event) => setInviteName(event.target.value)}
+              className={inputClass}
+              placeholder="username"
+              autoComplete="off"
+              maxLength={64}
             />
-            <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
-              <UserRow
-                user={{
-                  id: "self-only",
-                  username: "Just me for now",
-                  hasVault: true,
-                  publicKey: null,
-                }}
-                selected={selected === null}
-                onSelect={() => setSelected(null)}
-              />
-              {loading ? (
-                <div className="flex items-center gap-2 px-3 py-4 text-xs text-slate-500">
-                  <Spinner /> Loading accounts…
-                </div>
-              ) : users.length === 0 ? (
-                <div className="border border-line bg-surface px-3 py-4 text-xs text-slate-500">
-                  No other accounts found.
-                </div>
-              ) : (
-                users.map((user) => (
-                  <UserRow
-                    key={user.id}
-                    user={user}
-                    selected={selected?.id === user.id}
-                    onSelect={() => setSelected(user)}
-                  />
-                ))
-              )}
-            </div>
-          </div>
+          </Field>
 
           {error ? (
             <div className="flex items-start gap-2 border border-danger/30 bg-danger/10 p-2.5 text-xs text-danger">
@@ -335,7 +274,9 @@ export function InviteDialog({
   workspace: WorkspaceView | null;
 }) {
   const { inviteUser } = useFilespace();
-  const [query, setQuery] = useState("");
+  const [username, setUsername] = useState("");
+  const [found, setFound] = useState<UserDirectoryRow | null>(null);
+  const [lookingUp, setLookingUp] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{
@@ -344,7 +285,24 @@ export function InviteDialog({
     code: string | null;
     link: string | null;
   } | null>(null);
-  const { users, loading } = useDirectory(open, query);
+
+  async function find() {
+    setError(null);
+    setFound(null);
+    setLookingUp(true);
+    try {
+      const user = await lookupUser(username);
+      if (!user) {
+        setError("No account with that exact username.");
+        return;
+      }
+      setFound(user);
+    } catch (lookupError) {
+      setError(lookupError instanceof Error ? lookupError.message : "Lookup failed.");
+    } finally {
+      setLookingUp(false);
+    }
+  }
 
   async function invite(user: UserDirectoryRow) {
     if (!workspace) return;
@@ -372,7 +330,7 @@ export function InviteDialog({
       title="Invite someone"
       subtitle={
         workspace
-          ? `Add a member to “${workspace.metadata.name}”. They receive only a key envelope the server cannot open.`
+          ? `Add a member to “${workspace.metadata.name}”.`
           : undefined
       }
       footer={
@@ -406,39 +364,50 @@ export function InviteDialog({
         </div>
       ) : (
         <div className="space-y-3">
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            className={inputClass}
-            placeholder="Search accounts…"
-            autoFocus
-          />
-          <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
-            {loading ? (
-              <div className="flex items-center gap-2 px-3 py-4 text-xs text-slate-500">
-                <Spinner /> Loading accounts…
-              </div>
-            ) : users.length === 0 ? (
-              <div className="border border-line bg-surface px-3 py-4 text-xs text-slate-500">
-                No accounts found.
-              </div>
-            ) : (
-              users.map((user) => (
-                <UserRow
-                  key={user.id}
-                  user={user}
-                  onSelect={() => void invite(user)}
-                  action={
-                    busyId === user.id ? (
-                      <Spinner />
-                    ) : (
-                      <UserPlus className="h-4 w-4 text-slate-500" />
-                    )
-                  }
-                />
-              ))
-            )}
+          <div className="flex gap-2">
+            <input
+              value={username}
+              onChange={(event) => {
+                setUsername(event.target.value);
+                setFound(null);
+              }}
+              className={inputClass}
+              placeholder="Exact username"
+              autoFocus
+              autoComplete="off"
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void find();
+                }
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => void find()}
+              disabled={lookingUp || username.trim().length === 0}
+              className={secondaryButtonClass}
+            >
+              {lookingUp ? <Spinner /> : <Search className="h-3.5 w-3.5" />}
+              Find
+            </button>
           </div>
+          <p className="text-[10px] text-slate-600">
+            Only an exact username can be found. The account directory is not exposed.
+          </p>
+          {found ? (
+            <UserRow
+              user={found}
+              onSelect={() => void invite(found)}
+              action={
+                busyId === found.id ? (
+                  <Spinner />
+                ) : (
+                  <UserPlus className="h-4 w-4 text-slate-500" />
+                )
+              }
+            />
+          ) : null}
           {error ? (
             <div className="border border-danger/30 bg-danger/10 p-2.5 text-xs text-danger">
               {error}
@@ -921,7 +890,7 @@ export function ChangePassphraseDialog({ open, onClose }: { open: boolean; onClo
       open={open}
       onClose={onClose}
       title="Vault passphrase"
-      subtitle="Re-wraps the same identity key. Your workspaces stay intact."
+      subtitle="Re-wraps your identity key."
       footer={
         done ? (
           <button type="button" onClick={onClose} className={primaryButtonClass}>
@@ -1035,7 +1004,7 @@ export function AcceptInviteDialog({
       title="Accept encrypted invitation"
       subtitle={
         invite
-          ? `From ${invite.invitedBy.username}. The workspace name unlocks only after you enter the code.`
+          ? `From ${invite.invitedBy.username}. Enter the code to unlock.`
           : undefined
       }
       footer={
@@ -1067,7 +1036,7 @@ export function AcceptInviteDialog({
         </Field>
         <div className="flex items-center gap-2 border border-line bg-surface-soft p-2.5 font-mono text-[10px] text-slate-500">
           <Link2 className="h-3.5 w-3.5 text-accent" />
-          The code derives the workspace key in your browser. It is never sent to the server.
+          The code never leaves your browser.
         </div>
         {error ? (
           <div className="border border-danger/30 bg-danger/10 p-2.5 text-xs text-danger">

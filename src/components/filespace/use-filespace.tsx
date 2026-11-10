@@ -46,6 +46,7 @@ import {
   safeFileName,
   saveBlob,
 } from "@/components/filespace/api";
+import { stripMetadata } from "@/lib/filespace/metadata";
 import type {
   EntryDto,
   EntryView,
@@ -172,6 +173,7 @@ type FilespaceContextValue = {
     onProgress?: (processed: number) => void,
   ) => Promise<{ blob: Blob; meta: EntryMetadata }>;
   downloadEntry: (workspaceId: string, entry: EntryView, version?: VersionDto) => Promise<void>;
+  downloadEntryClean: (workspaceId: string, entry: EntryView) => Promise<void>;
   downloadZip: (
     workspaceId: string,
     entries: EntryView[],
@@ -1090,6 +1092,15 @@ export function FilespaceProvider({ children }: { children: ReactNode }) {
     [loadEntryBlob],
   );
 
+  const downloadEntryClean = useCallback(
+    async (workspaceId: string, entry: EntryView) => {
+      const { blob, meta } = await loadEntryBlob(workspaceId, entry);
+      const cleaned = await stripMetadata(blob, safeFileName(meta.name), meta.mime);
+      saveBlob(cleaned.blob, cleaned.name);
+    },
+    [loadEntryBlob],
+  );
+
   const downloadZip = useCallback(
     async (
       workspaceId: string,
@@ -1233,6 +1244,7 @@ export function FilespaceProvider({ children }: { children: ReactNode }) {
       deleteVersion,
       loadEntryBlob,
       downloadEntry,
+      downloadEntryClean,
       downloadZip,
       loadEvents,
       refreshInvites,
@@ -1250,6 +1262,7 @@ export function FilespaceProvider({ children }: { children: ReactNode }) {
       deleteVersion,
       deleteWorkspace,
       downloadEntry,
+      downloadEntryClean,
       downloadZip,
       error,
       fetchVersions,

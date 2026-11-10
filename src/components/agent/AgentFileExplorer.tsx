@@ -33,7 +33,6 @@ export function AgentFileExplorer({
   const [loadingPaths, setLoadingPaths] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set(["/"]));
   const [currentPath, setCurrentPath] = useState("/");
-  const [hoveredFile, setHoveredFile] = useState<string | null>(null);
   // Internal working dirs/files (e.g. .home, .docx-work, .session_images,
   // .session_state.pkl, .iso_migrated) are hidden by default to keep the tree
   // focused on user-relevant output. "Advanced" reveals them.
@@ -122,6 +121,18 @@ export function AgentFileExplorer({
     if (size < 1024) return `${size} B`;
     if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
     return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  /** Compact, fixed-width last-modified label (full date on hover). */
+  function formatModified(value: string): string {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return "";
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function fullModified(value: string): string {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : "";
   }
 
   function canPreview(file: SandboxFileInfo): boolean {
@@ -246,6 +257,13 @@ export function AgentFileExplorer({
           </div>
         )}
 
+        {visibleFiles.length > 0 && (
+          <div className="mb-1 flex items-center justify-end gap-2 px-2 font-mono text-[9px] uppercase tracking-[0.12em] text-slate-700">
+            <span className="w-12 text-right">Modified</span>
+            <span className="w-14 text-right">Size</span>
+          </div>
+        )}
+
         {visibleFiles.map((file) => {
           const isOpen = expanded.has(file.path);
           const Icon = getIcon(file, isOpen);
@@ -253,8 +271,6 @@ export function AgentFileExplorer({
             <div
               key={file.path}
               className="group relative flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 transition hover:bg-surface-soft"
-              onMouseEnter={() => setHoveredFile(file.path)}
-              onMouseLeave={() => setHoveredFile(null)}
             >
               <button
                 type="button"
@@ -282,7 +298,7 @@ export function AgentFileExplorer({
                 </span>
               </button>
 
-              <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+              <div className="absolute right-1 top-1/2 z-10 flex -translate-y-1/2 items-center gap-1 rounded-sm bg-surface/95 px-1 opacity-0 shadow-sm transition group-hover:opacity-100 group-focus-within:opacity-100">
                 {canPreview(file) && (
                   <button
                     data-action
@@ -314,9 +330,19 @@ export function AgentFileExplorer({
                 </a>
               </div>
 
-              {!file.isDirectory && hoveredFile !== file.path && (
-                <span className="font-mono text-[10px] text-slate-600">{formatSize(file.size)}</span>
-              )}
+              <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-slate-600 transition-opacity group-hover:opacity-0">
+                <span
+                  className="w-12 whitespace-nowrap text-right tabular-nums"
+                  title={fullModified(file.modifiedAt)}
+                >
+                  {formatModified(file.modifiedAt)}
+                </span>
+                {!file.isDirectory && (
+                  <span className="w-14 whitespace-nowrap text-right tabular-nums">
+                    {formatSize(file.size)}
+                  </span>
+                )}
+              </div>
             </div>
           );
         })}

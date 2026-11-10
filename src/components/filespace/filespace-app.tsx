@@ -175,7 +175,7 @@ function FilespaceShell() {
                 Filespace
               </span>
               <span className="block font-mono text-[8px] uppercase tracking-[0.22em] text-slate-600">
-                zero-knowledge shared files
+                encrypted shared files
               </span>
             </span>
           </Link>
@@ -222,8 +222,7 @@ function FilespaceShell() {
 
       {payload?.user.isGuest ? (
         <div className="border-b border-warn/25 bg-warn/5 px-4 py-2 text-[10px] text-warn md:px-6">
-          Accounts are disabled on this server. You can create a personal encrypted vault, but
-          sharing with another person requires two user accounts.
+          Accounts are disabled on this server. Sharing requires two accounts.
         </div>
       ) : null}
 
@@ -282,7 +281,7 @@ function FilespaceShell() {
               <div className="border border-dashed border-line p-4 text-center">
                 <FolderLock className="mx-auto h-6 w-6 text-slate-600" />
                 <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-                  No workspaces yet. Create one and pick a friend to share it with.
+                  No workspaces yet.
                 </p>
                 <button
                   type="button"
@@ -364,8 +363,7 @@ function FilespaceShell() {
               <span>{formatBytes(totalBytes)}</span>
             </div>
             <div className="mt-2 border border-line bg-surface-soft p-2 font-mono text-[8px] leading-relaxed text-slate-600">
-              Keys live in this tab only. The vault auto-locks after 30 minutes of inactivity.
-              A reload requires the passphrase again.
+              Keys stay in this tab. Auto-locks after 30 minutes.
             </div>
           </div>
         </aside>
@@ -382,7 +380,7 @@ function FilespaceShell() {
               <EmptyState
                 icon={<FolderLock className="h-9 w-9" />}
                 title="Open a private shared room"
-                description="Choose a workspace on the left, or create one and select the friend you want to share encrypted files with. The server only ever stores ciphertext."
+                description="Choose a workspace on the left or create one."
                 action={
                   <div className="flex flex-wrap justify-center gap-2">
                     <button
