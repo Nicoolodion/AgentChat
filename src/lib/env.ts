@@ -77,6 +77,17 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().positive().default(60),
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(25),
   DATA_DIR: z.string().default("data"),
+  // ── Filespace (zero-knowledge shared file workspaces) ─────────────────────
+  // The app never sees plaintext; these limits bound the opaque ciphertext it
+  // stores. Defaults are intentionally generous for large personal archives.
+  FILESPACE_ENABLED: boolLike.default(true),
+  FILESPACE_MAX_FILE_BYTES: z.coerce.number().int().positive().default(1024 * 1024 * 1024),
+  FILESPACE_MAX_WORKSPACE_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(20 * 1024 * 1024 * 1024),
+  FILESPACE_INVITE_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
   // Agent configuration
   AGENT_ENABLED: boolLike.default(true),
   AGENT_SANDBOX_URL: z.string().default("http://127.0.0.1:18080"),
@@ -210,6 +221,10 @@ export const env = envSchema.parse({
   RATE_LIMIT_WINDOW_SECONDS: process.env.RATE_LIMIT_WINDOW_SECONDS,
   RATE_LIMIT_MAX_REQUESTS: process.env.RATE_LIMIT_MAX_REQUESTS,
   DATA_DIR: process.env.DATA_DIR,
+  FILESPACE_ENABLED: process.env.FILESPACE_ENABLED,
+  FILESPACE_MAX_FILE_BYTES: process.env.FILESPACE_MAX_FILE_BYTES,
+  FILESPACE_MAX_WORKSPACE_BYTES: process.env.FILESPACE_MAX_WORKSPACE_BYTES,
+  FILESPACE_INVITE_TTL_HOURS: process.env.FILESPACE_INVITE_TTL_HOURS,
   AGENT_ENABLED: process.env.AGENT_ENABLED,
   AGENT_SANDBOX_URL: process.env.AGENT_SANDBOX_URL,
   SANDBOX_AUTH_TOKEN: process.env.SANDBOX_AUTH_TOKEN,

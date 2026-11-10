@@ -42,6 +42,7 @@ import {
   Pencil,
   Save,
   Cpu,
+  FolderLock,
 } from "lucide-react";
 import { useRouter, usePathname } from "next/navigation";
 
@@ -2321,6 +2322,14 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               >
                 <MessageSquarePlus className="mt-px h-4 w-4" />
               </a>
+              <a
+                href="/filespace"
+                aria-label="Filespace"
+                title="Encrypted shared filespace"
+                className="rounded-sm p-2 text-slate-500 transition hover:bg-surface-soft hover:text-accent"
+              >
+                <FolderLock className="mt-px h-4 w-4" />
+              </a>
             </div>
           ) : (
             <>
@@ -2360,10 +2369,23 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             </div>
           </div>
 
-          <div className="mb-4 flex items-center gap-2 border-y border-line bg-surface-soft/60 px-4 py-2 font-mono text-[11px] text-slate-400">
+          <div className="mb-3 flex items-center gap-2 border-y border-line bg-surface-soft/60 px-4 py-2 font-mono text-[11px] text-slate-400">
             <KeyRound className="mt-px h-3.5 w-3.5 text-slate-500" />
             <span className="truncate">{me?.user?.username ?? "anonymous"}</span>
           </div>
+
+          <a
+            href="/filespace"
+            className="mx-4 mb-3 flex items-center justify-between border border-line bg-surface px-3 py-2 text-xs text-slate-300 transition hover:border-accent/40 hover:text-white"
+          >
+            <span className="flex items-center gap-2">
+              <FolderLock className="h-3.5 w-3.5 text-accent" />
+              Filespace
+            </span>
+            <span className="font-mono text-[8px] uppercase tracking-[0.16em] text-accent/70">
+              E2EE
+            </span>
+          </a>
 
           {/* Character mode: navbar switching the left rail between the character
               chat list (default) and the list of Character agents. */}

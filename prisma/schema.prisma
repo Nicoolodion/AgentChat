@@ -23,6 +23,11 @@ model User {
   mobileTasks       MobileTask[]
   profile           UserProfile?
   customAgents      CustomAgent[]
+  filespaceVault    FilespaceVault?
+  filespaceMemberships      FilespaceMember[]
+  filespaceCreatedWorkspaces FilespaceWorkspace[] @relation("FilespaceWorkspaceCreator")
+  filespaceInvitesSent      FilespaceInvite[]     @relation("FilespaceInviteInviter")
+  filespaceInvitesReceived  FilespaceInvite[]     @relation("FilespaceInviteInvitee")
 }
 
 model Session {
@@ -259,4 +264,129 @@ model CustomAgent {
   user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+// ── Filespace: zero-knowledge shared file workspaces ─────────────────────────
+// The server stores only opaque ciphertext. A user's vault holds an ECDH P-256
+// public key and the private key wrapped client-side with a passphrase-derived
+// key; workspace keys are random 32-byte secrets wrapped per member with ECDH.
+// The server never receives a passphrase, private key, workspace key, file key,
+// file name, or file byte.
+
+model FilespaceVault {
+  userId              String   @id
+  publicKey           String   // base64 SPKI
+  encryptedPrivateKey String   // client-side AES-GCM envelope (base64 JSON)
+  kdfSalt             String   // base64 salt for the vault passphrase KDF
+  kdfIterations       Int      @default(600000)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model FilespaceWorkspace {
+  id                String   @id @default(cuid())
+  creatorId         String
+  encryptedMetadata String   // workspace name/description, encrypted with the WK
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  creator  User                @relation("FilespaceWorkspaceCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+  members  FilespaceMember[]
+  invites  FilespaceInvite[]
+  entries  FilespaceEntry[]
+  events   FilespaceEvent[]
+
+  @@index([creatorId])
+}
+
+model FilespaceMember {
+  id                  String   @id @default(cuid())
+  workspaceId         String
+  userId              String
+  role                String   @default("member") // "owner" | "member"
+  wrappedWorkspaceKey String   // WK wrapped with ECDH(ephemeral, member public key)
+  ephemeralPublicKey  String   // base64 SPKI of the ephemeral wrapping key
+  keyIv               String   // base64 AES-GCM IV
+  joinedAt            DateTime @default(now())
+
+  workspace FilespaceWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+}
+
+model FilespaceInvite {
+  id                    String   @id @default(cuid())
+  workspaceId           String
+  invitedById           String
+  invitedUserId         String
+  encryptedWorkspaceKey String   // WK wrapped with a one-time invite code (PBKDF2)
+  kdfSalt               String
+  kdfIterations         Int
+  createdAt             DateTime @default(now())
+  expiresAt             DateTime
+
+  workspace   FilespaceWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy   User               @relation("FilespaceInviteInviter", fields: [invitedById], references: [id], onDelete: Cascade)
+  invitedUser User               @relation("FilespaceInviteInvitee", fields: [invitedUserId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, invitedUserId])
+  @@index([invitedUserId])
+}
+
+model FilespaceEntry {
+  id                String    @id @default(cuid())
+  workspaceId       String
+  parentId          String?
+  kind              String    // "folder" | "file"
+  encryptedMetadata String    // name/mime/starred/tags, encrypted with the WK
+  encryptedFileKey  String?   // current version's DEK wrapped with the WK
+  size              Int       @default(0) // current ciphertext size in bytes
+  currentVersion    Int       @default(0)
+  createdById       String
+  updatedById       String
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  deletedAt         DateTime?
+  deletedById       String?
+
+  workspace FilespaceWorkspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  parent    FilespaceEntry?         @relation("FilespaceEntryTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children  FilespaceEntry[]        @relation("FilespaceEntryTree")
+  versions  FilespaceEntryVersion[]
+
+  @@index([workspaceId, parentId, deletedAt])
+  @@index([workspaceId, deletedAt])
+}
+
+model FilespaceEntryVersion {
+  id               String   @id @default(cuid())
+  entryId          String
+  version          Int
+  encryptedFileKey String
+  storagePath      String
+  size             Int
+  createdById      String
+  createdAt        DateTime @default(now())
+
+  entry FilespaceEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([entryId, version])
+  @@index([entryId])
+}
+
+model FilespaceEvent {
+  id               String   @id @default(cuid())
+  workspaceId      String
+  actorId          String
+  type             String
+  entryId          String?
+  encryptedMessage String?
+  createdAt        DateTime @default(now())
+
+  workspace FilespaceWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
 }

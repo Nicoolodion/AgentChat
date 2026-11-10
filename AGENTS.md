@@ -229,3 +229,59 @@ Matrix deploys). Spec: `Agent_matrix_implementation_spec.md`.
   `executeSandboxTool` (like `send_email`). E2EE/Olm is out of scope for the
   transport (private single-operator instance); `allow_encryption=true` leaves
   the door open for a focused follow-up.
+
+## Filespace (zero-knowledge shared file workspaces, new)
+
+A user-to-user encrypted file workspace at `/filespace` (sidebar link in the
+chat UI). It is independent of the AI/agent stack: no model, no orchestrator,
+no sandbox. A "workspace" is created from a user picker and holds folders,
+files, version history, trash, an activity log, previews and zip downloads.
+
+- **Zero-knowledge model.** All encryption happens in the browser
+  (`src/lib/filespace/crypto.ts`). Each user has an ECDH P-256 vault identity;
+  the private key is wrapped client-side with PBKDF2-SHA256(600k) + AES-256-GCM
+  under a **vault passphrase**. A random 32-byte workspace key (WK) is wrapped
+  per member with ephemeral ECDH + HKDF-SHA256. File bytes are chunked
+  AES-256-GCM (4 MiB chunks, random 8-byte prefix + per-chunk IV, header and
+  chunk index authenticated); every version has its own 32-byte file key
+  wrapped with the WK. File/folder names, MIME, sizes *inside metadata*, tags,
+  descriptions and activity messages are encrypted with the WK.
+- **The server stores only opaque ciphertext.** It sees workspace/member IDs,
+  the folder tree shape, entry `kind`, ciphertext sizes, timestamps and actor
+  IDs. It never receives a passphrase, private key, WK, file key, file name,
+  MIME type or file byte. The vault passphrase is intentionally separate from
+  the login password (the login password is sent to the server); the UI warns
+  about this. Web E2EE caveat: a compromised server that can serve modified
+  JavaScript could capture the passphrase at unlock time.
+- **Invites without a pre-existing vault.** If the invitee has no vault yet,
+  the creator's browser wraps the WK with a 100-bit one-time code
+  (`fsinvite` AAD, PBKDF2 150k) and stores only that blob. The code/link is
+  shown once and lives in the URL **fragment** (never sent to the server). The
+  invitee creates their vault, enters the code, re-wraps the WK for their own
+  public key, and accepts. Direct adds (invitee already has a vault) skip the
+  code and post the wrapped WK immediately.
+- **Storage:** `data/filespace/<workspaceId>/<entryId>/<versionId>.enc` (raw
+  ciphertext, streamed to disk with size limits). DB models: `FilespaceVault`,
+  `FilespaceWorkspace`, `FilespaceMember`, `FilespaceInvite`,
+  `FilespaceEntry`, `FilespaceEntryVersion`, `FilespaceEvent` (migration
+  `20261110140000_add_filespace`). Access is enforced by membership checks on
+  every endpoint; non-members get 404. Mutations require the CSRF header.
+  Admin account deletion also removes the user's owned workspace ciphertext
+  (`deleteUserAccount`), while memberships in other people's workspaces only
+  cascade the DB row.
+- **Env (all optional):** `FILESPACE_ENABLED` (default true),
+  `FILESPACE_MAX_FILE_BYTES` (default 1 GiB), `FILESPACE_MAX_WORKSPACE_BYTES`
+  (default 20 GiB), `FILESPACE_INVITE_TTL_HOURS` (default 168). No new service
+  or image is needed; no Docker/compose/CI changes.
+- **Routes:** `/filespace` (page) and `/api/filespace/*` (vault, users,
+  workspaces, members, invites, entries, content, versions, events). Content
+  uploads are streamed `PUT` bodies; downloads return ciphertext and the
+  browser decrypts to a Blob/object URL.
+- **Known limitation:** removing a member cannot cryptographically revoke a WK
+  they may have cached. The UI warns about this and recommends deleting the
+  workspace (a full re-key) for a clean break. The workspace is designed around
+  two people; up to 8 members are accepted by the schema/API.
+- **Tests:** `tests/filespace-crypto.test.ts` covers vault wrap/unlock,
+  cross-member WK envelopes, invite-code wrapping, metadata AAD, file-key
+  wrapping, multi-chunk round-trips, empty files, tampering/truncation/trailing
+  data and workspace-id generation.

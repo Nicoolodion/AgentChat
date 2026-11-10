@@ -10,6 +10,7 @@
 import { deleteHostWorkspace } from "@/lib/agent/workspace";
 import { adminUsername } from "@/lib/admin";
 import { deleteUserAttachmentData } from "@/lib/attachments";
+import { removeWorkspaceData } from "@/lib/filespace/storage";
 import { prisma } from "@/lib/prisma";
 
 export const ADMIN_USERS_PAGE_SIZE = 10;
@@ -144,6 +145,22 @@ export async function deleteUserAccount(targetId: string): Promise<DeleteUserRes
 
   try {
     await deleteUserAttachmentData(targetId);
+  } catch {
+    // best-effort
+  }
+
+  // Encrypted filespace ciphertext lives under data/filespace/<workspaceId>.
+  // Only workspaces this user owns need their directory removed; memberships
+  // of workspaces owned by someone else are simply cascaded from the DB and
+  // must not delete the other member's data.
+  try {
+    const ownedWorkspaces = await prisma.filespaceWorkspace.findMany({
+      where: { creatorId: targetId },
+      select: { id: true },
+    });
+    for (const workspace of ownedWorkspaces) {
+      await removeWorkspaceData(workspace.id);
+    }
   } catch {
     // best-effort
   }
