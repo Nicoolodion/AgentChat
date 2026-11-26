@@ -195,3 +195,117 @@ def test_wrapper_still_blocks_direct_private_literal_connect(tmp_path):
     ), tmp_path)
     assert "CONTROL_BLOCKED" in out
     assert "UNEXPECTED_PASS" not in out
+
+
+# ── Over-blocking regressions (valid commands must not be blocked) ────────────
+#
+# These were the real-world false positives: unanchored "-k" matched "--key",
+# "--keep-*" and file names like "report-keys.md"; ANY private IP literal in a
+# command (even `grep 10.0.0.5 log` or `sed 's/10.0.0.1/…/'`) was treated as
+# egress; and loopback was blocked, so a session could not query the dev server
+# it had just started.
+
+def test_private_ip_in_local_data_commands_is_not_egress(monkeypatch):
+    # No DNS should even be attempted for these.
+    def _boom(host, *a, **kw):
+        raise AssertionError(f"unexpected DNS lookup for {host!r}")
+
+    monkeypatch.setattr(python_exec.socket, "getaddrinfo", _boom)
+    for cmd in (
+        "grep -rn 192.168.0.1 logs/",
+        "sed -i 's/10.0.0.1/10.0.0.2/' config.yaml",
+        "echo 'nameserver 8.8.8.8' > resolv.conf",
+        "cat >> Notes.md <<'EOF'\n10.0.0.5 is the gateway\nEOF",
+        "awk '{print $1}' hosts.txt | grep 172.16.0.1",
+    ):
+        assert not python_exec.shell_command_has_blocked_egress(cmd), cmd
+
+
+def test_tls_and_key_flags_are_not_egress_bypasses():
+    for cmd in (
+        "openssl req --key server.key -out server.csr",
+        "make -k all",
+        "curl --keepalive-time 30 https://example.com/",
+        "grep -k 10.0.0.5 file.txt",
+        "cat report-keys.md",
+    ):
+        assert not python_exec.shell_command_has_blocked_egress(cmd), cmd
+    # The real address-pinning flags still block.
+    for cmd in (
+        "curl --resolve example.com:443:10.0.0.5 https://example.com/",
+        "curl --connect-to example.com:443:10.0.0.5:443 https://example.com/",
+        "curl --interface eth0 http://10.0.0.5/",
+    ):
+        assert python_exec.shell_command_has_blocked_egress(cmd), cmd
+
+
+def test_loopback_self_hosted_server_is_reachable():
+    # The session's own dev server / HTTP app.
+    for cmd in (
+        "curl http://localhost:8000/health",
+        "curl -s http://127.0.0.1:3000/api",
+        "curl http://[::1]:5000/",
+        "python3 -m http.server 8000",
+        "curl http://localhost:8000 && curl http://localhost:8001",
+    ):
+        assert not python_exec.shell_command_has_blocked_egress(cmd), cmd
+    # The sandbox's own API service port stays blocked on loopback.
+    for cmd in (
+        "curl http://127.0.0.1:8080/health",
+        "curl http://localhost:8080/exec/shell",
+    ):
+        assert python_exec.shell_command_has_blocked_egress(cmd), cmd
+
+
+def test_lan_and_metadata_targets_still_blocked(monkeypatch):
+    # Docker-style single-label service names resolve to private bridge IPs.
+    def fake_getaddrinfo(host, *a, **kw):
+        if host in ("app", "searxng"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.24.0.7", 0))]
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(python_exec.socket, "getaddrinfo", fake_getaddrinfo)
+    for cmd in (
+        "curl http://10.0.0.5/admin",
+        "ssh root@192.168.1.1",
+        "nc 172.16.0.9 22",
+        "curl http://169.254.169.254/latest/meta-data/",
+        "curl http://app:3000/api",
+        "scp secret.txt user@10.0.0.9:/tmp/",
+    ):
+        assert python_exec.shell_command_has_blocked_egress(cmd), cmd
+
+
+def test_extract_shell_targets_skips_option_values_and_files():
+    assert python_exec.extract_shell_targets("openssl req --key foo -out a.csr") == set()
+    assert python_exec.extract_shell_targets("scp report.docx host:/tmp/") == {("host", None)}
+    assert python_exec.extract_shell_targets("curl -H 'X-A: 1' http://localhost:9000/") == {
+        ("localhost", 9000)
+    }
+
+
+def test_shell_target_is_blocked_is_port_and_loopback_aware():
+    assert python_exec.shell_target_is_blocked("127.0.0.1", 8000) is False
+    assert python_exec.shell_target_is_blocked("127.0.0.1", 8080) is True
+    assert python_exec.shell_target_is_blocked("10.0.0.5", 443) is True
+    assert python_exec.shell_target_is_blocked("93.184.216.34", 8443) is False
+
+
+def test_unspecified_address_behaves_like_loopback():
+    # Dev servers print 0.0.0.0:PORT; connecting there reaches the local host.
+    assert not python_exec.shell_command_has_blocked_egress("curl http://0.0.0.0:8000/")
+    assert python_exec.shell_command_has_blocked_egress("curl http://0.0.0.0:8080/")
+    assert python_exec.shell_target_is_blocked("0.0.0.0", 8000) is False
+    assert python_exec.shell_target_is_blocked("0.0.0.0", 8080) is True
+
+
+def test_python_heredoc_with_private_connect_is_blocked():
+    """A heredoc from the shell skips the wrapper's socket guard."""
+    assert python_exec.shell_command_has_blocked_egress(
+        "python3 - <<'EOF'\nimport socket\n"
+        "socket.create_connection(('10.0.0.5', 80))\nEOF"
+    )
+    # Same heredoc that only *prints* an address is data.
+    assert not python_exec.shell_command_has_blocked_egress(
+        "python3 - <<'EOF'\nprint('192.168.1.1')\nEOF"
+    )

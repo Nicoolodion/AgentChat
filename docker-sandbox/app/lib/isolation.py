@@ -57,6 +57,34 @@ def session_home(session_id: str) -> Path:
     return home
 
 
+def session_tmp_dir(session_id: str) -> Path:
+    """A per-session TMPDIR for external-binary subprocesses.
+
+    The shared /tmp is a single tmpfs shared by root and every session uid.
+    Some toolchains create FIXED-NAME entries there and then require them to be
+    owned by the calling uid. .NET is the concrete case: named mutexes are
+    files under ``$TMPDIR/.dotnet/shm`` (NuGet's first-run migration runner takes
+    a ``NuGet-Migrations`` mutex), so a ``dotnet --version`` health probe run as
+    root creates ``/tmp/.dotnet/shm/NuGet-Migrations`` mode 0600 root-owned and
+    EVERY later session build dies with
+
+        System.IO.IOException: The system cannot open the device or file
+        specified. : 'NuGet-Migrations'
+
+    A per-session TMPDIR keeps those fixed-name entries inside the session's own
+    uid-owned tree, so probes and sibling sessions can no longer poison them.
+    """
+    tmp = _session_dir(session_id) / ".tmp"
+    auid, agid = alloc_ids(session_id)
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chown(tmp, auid, agid)
+        tmp.chmod(0o700)
+    except OSError:
+        pass
+    return tmp
+
+
 def prepare_session(session_id: str) -> Path:
     """Create a session's dir tree owned by its alloc uid, mode 0700.
 

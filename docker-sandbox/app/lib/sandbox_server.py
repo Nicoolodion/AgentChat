@@ -36,15 +36,16 @@ from flask import Flask, request, jsonify, Response
 from python_exec import (
     run_python,
     build_sanitized_env,
-    extract_shell_hosts,
-    hostname_is_blocked,
+    shell_command_has_blocked_egress,
 )
+from shell_policy import RESTRICTED_PATH, is_shell_blacklisted
 from isolation import (
     alloc_ids,
     as_session_uid,
     drop_to_session,
     prepare_session_with_migration,
     session_home,
+    session_tmp_dir,
 )
 import ocr as ocr_engine
 import audio as audio_engine
@@ -415,22 +416,36 @@ def _session_home(session_id: str) -> Path:
 def _alloc_run_env(session_id: str, *, base: Optional[dict] = None) -> dict:
     """Sanitized env for a subprocess that will drop to the session's alloc uid.
 
-    HOME and all XDG/NUGET profile/cache vars point at the per-session .home so
-    the dropped process never reads or writes the shared /tmp cache (which would
-    either collide with or be blocked by root-owned entries). TMPDIR stays
-    /tmp (world-writable tmpfs, mode 1777) for scratch files.
+    HOME, TMPDIR and all XDG/NUGET profile/cache vars point at the per-session
+    tree so the dropped process never reads or writes shared-root entries in
+    /tmp (which would either collide with or be blocked by root-owned entries).
+
+    TMPDIR is per-session on purpose: toolchains create FIXED-NAME entries under
+    $TMPDIR (dotnet's named mutexes live in ``$TMPDIR/.dotnet/shm``) and later
+    require them to be owned by the calling uid. With TMPDIR=/tmp a root health
+    probe (`dotnet --version`) creates /tmp/.dotnet/shm/NuGet-Migrations
+    root-owned 0600 and every session build then fails with
+    "The system cannot open the device or file specified. : 'NuGet-Migrations'".
     """
     home = _session_home(session_id)
+    tmp = session_tmp_dir(session_id)
     env = build_sanitized_env(base)
     env["HOME"] = str(home)
     env["XDG_CACHE_HOME"] = str(home / ".cache")
     env["XDG_CONFIG_HOME"] = str(home / ".config")
     env["XDG_DATA_HOME"] = str(home / ".local" / "share")
     env["DOTNET_CLI_HOME"] = str(home)
+    # Keep dotnet's first-run/setup work (which is what creates the
+    # NuGet-Migrations mutex) minimal and confined to the session tree.
+    env["DOTNET_CLI_TELEMETRY_OPTOUT"] = env.get("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+    env["DOTNET_NOLOGO"] = "1"
+    env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1"
     env["NUGET_PACKAGES"] = str(home / "nuget" / "packages")
     env["NUGET_HTTP_CACHE_PATH"] = str(home / "nuget" / "http-cache")
     env["NUGET_SCRATCH"] = str(home / "nuget" / "scratch")
-    env["TMPDIR"] = "/tmp"
+    env["TMPDIR"] = str(tmp)
+    env["TMP"] = str(tmp)
+    env["TEMP"] = str(tmp)
     return env
 
 
@@ -457,6 +472,32 @@ def ensure_session_dirs(session_id: str) -> Path:
 # Health
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Root-owned scratch area for the /health probes. It is deliberately stable (not
+# a fresh mkdtemp) so dotnet's first-run sentinels persist and probes stay fast,
+# and it is mode 0700 root-owned so no session uid can write into it. Without a
+# private TMPDIR a root `dotnet --version` creates
+# /tmp/.dotnet/shm/NuGet-Migrations root-owned, which then breaks EVERY session
+# `dotnet build` (docx_build) with "The system cannot open the device or file
+# specified. : 'NuGet-Migrations'".
+_PROBE_ROOT = Path("/tmp/.sb-probe")
+
+
+def _probe_env() -> dict:
+    env = dict(os.environ)
+    for sub in ("tmp", "home"):
+        try:
+            d = _PROBE_ROOT / sub
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    env["TMPDIR"] = str(_PROBE_ROOT / "tmp")
+    env["TMP"] = env["TMPDIR"]
+    env["TEMP"] = env["TMPDIR"]
+    env["HOME"] = str(_PROBE_ROOT / "home")
+    return env
+
+
 @app.route("/health", methods=["GET"])
 def health() -> Response:
     """Health check endpoint."""
@@ -469,8 +510,11 @@ def health() -> Response:
         "isolation": os.geteuid() == 0,
     }
 
+    probe_env = _probe_env()
     try:
-        subprocess.run(["node", "--version"], capture_output=True, check=True, timeout=5)
+        subprocess.run(
+            ["node", "--version"], capture_output=True, check=True, timeout=5, env=probe_env
+        )
         checks["node"] = True
     except Exception:
         pass
@@ -482,13 +526,18 @@ def health() -> Response:
         pass
 
     try:
-        subprocess.run(["libreoffice", "--version"], capture_output=True, check=True, timeout=5)
+        subprocess.run(
+            ["libreoffice", "--version"], capture_output=True, check=True, timeout=10,
+            env=probe_env,
+        )
         checks["libreoffice"] = True
     except Exception:
         pass
 
     try:
-        subprocess.run(["dotnet", "--version"], capture_output=True, check=True, timeout=5)
+        subprocess.run(
+            ["dotnet", "--version"], capture_output=True, check=True, timeout=20, env=probe_env
+        )
         checks["dotnet"] = True
     except Exception:
         pass
@@ -580,159 +629,23 @@ def exec_python_stream():
 # Shell Execution
 # ═══════════════════════════════════════════════════════════════════════════════
 
-BLACKLISTED_SHELL_PATTERNS = [
-    re.compile(r"rm\s+-rf\s+/", re.IGNORECASE),
-    re.compile(r"rm\s+-rf\s+/\*", re.IGNORECASE),
-    re.compile(r"mkfs\.", re.IGNORECASE),
-    re.compile(r":\(\)\{\s*:\|:&\s*\};:", re.IGNORECASE),
-    re.compile(r"dd\s+if=/dev/zero", re.IGNORECASE),
-    re.compile(r">\s*/dev/sda", re.IGNORECASE),
-    re.compile(r"curl\s+.*\|\s*sh", re.IGNORECASE),
-    re.compile(r"wget\s+.*\|\s*sh", re.IGNORECASE),
-    re.compile(r"base64\s+.*\|\s*sh", re.IGNORECASE),
-    re.compile(r"printf\s+.*\|\s*sh", re.IGNORECASE),
-    re.compile(r"xargs\s+sh", re.IGNORECASE),
-    re.compile(r"eval\s+", re.IGNORECASE),
-    re.compile(r"exec\s+sh", re.IGNORECASE),
-    re.compile(r"\$\(\s*rm\s", re.IGNORECASE),
-    re.compile(r"chmod\s+[0-7]*777", re.IGNORECASE),
-    re.compile(r"chown\s+.*root", re.IGNORECASE),
-    re.compile(r"/etc/passwd", re.IGNORECASE),
-    re.compile(r"/etc/shadow", re.IGNORECASE),
-    # Shell is the one path that bypasses the file-tool path validator (audit
-    # 2.3). Block obvious attempts to read/patch the API server, read other
-    # sessions' data, or introspect the host/processes. This is defense-in-depth,
-    # not airtight: a determined caller can evade string matching, which is why
-    # OS-level execution containment (separate container / bwrap / Landlock) is
-    # the real fix for findings 2.1 and 2.3.
-    #
-    # /app/lib and /app/scripts are server code: always blocked. /app/skills is
-    # the user-facing skill/asset tree (mounted read-only, and already served by
-    # file_read). Blocking it outright forced the agent to work around file_read
-    # truncation by shelling out to `grep /app/skills/...` — which then hit this
-    # policy and 403'd. So /app/skills is allowed for *read-only* commands only;
-    # see _is_shell_skills_readonly. Anything that writes to / executes from
-    # /app/skills continues to be blocked.
-    re.compile(r"/app/(lib|scripts)", re.IGNORECASE),
-    re.compile(r"/proc/(self|\d+)/(environ|fd|maps|mem)", re.IGNORECASE),
-    re.compile(r"/sys/(kernel|class|devices)", re.IGNORECASE),
-    re.compile(r"/\.dockerenv", re.IGNORECASE),
-    re.compile(r">+\s*/app\b", re.IGNORECASE),
-]
-
-
-# A conservative PATH for session shell commands: user toolchain locations only.
-# No write access to /app, /etc, /usr/local/bin etc. is implied by PATH; this
-# just avoids leaking odd host binaries into the session env.
-RESTRICTED_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-
-def _is_shell_skills_readonly(command: str) -> bool:
-    """Return True if `command` touches /app/skills only in read-only ways.
-
-    /app/skills is the user-facing skill/asset tree (mounted read-only in the
-    container) and file_read already serves it. But because file_read used to
-    truncate large files (e.g. skills/docx/.../Example.cs, ~36k chars), the
-    agent fell back to `grep -n -A 30 ... /app/skills/... | head` — which the
-    blanket /app/(lib|scripts|skills) pattern blocked. We now allow read-only
-    shell access to /app/skills so that fallback works; anything that writes
-    to, redirects into, or executes files under /app/skills is still blocked.
-
-    Defense-in-depth only — string matching is evadable; the read-only mount
-    is the real guarantee.
-    """
-    if "/app/skills" not in command and "skills/" not in command:
-        return False
-
-    # Redirect operators that would write/truncate/clobber a file. `>>` and `>`
-    # at the start of a redirect are the obvious cases; also catch `tee` which
-    # writes its stdin to a file argument.
-    if re.search(r">>{0,1}\s*/app/skills", command, re.IGNORECASE):
-        return False
-    if re.search(r">\s*['\"]?/app/skills", command, re.IGNORECASE):
-        return False
-    if re.search(r"\btee\b", command, re.IGNORECASE):
-        return False
-    # Writing modes of dd / cp / mv / install / rsync targeting /app/skills.
-    if re.search(r"\bdd\b.*of=/app/skills", command, re.IGNORECASE):
-        return False
-    if re.search(r"\b(cp|mv|install|rsync)\b.*\s+/app/skills", command, re.IGNORECASE):
-        return False
-
-    # Commands that execute a file (i.e. treat a /app/skills path as a program
-    # to run, not as data). The blocked-but-relevant forms are a bare path
-    # invocation, `source`/`.`, `sh`/`bash`/`python`/`node`/`dotnet` with the
-    # skills path as a script argument. Reading tools (grep/sed -n/cat/head/
-    # tail/awk/wc/file/strings/cut/tr/less) are allowed.
-    exec_invokers = [
-        r"^\s*/app/skills/\S+",                       # run the file directly
-        r"\b(source|\.)\s+/app/skills",               # shell source
-        r"\b(sh|bash|dash|zsh|ksh)\s+/app/skills",
-        r"\b(python3?|pypy3?)\s+/app/skills",
-        r"\b(node|npm|npx)\s+/app/skills",
-        r"\b(dotnet)\s+\S+\s+/app/skills",            # dotnet <cmd> <script>
-        r"\b(perl|ruby)\s+/app/skills",
-        r"\bexec\s+/app/skills",
-    ]
-    for pat in exec_invokers:
-        if re.search(pat, command, re.IGNORECASE):
-            return False
-
-    return True
-
-
-def is_shell_blacklisted(command: str) -> bool:
-    for pattern in BLACKLISTED_SHELL_PATTERNS:
-        if pattern.search(command):
-            return True
-    # /app/skills is allowed only for read-only commands; anything else that
-    # touches it (writes/redirects/exec) is blocked. /app/lib and /app/scripts
-    # are blocked unconditionally (handled by BLACKLISTED_SHELL_PATTERNS).
-    if ("/app/skills" in command or "skills/" in command) and not _is_shell_skills_readonly(command):
-        return True
-    return False
-
-
 # ── Shell egress defense-in-depth ─────────────────────────────────────────────
 # `sh -c` cannot be intercepted at the socket level (unlike ipython, which runs
-# through the patched Python wrapper), so we pre-scan the command for private
-# targets: literal private/loopback/link-local IPs, curl/wget flags that bypass
-# normal DNS resolution (--resolve/--connect-to/--interface pin an address even
-# for a public hostname), AND hostnames found in URLs / bare host:port tokens
-# that DNS-resolve to a private/loopback/link-local range. This complements the
-# Python-level socket guard. It is string+resolution matching, NOT a security
-# boundary: obfuscation, encoding or a protocol other than http(s) can evade
-# it, and the real containment is the per-session UID + container netns +
+# through the patched Python wrapper), so we pre-scan the command. The target
+# extraction + decisions live in python_exec (pure/stdlib, unit-tested):
+#   * URLs, bare host:port tokens, scp/rsync user@host:path forms and bare
+#     host arguments of network client programs are extracted as targets;
+#   * a target is blocked when it is RFC1918 / link-local / metadata / CGNAT,
+#     or a hostname that DNS-resolves to one;
+#   * loopback is allowed so a session can query the dev server it started
+#     itself, except the sandbox's own service ports (8080);
+#   * a private IP in a NON-network command (grep/sed/echo/writing a config) is
+#     data, not egress, and is not blocked;
+#   * curl/wget flags that pin an address (--resolve/--connect-to/...) block.
+# It is string+resolution matching, NOT a security boundary: obfuscation can
+# evade it, and the real containment is the per-session UID + container netns +
 # host/gluetun firewall. NOTE: no HTTP(S)_PROXY env vars are exported to shell
 # subprocesses; this scan is all the shell path has.
-import ipaddress as _ipaddress
-
-_PRIVATE_IP_RE = re.compile(
-    r"(?:^|[\s'\"])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
-    r"192\.168\.\d{1,3}\.\d{1,3}|"
-    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
-    r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
-    r"169\.254\.\d{1,3}\.\d{1,3})(?:[\s'\"]|$)",
-    re.IGNORECASE,
-)
-# Flags that let curl/wget reach an arbitrary address despite a public URL.
-_EGRESS_BYPASS_FLAGS = re.compile(
-    r"(?:--resolve|--connect-to|--interface|--dns-servers|-k|--insecure|"
-    r"--no-check-certificate|--local-port)", re.IGNORECASE,
-)
-
-
-def shell_command_has_blocked_egress(command: str) -> bool:
-    """True when the shell command visibly targets a private/LAN address,
-    resolves to one, or uses flags that could bypass the egress policy."""
-    if _PRIVATE_IP_RE.search(command):
-        return True
-    if _EGRESS_BYPASS_FLAGS.search(command):
-        return True
-    for host in extract_shell_hosts(command):
-        if hostname_is_blocked(host):
-            return True
-    return False
 
 
 @app.route("/exec/shell", methods=["POST"])
