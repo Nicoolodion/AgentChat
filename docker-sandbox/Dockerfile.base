@@ -37,6 +37,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates gnupg \
     libc6 libgcc-s1 libicu72 liblttng-ust1 libssl3 libstdc++6 libunwind8 zlib1g \
+    # libatomic1: Playwright ships its own Node driver
+    # (/usr/local/lib/python3.12/site-packages/playwright/driver/node) which is
+    # linked against libatomic.so.1. It is NOT pulled in by the python:3.12-slim
+    # base or by nodejs.org's tarball, so `python -m playwright install` died
+    # with "error while loading shared libraries: libatomic.so.1" (exit 127)
+    # before it could install anything.
+    libatomic1 \
     # libgomp1: OpenMP runtime — used by the CPU torch/opencv/onnxruntime stacks
     # pulled in for the in-sandbox PP-OCRv6 OCR engine.
     libgomp1 \
@@ -160,7 +167,11 @@ RUN python -m venv /opt/pptd-venv \
 # version that does not exist on the registry (e.g. dist-tag glitch 1.61.1) and
 # breaks the build. Using the pip package's CLI guarantees the browser build
 # matches the installed driver version.
-RUN python -m playwright install --with-deps chromium \
+# The `--version` call spawns the bundled driver/node first, so a missing
+# shared library (libatomic1 — see the apt list above) fails here with a clear
+# loader error instead of midway through the browser install.
+RUN python -m playwright --version \
+    && python -m playwright install --with-deps chromium \
     && chown -R sandbox:sandbox /ms-playwright
 
 WORKDIR /app
