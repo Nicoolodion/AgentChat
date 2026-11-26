@@ -16,6 +16,8 @@ import { getModeForRoom } from "./memory";
 import { logAction, readPersonality } from "./memory";
 import { routeMessage, type MatrixOutput } from "./modes";
 import { resolveOwner } from "./modes";
+import { getPersonaByRoom } from "./personas";
+import { runPersonaMessage } from "./persona-run";
 import { setOutputSink } from "./output-sink";
 import { registerMatrixOutput } from "./matrix-tool";
 import { startTaskScheduler, setSchedulerOutput } from "./scheduler";
@@ -172,7 +174,10 @@ class MatrixBot implements MatrixOutput {
     const { listTasks, deleteTask } = await import("./tasks");
     const tasks = await listTasks();
     for (const task of tasks) {
-      if (task.schedule === "immediate" && !task.targetRoom) {
+      // Only prune tasks that were NEVER armed (nextRunAt null). A pending
+      // immediate task has nextRunAt set and is about to run; deleting it here
+      // would silently drop the operator's request across a restart.
+      if (task.schedule === "immediate" && !task.targetRoom && task.nextRunAt === null) {
         await deleteTask(task.id).catch(() => undefined);
         await logAction(`startup: deleted stale task ${task.id} (${task.name})`).catch(() => undefined);
       }
@@ -208,6 +213,13 @@ class MatrixBot implements MatrixOutput {
       } catch (err) {
         if (syncAbort) break;
         console.warn(`[Matrix Bot] sync error (retry in ${backoffMs}ms):`, (err as Error).message);
+        // A revoked/rotated token would otherwise retry forever: drop the cache
+        // so the next attempt logs in again from username/password.
+        const errcode = (err as { errcode?: string }).errcode;
+        if (errcode === "M_UNKNOWN_TOKEN" || errcode === "M_MISSING_TOKEN") {
+          const { invalidateToken } = await import("./client");
+          await invalidateToken().catch(() => undefined);
+        }
         await sleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 60_000);
         if (backoffMs >= 30_000) client.resetSync();
@@ -239,6 +251,22 @@ class MatrixBot implements MatrixOutput {
           return;
         }
 
+        // A persona's dedicated room talks to that persona (its own personality,
+        // chat/session and memory), not the generic agent runtime.
+        const persona = await getPersonaByRoom(roomId).catch(() => null);
+        if (persona) {
+          await this.typing(roomId, true).catch(() => undefined);
+          try {
+            const result = await runPersonaMessage(persona, inbound.body, { postToMatrix: true });
+            if (result.error && result.error !== "busy") {
+              await this.notice(roomId, `Error: ${result.error}`).catch(() => undefined);
+            }
+          } finally {
+            await this.typing(roomId, false).catch(() => undefined);
+          }
+          return;
+        }
+
         const mode: RuntimeMode = await getModeForRoom(roomId);
         await routeMessage(inbound, mode, this).catch(async (err) => {
           await this
@@ -257,9 +285,17 @@ function parseRoomMap(): Record<string, { role: "general" | "control" | "thought
   const raw = env.MATRIX_ROOM_MAP;
   if (!raw) return out;
   for (const pair of raw.split(",")) {
-    const [roomId, role] = pair.split(":").map((s) => s.trim());
+    // Room IDs/aliases contain a colon ("!opaque:server"), so split on the LAST
+    // one: "<roomId>:<role>".
+    const trimmed = pair.trim();
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0) continue;
+    const roomId = trimmed.slice(0, sep).trim();
+    const role = trimmed.slice(sep + 1).trim();
     if (!roomId) continue;
-    out[roomId] = { role: (role as "general" | "control" | "thoughts") || "general" };
+    out[roomId] = {
+      role: role === "control" || role === "thoughts" ? role : "general",
+    };
   }
   return out;
 }

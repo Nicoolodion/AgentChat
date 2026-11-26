@@ -16,7 +16,7 @@
  *       temporary/           — files, 14-day TTL (default for storage tools)
  *       permanent/           — files, never expire
  */
-import { join, normalize, resolve } from "node:path";
+import { join, normalize, resolve, sep } from "node:path";
 import { readFile, writeFile, readdir, stat, rm, mkdir } from "node:fs/promises";
 
 import type { Persona } from "./personas";
@@ -31,8 +31,14 @@ function isSafePath(p: string): boolean {
 }
 
 function resolveMemoryPath(base: string, relPath: string): string {
-  const full = resolve(join(base, normalize(relPath)));
-  if (!full.startsWith(base)) throw new Error("Path traversal blocked");
+  // Resolve BOTH sides: `matrixDir()` returns a relative path by default
+  // ("data/matrix"), so comparing the absolute resolved target against a raw
+  // relative base would reject every legitimate path.
+  const absBase = resolve(base);
+  const full = resolve(join(absBase, normalize(relPath)));
+  if (full !== absBase && !full.startsWith(absBase + sep)) {
+    throw new Error("Path traversal blocked");
+  }
   return full;
 }
 

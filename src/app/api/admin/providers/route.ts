@@ -14,6 +14,8 @@ import {
 
 const providerInputSchema = z.object({
   id: z.string().min(1).max(64),
+  /** Previous id, sent when the admin renamed the provider so its stored key survives. */
+  originalId: z.string().max(64).optional(),
   displayName: z.string().max(80).optional(),
   baseUrl: z.string().min(1).max(500),
   prefix: z.string().max(64).optional(),
@@ -74,7 +76,7 @@ export async function PUT(request: Request) {
       adminOnly: entry.adminOnly === true ? true : undefined,
       apiKey:
         entry.apiKey === undefined
-          ? existingById.get(entry.id.trim())?.apiKey ?? ""
+          ? existingById.get((entry.originalId ?? "").trim() || entry.id.trim())?.apiKey ?? ""
           : entry.apiKey === null
             ? ""
             : entry.apiKey.trim(),

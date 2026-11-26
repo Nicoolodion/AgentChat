@@ -162,7 +162,10 @@ export async function createWithZdrFallback<T>(
   try {
     return { result: await run(getClientFor(provider, { wireFormat: opts?.wireFormat })), zdrFallback: false };
   } catch (error) {
-    if (provider.config.headers?.["x-cmd-zdr"] === undefined || !isZdrNoProvidersError(error)) {
+    const hasZdrHeader = Object.keys(provider.config.headers ?? {}).some(
+      (k) => k.toLowerCase() === "x-cmd-zdr",
+    );
+    if (!hasZdrHeader || !isZdrNoProvidersError(error)) {
       throw error;
     }
     console.warn(
@@ -524,6 +527,7 @@ export async function generateChatTitle({
   assistantMessage,
   model,
   fallbackModel,
+  viewerIsAdmin,
 }: {
   userMessage: string;
   assistantMessage: string;
@@ -535,6 +539,11 @@ export async function generateChatTitle({
    * when TITLE_MODEL was never configured for the providers in use.
    */
   fallbackModel?: string;
+  /**
+   * Viewer role. When false, a title model that routes to an admin-only
+   * provider is skipped (the user's text must not be sent there).
+   */
+  viewerIsAdmin?: boolean;
 }): Promise<string> {
   await reloadProviders();
   await reloadAppSettings();
@@ -546,6 +555,7 @@ export async function generateChatTitle({
   }
 
   for (const titleModel of candidates) {
+    if (viewerIsAdmin === false && !isModelAllowedForViewer(titleModel, false)) continue;
     const route = resolveProviderForModel(titleModel);
     if (!route || !route.provider.active) continue;
 

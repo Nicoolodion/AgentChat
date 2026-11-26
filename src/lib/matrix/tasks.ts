@@ -52,6 +52,13 @@ export async function createTask(input: CreateTaskInput): Promise<MatrixTask> {
   const mode: RuntimeMode = input.mode && isRuntimeMode(input.mode) ? input.mode : "agent";
   const now = new Date().toISOString();
   const schedule = (input.schedule ?? "immediate").trim() || "immediate";
+  // Reject malformed schedules here so a bad expression cannot be stored as a
+  // task that is listed but never runs (the admin API validated separately).
+  if (!isValidSchedule(schedule)) {
+    throw new Error(
+      `Invalid schedule "${schedule}". Use "immediate", an ISO timestamp, or a 5-field cron expression.`,
+    );
+  }
   const task: MatrixTask = {
     id: `task-${randomBytes(6).toString("hex")}`,
     name: input.name.slice(0, 120) || "Untitled task",
@@ -128,14 +135,17 @@ export async function recordTaskRun(
     task.lastRunAt = record.startedAt;
     task.runCount += 1;
     task.updatedAt = new Date().toISOString();
-    if (record.status === "completed" || record.status === "failed") {
+    if (task.status === "paused") {
+      // A user paused the task while this run was in flight. Do not let the
+      // completion resurrect it: record the run, but stay paused/dormant.
+      task.nextRunAt = null;
+    } else if (record.status === "completed" || record.status === "failed") {
       task.status = record.status === "failed" ? "failed" : "pending";
       // Reschedule recurring tasks; one-time timestamps go dormant.
       const isRecurring = isRecurringSchedule(task.schedule);
       task.nextRunAt = isRecurring
         ? computeNextRun(task.schedule, new Date())?.toISOString() ?? null
         : null;
-      if (task.status === "failed") task.status = "failed";
     } else {
       task.status = "running";
     }

@@ -30,7 +30,9 @@ export async function GET(request: Request) {
 
   const url = new URL(request.url);
   const status = url.searchParams.get("status") ?? "recent";
-  const limit = Math.min(Number(url.searchParams.get("limit") ?? "30"), 100);
+  const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "30", 10);
+  // A non-numeric/negative ?limit= must not reach Prisma as NaN (500).
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 30;
 
   const where = status === "active"
     ? { userId: auth.userId, status: { in: ["queued", "running"] } }

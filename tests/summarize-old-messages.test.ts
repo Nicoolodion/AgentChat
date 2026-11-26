@@ -109,24 +109,15 @@ describe("summarizeOldMessages", () => {
     expect(out.some((m) => m.role === "user" && String(m.content).startsWith("[Earlier"))).toBe(true);
   });
 
-  it("summarizes via the legacy char guard when context length is unknown", () => {
-    const long = "z".repeat(90_000);
-    // Enough messages that the tail walk (recentCount=10) leaves some old.
-    const msgs = [
-      user(long),
-      user("old 1"),
-      assistant("old a1"),
-      user("old 2"),
-      assistant("old a2"),
-      user("old 3"),
-      assistant("old a3"),
-      user("old 4"),
-      assistant("old a4"),
-      user("old 5"),
-      assistant("old a5"),
-      user("recent ask"),
-      assistant("recent answer"),
-    ];
+  it("uses the default token budget when context length is unknown", () => {
+    // ~880k chars ≈ 220k tokens, above the default 256k-token budget's 80% mark.
+    const long = "z".repeat(880_000);
+    const msgs: ChatCompletionMessageParam[] = [user(long)];
+    // Enough small turns that the tail walk (recentCount=12) leaves some old.
+    for (let i = 0; i < 20; i++) {
+      msgs.push(user(`old ${i}`), assistant(`old a${i}`));
+    }
+    msgs.push(user("recent ask"), assistant("recent answer"));
     const out = summarizeOldMessages(msgs);
     expect(out[0].role).toBe("user");
     expect(String(out[0].content)).toContain("[Earlier conversation summarized]");

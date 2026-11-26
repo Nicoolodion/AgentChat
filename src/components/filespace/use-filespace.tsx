@@ -1071,10 +1071,11 @@ export function FilespaceProvider({ children }: { children: ReactNode }) {
         `/api/filespace/workspaces/${workspaceId}/entries/${entry.id}/content${query}`,
       );
       if (!response.body) throw new Error("The server returned an empty body.");
-      const blob = await decryptStreamToBlob(response.body, fileKey, {
-        expectedSize: version ? undefined : entry.meta.size,
-        onProgress,
-      });
+      // No expectedSize here: rolling back to an older version updates the
+      // server-side ciphertext but cannot rewrite the encrypted metadata, so
+      // the stored size is legitimately stale. Chunk framing + per-chunk GCM
+      // tags + the trailing-data check already guarantee integrity.
+      const blob = await decryptStreamToBlob(response.body, fileKey, { onProgress });
       return { blob, meta: entry.meta };
     },
     [requireKey],

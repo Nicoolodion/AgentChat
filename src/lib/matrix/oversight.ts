@@ -212,14 +212,24 @@ async function cmdRoomInfo(input: InboundMessage): Promise<string> {
 }
 
 /** Parse MATRIX_ROOM_MAP "roomId:role,..." into a lookup. */
-export function parseRoomMap(): Record<string, { role: import("./types").RoomRole }> {
+export function parseRoomMap(
+  rawMap: string | undefined = env.MATRIX_ROOM_MAP,
+): Record<string, { role: import("./types").RoomRole }> {
   const out: Record<string, { role: import("./types").RoomRole }> = {};
-  const raw = env.MATRIX_ROOM_MAP;
+  const raw = rawMap;
   if (!raw) return out;
   for (const pair of raw.split(",")) {
-    const [roomId, role] = pair.split(":").map((s) => s.trim());
+    // Room IDs/aliases contain a colon ("!opaque:server"), so split on the LAST
+    // one: "<roomId>:<role>".
+    const trimmed = pair.trim();
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0) continue;
+    const roomId = trimmed.slice(0, sep).trim();
+    const role = trimmed.slice(sep + 1).trim();
     if (!roomId) continue;
-    out[roomId] = { role: (role as import("./types").RoomRole) || "general" };
+    out[roomId] = {
+      role: role === "control" || role === "thoughts" ? (role as import("./types").RoomRole) : "general",
+    };
   }
   return out;
 }

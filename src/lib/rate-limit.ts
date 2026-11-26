@@ -25,7 +25,9 @@ export async function enforceRateLimit(
   // concurrent requests at window rollover each passed the cap.
   const reset = await prisma.rateLimitBucket.updateMany({
     where: { key, resetAt: { lte: now } },
-    data: { count: 1, resetAt },
+    // Reset to 0: the current request is charged by the reincrement below.
+    // Writing 1 here double-counted it (and made maxRequests === 1 always fail).
+    data: { count: 0, resetAt },
   });
 
   if (reset.count > 0) {

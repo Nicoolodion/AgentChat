@@ -5,7 +5,7 @@ import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 import { env } from "@/lib/env";
 import { resolveAuthContext } from "@/lib/auth";
 import { sandboxHealthCheck } from "@/lib/agent/sandbox";
-import { normalizeDefaultModel, isModelAllowedForViewer } from "@/lib/providers";
+import { normalizeDefaultModel, isModelAllowedForViewer, reloadProviders } from "@/lib/providers";
 
 let sandboxHealthCache: { ts: number; online: boolean } | null = null;
 const SANDBOX_HEALTH_TTL_MS = 30_000;
@@ -60,6 +60,9 @@ export async function GET(request: Request) {
   }
 
   const isAdmin = isAdminIdentity(auth);
+  // Ensure the admin-only access check below sees the current provider config;
+  // a cold snapshot would let an admin-only default leak to non-admins.
+  await reloadProviders();
   const configuredDefault = normalizeDefaultModel(settings.models.default);
 
   return NextResponse.json({

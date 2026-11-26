@@ -35,6 +35,8 @@ type HeaderRow = { key: string; value: string };
 
 type ProviderRow = {
   key: string;
+  /** Original provider id (empty for a new row); used to preserve the key on rename. */
+  originalId: string;
   id: string;
   displayName: string;
   baseUrl: string;
@@ -88,6 +90,7 @@ function nextKey(): string {
 function toRows(providers: AdminProviderView[]): ProviderRow[] {
   return providers.map((provider) => ({
     key: nextKey(),
+    originalId: provider.id,
     id: provider.id,
     displayName: provider.displayName,
     baseUrl: provider.baseUrl,
@@ -108,6 +111,7 @@ function toRows(providers: AdminProviderView[]): ProviderRow[] {
 function blankRow(): ProviderRow {
   return {
     key: nextKey(),
+    originalId: "",
     id: "",
     displayName: "",
     baseUrl: "",
@@ -181,6 +185,7 @@ export function ProvidersPanel({
       const payload = {
         providers: rows.map((row) => ({
           id: row.id.trim(),
+          originalId: row.originalId.trim() || undefined,
           displayName: row.displayName.trim() || row.id.trim(),
           baseUrl: row.baseUrl.trim(),
           prefix: row.prefix.trim() || undefined,

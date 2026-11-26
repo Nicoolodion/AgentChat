@@ -175,9 +175,10 @@ export function EntryPreviewModal({
           kind === "video" ||
           kind === "audio"
         ) {
-          // Give the object URL the expected MIME so the browser renders it,
-          // while the iframe below is sandboxed so a mislabeled HTML payload
-          // cannot run script in the app origin.
+          // Give the object URL the expected MIME so the browser renders it.
+          // Only PDFs use an <iframe> (with a forced application/pdf type);
+          // images/video/audio use their own elements and text is rendered
+          // escaped, so a mislabeled HTML payload is never executed.
           const viewBlob = new Blob([decrypted], {
             type:
               kind === "pdf"

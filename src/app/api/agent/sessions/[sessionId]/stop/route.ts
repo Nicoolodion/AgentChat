@@ -47,8 +47,13 @@ export async function POST(
       // No/empty body — hard stop as before.
     }
     if (graceful) {
-      requestGracefulStop(sessionId);
-      return NextResponse.json({ stopped: true, graceful: true });
+      // Only arm a graceful stop when a run is actually active; arming it on an
+      // idle session would poison the NEXT run after its first tool round.
+      if (agentSignals.has(sessionId)) {
+        requestGracefulStop(sessionId);
+        return NextResponse.json({ stopped: true, graceful: true });
+      }
+      return NextResponse.json({ stopped: false, graceful: true });
     }
 
     // Abort the in-flight LLM stream if any. The orchestrator's own abort

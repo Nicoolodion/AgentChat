@@ -7,7 +7,7 @@ import { getChatByIdForUser } from "@/lib/chat-store";
 import { decryptString } from "@/lib/crypto";
 import { prisma } from "@/lib/prisma";
 import { sandboxCreateWorkspace, sandboxHealthCheck } from "@/lib/agent/sandbox";
-import { createHostWorkspace } from "@/lib/agent/workspace";
+import { createHostWorkspace, deleteHostWorkspace } from "@/lib/agent/workspace";
 import { toClientSession } from "@/lib/agent/session-view";
 
 const createSchema = z.object({
@@ -96,6 +96,12 @@ export async function POST(request: Request) {
       where: { chatId },
     });
 
+    // A session that is currently running must never be reset to idle: that
+    // would let a second concurrent run claim it and lose the live run's status.
+    if (existing && ACTIVE_STATUSES.includes(existing.status)) {
+      return NextResponse.json({ session: toClientSession(existing) }, { status: 200 });
+    }
+
     if (existing && chat.agentModeLocked === true) {
       // Reactivate — preserves tool calls and artifacts history
       const reactivated = await prisma.agentSession.update({
@@ -114,6 +120,9 @@ export async function POST(request: Request) {
     }
 
     if (existing) {
+      // Remove the old workspace directory too; otherwise it lingers on disk
+      // forever (cleanupOldWorkspaces only walks surviving session rows).
+      await deleteHostWorkspace(existing.id).catch(() => undefined);
       await prisma.agentSession.delete({ where: { id: existing.id } });
     }
 

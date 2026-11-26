@@ -93,9 +93,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isUnsafeKey(key: string | number): boolean {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
 export function getAtPath(obj: unknown, path: (string | number)[]): unknown {
   let current: unknown = obj;
   for (const key of path) {
+    if (isUnsafeKey(key)) return undefined;
     if (Array.isArray(current)) {
       const index = toIndex(key);
       if (index === null) return undefined;
@@ -121,6 +126,7 @@ export function setAtPath(
   for (let i = 0; i < path.length - 1; i++) {
     const key = path[i];
     const nextKey = path[i + 1];
+    if (isUnsafeKey(key)) return;
 
     if (Array.isArray(current)) {
       const index = toIndex(key);
@@ -133,7 +139,7 @@ export function setAtPath(
       current = next;
     } else if (isPlainObject(current)) {
       const prop = String(key);
-      let next = current[prop];
+      let next = Object.prototype.hasOwnProperty.call(current, prop) ? current[prop] : undefined;
       if (!Array.isArray(next) && !isPlainObject(next)) {
         next = isArrayIndexKey(nextKey) ? [] : {};
         current[prop] = next;
@@ -145,9 +151,14 @@ export function setAtPath(
   }
 
   const lastKey = path[path.length - 1];
+  if (isUnsafeKey(lastKey)) return;
   if (Array.isArray(current)) {
     const index = toIndex(lastKey);
     if (index === null) return;
+    // Grow only up to the target index; a huge attacker-supplied index must not
+    // allocate a giant sparse array (or loop billions of times).
+    const maxGrow = current.length + 10_000;
+    if (index > maxGrow) return;
     while (current.length < index) current.push(null);
     current[index] = value;
   } else if (isPlainObject(current)) {

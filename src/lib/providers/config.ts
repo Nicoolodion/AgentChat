@@ -13,6 +13,8 @@ import { dirname, join } from "node:path";
 
 import { z } from "zod";
 
+import { randomBytes } from "node:crypto";
+
 import { env } from "@/lib/env";
 
 import type { ProviderConfig, ResolvedProvider } from "./types";
@@ -21,7 +23,12 @@ import { getProviderBehaviors } from "./types";
 const providerSchema = z.object({
   id: z.string().min(1),
   displayName: z.string().min(1).optional(),
-  baseUrl: z.string().url(),
+  baseUrl: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith("http://") || u.startsWith("https://"), {
+      message: "baseUrl must use http:// or https://",
+    }),
   apiKey: z.string().optional(),
   apiKeyEnv: z.string().min(1).optional(),
   prefix: z.string().min(1).optional(),
@@ -247,7 +254,7 @@ export async function saveProviderConfigFile(entries: ProviderConfig[]): Promise
     })),
   };
 
-  const tmp = `${file}.tmp-${process.pid}`;
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   await rename(tmp, file);
 

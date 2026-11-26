@@ -22,6 +22,8 @@ import { dirname, join } from "node:path";
 
 import { z } from "zod";
 
+import { randomBytes } from "node:crypto";
+
 import { env } from "@/lib/env";
 
 export type AppModelSettings = {
@@ -214,7 +216,7 @@ export async function saveAppSettings(next: AppSettings): Promise<AppSettings> {
     },
   } satisfies SettingsFileShape;
 
-  const tmp = `${file}.tmp-${process.pid}`;
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   await rename(tmp, file);
 

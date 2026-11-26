@@ -57,7 +57,17 @@ export function isConfigured(): boolean {
 export function isOwner(sender: string): boolean {
   const owner = env.MATRIX_OWNER_USER_ID;
   if (!owner) return false;
-  return sender === owner || sender.toLowerCase() === owner.toLowerCase();
+  // User IDs are `@localpart:server`. The localpart is case-sensitive (a
+  // case-insensitive compare would trust a different account), while the
+  // server-name part is case-insensitive per the Matrix spec.
+  const split = (id: string): { local: string; server: string } | null => {
+    const m = /^(@[^:]+):(.+)$/.exec(id);
+    return m ? { local: m[1], server: m[2].toLowerCase() } : null;
+  };
+  const a = split(sender);
+  const b = split(owner);
+  if (!a || !b) return sender === owner;
+  return a.local === b.local && a.server === b.server;
 }
 
 /** Cache + load the bot's access token so it survives restarts. */
@@ -115,6 +125,51 @@ export async function botUserId(): Promise<string> {
 }
 
 let activeSync: SyncState = {};
+
+// ── Persisted /sync state + event dedupe ─────────────────────────────────
+// Without persisting `next_batch`, every process restart (deploys happen often)
+// re-fetches the recent timeline and re-dispatches the owner's last messages —
+// duplicate agent runs and replies. Persist the token (and a bounded set of
+// recently handled event ids, which also covers resetSync/reconnect) so a
+// restart resumes where it left off.
+const SYNC_STATE_FILE = "sync.json";
+const SEEN_EVENT_LIMIT = 500;
+const seenEventIds = new Set<string>();
+let syncHydrated = false;
+
+async function hydrateSyncState(): Promise<void> {
+  if (syncHydrated) return;
+  syncHydrated = true;
+  try {
+    const stored = await readJsonFile<{ since?: string; seen?: string[] }>(
+      matrixDir(SYNC_STATE_FILE),
+      {},
+    );
+    if (stored.since) activeSync.since = stored.since;
+    for (const id of stored.seen ?? []) seenEventIds.add(id);
+  } catch {
+    // Corrupt/missing state: start fresh.
+  }
+}
+
+async function persistSyncState(): Promise<void> {
+  await writeJsonFileAtomic(matrixDir(SYNC_STATE_FILE), {
+    since: activeSync.since,
+    seen: Array.from(seenEventIds).slice(-SEEN_EVENT_LIMIT),
+  }).catch(() => undefined);
+}
+
+function rememberEvent(eventId: string): boolean {
+  if (!eventId) return true;
+  if (seenEventIds.has(eventId)) return false;
+  seenEventIds.add(eventId);
+  while (seenEventIds.size > SEEN_EVENT_LIMIT * 2) {
+    const oldest = seenEventIds.values().next().value;
+    if (oldest === undefined) break;
+    seenEventIds.delete(oldest);
+  }
+  return true;
+}
 
 function authHeaders(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
@@ -488,6 +543,7 @@ type InboundEvent = {
 
 /** Perform one incremental /sync poll. Returns only m.room.message text events. */
 export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
+  await hydrateSyncState();
   const token = await resolveToken();
   const query: Record<string, string | number | boolean | undefined> = {
     timeout: timeoutMs,
@@ -517,6 +573,7 @@ export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
       const mxcUrl = typeof content.url === "string" ? content.url : undefined;
       const info = content.info as { mimetype?: string; size?: number; w?: number; h?: number } | undefined;
       if (!body.trim() && !mxcUrl) continue;
+      if (!rememberEvent(ev.event_id ?? "")) continue;
       events.push({
         eventId: ev.event_id ?? "",
         sender: ev.sender ?? "",
@@ -533,6 +590,7 @@ export async function syncOnce(timeoutMs = 9000): Promise<SyncResult> {
     rooms.push({ roomId, name, events });
   }
   const invites = Object.keys(res.rooms?.invite ?? {});
+  await persistSyncState();
   return { rooms, invites };
 }
 

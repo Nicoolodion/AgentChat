@@ -36,6 +36,7 @@ import {
   flushLiveSegments,
   markLiveToolStarted,
   truncateLiveContent,
+  truncateLiveReasoning,
 } from "./live-state";
 import {
   AgentArtifactKind,
@@ -130,7 +131,16 @@ export type SseController = {
   close: () => void;
 };
 
-const MAX_CONVERSATION_CHARS = 80000;
+// Default context budget (TOKENS) used when the provider catalog does not
+// report a model's context window. The old fallback was 80k *characters*
+// (~20k tokens), which made compaction fire every few tool rounds on models
+// with 128k+ windows and shredded evidence into 200-char fragments — the
+// "agent forgot what it already did" failure mode. Override per deployment
+// with AGENT_DEFAULT_CONTEXT_TOKENS; never go below 16k.
+const DEFAULT_CONTEXT_TOKENS =
+  Number(process.env.AGENT_DEFAULT_CONTEXT_TOKENS) > 0
+    ? Math.max(16_000, Number(process.env.AGENT_DEFAULT_CONTEXT_TOKENS))
+    : 256_000;
 
 const MAX_ITERATIONS =
   Number(process.env.AGENT_MAX_ITERATIONS) > 0 ? Number(process.env.AGENT_MAX_ITERATIONS) : 250;
@@ -154,8 +164,19 @@ const MAX_FILE_TOOL_RESULT_CHARS = 80_000;
 const MAX_WEB_FETCH_TOOL_RESULT_CHARS = WEB_FETCH_MAX_OUTPUT_CHARS + 40_000;
 
 // Cap on how many recent full tool-call rounds are kept verbatim after a
-// compaction pass. Older rounds are reduced to a one-line digest.
-const COMPACT_KEEP_ROUNDS = 6;
+// compaction pass. Older rounds are reduced to a digest. 15 keeps a full
+// research/verification arc available so the model doesn't rebuild state.
+const COMPACT_KEEP_ROUNDS =
+  Number(process.env.AGENT_COMPACT_KEEP_ROUNDS) > 0
+    ? Number(process.env.AGENT_COMPACT_KEEP_ROUNDS)
+    : 15;
+
+// Character budgets for the compaction digests. Tool output keeps a head+tail
+// slice so identifiers/effect sizes at either end survive; user instructions and
+// assistant reasoning (which carries the plan) are preserved at full length.
+const COMPACT_TOOL_DIGEST_CHARS = 600;
+const COMPACT_USER_DIGEST_CHARS = 2_000;
+const COMPACT_ASSISTANT_DIGEST_CHARS = 2_000;
 
 // Persist the working plan snapshot at most every N seconds (plan.md can be
 // rewritten by the model several times per minute; avoid hammering the DB).
@@ -554,6 +575,46 @@ function makePlanPersister(sessionId: string) {
 }
 
 /**
+ * Head+tail slice used by the compaction digests. Keeping both ends preserves
+ * the identifiers/PII/effect sizes that usually sit at the start of a tool
+ * payload and the conclusions that usually sit at the end, instead of the old
+ * "first 160 chars" slice that destroyed the evidence the model needed.
+ */
+function digestText(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  const head = Math.ceil(budget * 0.7);
+  const tail = Math.max(0, budget - head);
+  return `${text.slice(0, head)} …[${text.length - budget} chars omitted]… ${text.slice(-tail)}`;
+}
+
+/**
+ * Choose the system messages that must survive compaction. The base prompt is
+ * always kept; of the mid-run notices only the LAST plan update and the LAST
+ * repetition warning are kept, so repeated updates cannot grow the context
+ * without bound.
+ */
+function selectDurableSystemMessages(
+  messages: ChatCompletionMessageParam[],
+): ChatCompletionMessageParam[] {
+  const systems = messages.filter((m) => m.role === "system");
+  if (systems.length <= 1) return systems;
+  const [base, ...rest] = systems;
+  let lastPlan: ChatCompletionMessageParam | null = null;
+  let lastRepetition: ChatCompletionMessageParam | null = null;
+  const others: ChatCompletionMessageParam[] = [];
+  for (const m of rest) {
+    const text = typeof m.content === "string" ? m.content : "";
+    if (text.startsWith("[Working plan updated")) lastPlan = m;
+    else if (text.startsWith("[Repetition check]")) lastRepetition = m;
+    else others.push(m);
+  }
+  const out: ChatCompletionMessageParam[] = [base, ...others];
+  if (lastPlan) out.push(lastPlan);
+  if (lastRepetition) out.push(lastRepetition);
+  return out;
+}
+
+/**
  * Compact the working conversation: when the message list (system prompt +
  * turns + tool history) is approaching the model's ACTUAL context window,
  * replace the oldest full tool-call rounds with a compact digest so the most
@@ -564,14 +625,16 @@ function makePlanPersister(sessionId: string) {
  * The trigger threshold is derived from the model's real context length
  * (already resolved by the caller): we compact once the working conversation
  * reaches ~80% of the model's window, leaving headroom for the current turn's
- * output + tool schemas. When the context length is unknown we don't compact
- * at all — the legacy summarizeOldMessages character guard still protects
- * very large sessions.
+ * output + tool schemas. When the context length is unknown this pass is
+ * skipped; summarizeOldMessages then applies the default token budget.
  */
 export function compactToolHistory(
   messages: ChatCompletionMessageParam[],
   modelContextLength?: number,
 ): ChatCompletionMessageParam[] {
+  // This pass only runs when the model's window is known; summarizeOldMessages
+  // (which now uses a sane default budget) protects runs on models whose
+  // context length the catalog does not report.
   if (!modelContextLength || modelContextLength <= 0) return messages;
   // ~20% headroom for the new turn's output + tool schemas, mirroring how
   // summarizeOldMessages computes its own threshold.
@@ -629,17 +692,23 @@ export function compactToolHistory(
     if (m === lastUserMsg) continue; // kept verbatim below
     if (m.role === "user") {
       const text = typeof m.content === "string" ? m.content : "";
-      digest.push(`user: ${text.slice(0, 200)}`);
+      digest.push(`user: ${digestText(text, COMPACT_USER_DIGEST_CHARS)}`);
     } else if (m.role === "assistant") {
       const tcs = (m as { tool_calls?: Array<{ function?: { name?: string } }> }).tool_calls ?? [];
-      digest.push(`assistant tools: ${tcs.map((t) => t.function?.name ?? "?").join(", ")}`);
+      const text = typeof m.content === "string" ? m.content : "";
+      const calls = tcs.length > 0 ? ` [called: ${tcs.map((t) => t.function?.name ?? "?").join(", ")}]` : "";
+      digest.push(`assistant:${calls} ${digestText(text, COMPACT_ASSISTANT_DIGEST_CHARS)}`);
     } else if (m.role === "tool") {
-      const content = typeof m.content === "string" ? m.content.slice(0, 160) : "";
-      digest.push(`result: ${content}`);
+      const content = typeof m.content === "string" ? m.content : "";
+      digest.push(`result: ${digestText(content, COMPACT_TOOL_DIGEST_CHARS)}`);
     }
   }
 
   const result: ChatCompletionMessageParam[] = [];
+  // Keep the system prompt(s) at the front. Compaction only collapses the
+  // tool-round noise in the middle; dropping the system prompt would remove
+  // the workspace rules, persona and safety instructions for the rest of the run.
+  result.push(...selectDurableSystemMessages(messages));
   result.push({
     role: "user",
     content:
@@ -659,23 +728,19 @@ export function summarizeOldMessages(
   messages: ChatCompletionMessageParam[],
   modelContextLength?: number,
 ): ChatCompletionMessageParam[] {
-  // Only summarize when we actually know the model's context limit and the
-  // conversation is approaching it (leave ~20% headroom for output + tool
-  // overhead). When the limit is unknown we fall back to the legacy 80KB
-  // character guard so very large sessions are still protected.
-  let shouldSummarize: boolean;
-  if (modelContextLength) {
-    const headroom = Math.floor(modelContextLength * 0.8);
-    shouldSummarize = estimateTokens(messages) > headroom;
-  } else {
-    let totalChars = 0;
-    for (const m of messages) totalChars += typeof m.content === "string" ? m.content.length : 0;
-    shouldSummarize = totalChars > MAX_CONVERSATION_CHARS;
-  }
+  // Trigger on a TOKEN estimate against the model's real window (or a sane
+  // default when the catalog does not report one). The previous fallback was
+  // 80k characters — only ~20k tokens — which compacted every few tool rounds
+  // on a 128k-window model and broke the agent's memory of its own work.
+  const effectiveTokens =
+    modelContextLength && modelContextLength > 0 ? modelContextLength : DEFAULT_CONTEXT_TOKENS;
+  const headroom = Math.floor(effectiveTokens * 0.8);
+  if (estimateTokens(messages) <= headroom) return messages;
 
-  if (!shouldSummarize) return messages;
-
-  const systemMsg = messages.find((m) => m.role === "system");
+  // Keep the base prompt + the latest durable notices (updated plan, repetition
+  // warning). Dropping them on compaction would lose the agent's plan — the
+  // exact failure this compaction rewrite fixes.
+  const systemMsgs = selectDurableSystemMessages(messages);
   const nonSystem = messages.filter((m) => m.role !== "system");
 
   // Group messages into indivisible units so a truncation cut never falls
@@ -701,7 +766,7 @@ export function summarizeOldMessages(
   // trimmed context has room to fit. Walk units from the end, accumulating
   // whole units until we have >= recentCount messages; `old` is everything
   // strictly before the first kept unit.
-  const recentCount = modelContextLength && modelContextLength < 16000 ? 6 : 10;
+  const recentCount = effectiveTokens < 16_000 ? 6 : 12;
   const recent: ChatCompletionMessageParam[] = [];
   let keptMsgs = 0;
   let firstKeptUnit = units.length;
@@ -717,13 +782,25 @@ export function summarizeOldMessages(
   const summaryParts: string[] = [];
   for (const m of old) {
     const content = typeof m.content === "string" ? m.content : "";
-    summaryParts.push(`${m.role}: ${content.slice(0, 200)}`);
+    if (m.role === "tool") {
+      summaryParts.push(`tool result: ${digestText(content, COMPACT_TOOL_DIGEST_CHARS)}`);
+    } else if (m.role === "user") {
+      summaryParts.push(`user: ${digestText(content, COMPACT_USER_DIGEST_CHARS)}`);
+    } else if (m.role === "assistant") {
+      const tcs = (m as { tool_calls?: Array<{ function?: { name?: string } }> }).tool_calls ?? [];
+      const calls = tcs.length > 0 ? ` [called: ${tcs.map((t) => t.function?.name ?? "?").join(", ")}]` : "";
+      summaryParts.push(`assistant:${calls} ${digestText(content, COMPACT_ASSISTANT_DIGEST_CHARS)}`);
+    } else {
+      summaryParts.push(`${m.role}: ${digestText(content, COMPACT_ASSISTANT_DIGEST_CHARS)}`);
+    }
   }
 
-  const summaryContent = `[Earlier conversation summarized]\n${summaryParts.join("\n")}`;
+  const summaryContent =
+    `[Earlier conversation summarized]\n` +
+    `(This is a digest; the persisted plan and session notes above remain authoritative.)\n` +
+    summaryParts.join("\n");
 
-  const result: ChatCompletionMessageParam[] = [];
-  if (systemMsg) result.push(systemMsg);
+  const result: ChatCompletionMessageParam[] = [...systemMsgs];
   result.push({ role: "user", content: summaryContent });
   result.push({ role: "assistant", content: "Understood. I will continue from where we left off." });
   result.push(...recent);
@@ -833,7 +910,8 @@ export async function runAgentExecution(input: {
   // Restore persistent memory + working plan from the sandbox (survives
   // refreshes/restarts). The plan snapshot is re-emitted so a re-attached
   // client sees where the run left off; notes are injected into the prompt.
-  const { plan: existingPlan, notes } = await readPlanAndNotes(sessionId);
+  const { plan: initialPlan, notes } = await readPlanAndNotes(sessionId);
+  let existingPlan = initialPlan;
   const persistPlan = makePlanPersister(sessionId);
   if (existingPlan) {
     sendEvent({ type: "plan_update", data: { plan: existingPlan, step: extractPlanStatus(existingPlan) } });
@@ -901,6 +979,7 @@ export async function runAgentExecution(input: {
     userProfile: await loadUserProfileSafe(input.sessionId),
     customAgentInstructions: input.customAgentInstructions,
     notes,
+    plan: existingPlan,
     matrixToolsEnabled,
   }) + (input.extraPromptSection ? `\n\n${input.extraPromptSection}` : "");
 
@@ -993,6 +1072,33 @@ export async function runAgentExecution(input: {
   let currentReasoningSeg = "";
   let startedToolCount = 0;
 
+  // ── Duplicate-call cache (run scope) ─────────────────────────────────────
+  // The agent repeatedly re-ran identical read-only calls (re-reading every
+  // upload 9×, rebuilding the same helper). Cache read-only results for the
+  // whole run and answer a repeat with the cached result plus a "do not
+  // repeat" marker instead of re-executing (and re-dumping) it. File reads are
+  // keyed by a write generation so a read after a write is never stale.
+  const TOOL_RESULT_CACHE = new Map<string, { step: number; cappedResult: string }>();
+  const MUTATING_TOOLS = new Set([
+    "file_write", "file_edit", "file_delete", "file_move", "notes_append",
+    "ipython", "shell", "shell_session", "pip_install",
+    "pdf_from_html", "docx_to_pdf", "docx_create", "docx_build",
+    "docx_template_fill", "xlsx_create", "pptx_render", "pptx_screenshot",
+    "libreoffice_convert", "chart_create", "web_download",
+    // Character edits rewrite the active card file.
+    "character_apply",
+  ]);
+  const FILE_READ_TOOLS = new Set(["file_read", "file_list", "file_info", "search_files", "generic_read", "notes_read"]);
+  const READ_CACHEABLE_TOOLS = new Set([...FILE_READ_TOOLS, "web_search", "web_fetch"]);
+  let writeGeneration = 0;
+  let cacheHitsThisRound = 0;
+  const normalizeArgsKey = (args: Record<string, unknown>): string => {
+    try {
+      return JSON.stringify(Object.keys(args).sort().map((k) => [k, args[k]]));
+    } catch {
+      return String(Math.random());
+    }
+  };
   const flushSegments = () => {
     if (currentReasoningSeg.trim().length > 0) {
       reasoningSegments.push({ text: currentReasoningSeg, beforeToolIndex: startedToolCount });
@@ -1068,6 +1174,7 @@ export async function runAgentExecution(input: {
     let currentToolCallIndex = -1;
     let contentBuffer = "";
     const finalContentStartLen = finalContent.length;
+    const finalReasoningStartLen = finalReasoning.length;
 
     const trimmedMessages = summarizeOldMessages(messages, modelContextLength);
     // Compact old tool rounds only when they threaten the model's ACTUAL
@@ -1153,7 +1260,10 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      finalReasoning = finalReasoning.slice(0, finalReasoningStartLen);
+      currentReasoningSeg = "";
       truncateLiveContent(sessionId, finalContentStartLen);
+      truncateLiveReasoning(sessionId, finalReasoningStartLen);
       // Emit a retry marker so the client can discard the partial content it
       // already rendered for this turn and resync to the truncated length.
       // Without this the client kept the rolled-back text on screen (desync).
@@ -1279,7 +1389,10 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       contentBuffer = "";
       currentContentSeg = "";
+      finalReasoning = finalReasoning.slice(0, finalReasoningStartLen);
+      currentReasoningSeg = "";
       truncateLiveContent(sessionId, finalContentStartLen);
+      truncateLiveReasoning(sessionId, finalReasoningStartLen);
       // Emit a retry marker so the client can discard the partial content it
       // already rendered for this turn and resync to the truncated length.
       // Without this the client kept the rolled-back text on screen (desync).
@@ -1337,7 +1450,10 @@ export async function runAgentExecution(input: {
       finalContent = finalContent.slice(0, finalContentStartLen);
       currentContentSeg = "";
       contentBuffer = "";
+      finalReasoning = finalReasoning.slice(0, finalReasoningStartLen);
+      currentReasoningSeg = "";
       truncateLiveContent(sessionId, finalContentStartLen);
+      truncateLiveReasoning(sessionId, finalReasoningStartLen);
       sendEvent({ type: "retry_marker", data: { reason: "malformed tool-call arguments", contentTruncatedTo: finalContentStartLen } });
       continue;
     }
@@ -1374,8 +1490,6 @@ export async function runAgentExecution(input: {
 
     await updateSessionStatus(sessionId, "executing");
     sendEvent({ type: "status", data: { status: "executing", step: `Executing ${validToolCalls.length} tool(s)` } });
-
-    let scannedThisTurn = false;
 
     // Execute the turn's tool calls. Independent calls run CONCURRENTLY
     // (bounded by AGENT_PARALLEL_TOOL_CONCURRENCY) so research-heavy turns
@@ -1437,6 +1551,28 @@ export async function runAgentExecution(input: {
       startedToolCount++;
       markLiveToolStarted(sessionId);
 
+      // Duplicate read-only call: serve the cached result instead of re-running.
+      let cacheKey: string | null = null;
+      if (toolArgsResult.ok && READ_CACHEABLE_TOOLS.has(toolName)) {
+        const generation = FILE_READ_TOOLS.has(toolName) ? writeGeneration : 0;
+        cacheKey = `${toolName}|g${generation}|${normalizeArgsKey(toolArgs)}`;
+        const hit = TOOL_RESULT_CACHE.get(cacheKey);
+        if (hit) {
+          cacheHitsThisRound++;
+          const note =
+            `[CACHED DUPLICATE] You already ran this exact ${toolName} call at tool step ${hit.step}; ` +
+            `its result is already in the conversation. Do NOT repeat it — reuse the earlier result or ` +
+            `record what you need in notes and move on. Cached result (possibly shortened):`;
+          const cached = hit.cappedResult.length > 6_000 ? digestText(hit.cappedResult, 6_000) : hit.cappedResult;
+          try {
+            await completeToolCall(toolCallId, "success", JSON.stringify({ cached: true, note }), undefined, 0);
+          } catch { /* best-effort */ }
+          sendEvent({ type: "tool_output", data: { toolCallId, output: note } });
+          sendEvent({ type: "tool_done", data: { toolCallId, toolName, ok: true, durationMs: 0, error: undefined } });
+          return { llmToolCallId, cappedResult: `${note}\n${cached}` };
+        }
+      }
+
       const startMs = Date.now();
       let result: { ok: boolean; result?: unknown; error?: string };
       let output = "";
@@ -1450,16 +1586,10 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath);
+          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath, input.viewerIsAdmin);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
-
-          // Detect artifacts after file-writing tools
-          if (!scannedThisTurn) {
-            const didScan = await scanForArtifacts(sessionId, toolName, toolArgs, sendEvent);
-            if (didScan) scannedThisTurn = true;
-          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           result = { ok: false, error: msg };
@@ -1555,8 +1685,46 @@ export async function runAgentExecution(input: {
           cappedResult = cappedResult.slice(0, cap + 4096);
         }
       } else {
-        cappedResult = `${resultStr.slice(0, cap)}…[truncated]`;
+        // Non-file-like overflow (ipython/shell/logs). A raw mid-JSON slice is
+        // invalid and gives the model no way to fetch the rest, so it used to
+        // re-run the command. Instead keep a valid head+tail and spill the full
+        // output to a workspace file the model can read with offsets.
+        const holder = (nestedRecord ?? resultRecord) as { stdout?: unknown; stderr?: unknown };
+        const stdout = typeof holder.stdout === "string" ? holder.stdout : "";
+        const stderr = typeof holder.stderr === "string" ? holder.stderr : "";
+        const combined = [stdout, stderr]
+          .filter((t) => t && t.length > 0)
+          .join("\n--- stderr ---\n");
+        if (combined.length > 0) {
+          const spillPath = `temp/tool_output_${toolCallId}.log`;
+          let spilled = false;
+          try {
+            await sandboxFileWrite(sessionId, spillPath, combined, "utf8");
+            spilled = true;
+          } catch {
+            /* spill is best-effort */
+          }
+          const head = combined.slice(0, 8_000);
+          const tail = combined.slice(-2_000);
+          const omitted = Math.max(0, combined.length - 10_000);
+          const marker =
+            `\n…[${omitted} chars omitted — ` +
+            (spilled
+              ? `full output saved to ${spillPath}; continue with generic_read(path="${spillPath}", offset=8000)`
+              : "output too large to return in full") +
+            `]…\n`;
+          holder.stdout = head + marker + tail;
+          if (typeof holder.stderr === "string") holder.stderr = "";
+          cappedResult = JSON.stringify(result);
+          if (cappedResult.length > cap) {
+            cappedResult = `${cappedResult.slice(0, cap)}…[truncated]`;
+          }
+        } else {
+          cappedResult = `${resultStr.slice(0, cap)}…[truncated]`;
+        }
       }
+      if (cacheKey) TOOL_RESULT_CACHE.set(cacheKey, { step: toolCallsCount, cappedResult });
+      if (MUTATING_TOOLS.has(toolName)) writeGeneration++;
       return { llmToolCallId, cappedResult };
     };
 
@@ -1564,6 +1732,7 @@ export async function runAgentExecution(input: {
     // `concurrency` workers each pull the next index until the list is done,
     // writing into the shared results array at the original index so ordering
     // is preserved regardless of completion order.
+    cacheHitsThisRound = 0;
     const concurrency = Math.min(parallelToolConcurrency(), validToolCalls.length);
     const results: (Awaited<ReturnType<typeof execOne>>)[] = new Array(validToolCalls.length);
     let nextIndex = 0;
@@ -1578,6 +1747,19 @@ export async function runAgentExecution(input: {
       Array.from({ length: Math.max(1, concurrency) }, () => runWorker()),
     );
 
+    // Register artifacts once the WHOLE round has finished. Scanning inside the
+    // workers raced siblings and only ever scanned the first file-producing tool
+    // in a parallel round; later tools' output was missed. scanForArtifacts is
+    // idempotent (it skips paths already registered), so scanning per producing
+    // tool in call order is safe.
+    for (const tc of validToolCalls) {
+      const toolName = tc?.function?.name;
+      if (!toolName) continue;
+      const parsedArgs = parseToolArgs(tc.function.arguments ?? "{}");
+      if (!parsedArgs.ok) continue;
+      await scanForArtifacts(sessionId, toolName, parsedArgs.args, sendEvent);
+    }
+
     // Feed the results back to the model in the original call order.
     for (const r of results) {
       if (r) {
@@ -1588,8 +1770,19 @@ export async function runAgentExecution(input: {
         });
       }
     }
-    void scannedThisTurn;
 
+    // Repetition nudge, appended AFTER the tool results so it is the most
+    // recent instruction the model sees before its next turn.
+    if (cacheHitsThisRound >= 2) {
+      messages.push({
+        role: "system",
+        content:
+          `[Repetition check] ${cacheHitsThisRound} of the calls you just made were EXACT duplicates of calls already ` +
+          `made earlier in this run (served from cache). Repeating a call does not produce new information. Stop ` +
+          `re-verifying: use the results you already have, record key facts with notes_append, and move to the next ` +
+          `unfinished plan step.`,
+      });
+    }
     // Graceful stop: if the operator requested "stop after current tool",
     // finish the round and exit cleanly instead of starting a new LLM turn.
     if (validToolCalls.length > 0 && consumeGracefulStop(sessionId)) {
@@ -1614,6 +1807,15 @@ export async function runAgentExecution(input: {
           const step = extractPlanStatus(plan);
           sendEvent({ type: "plan_update", data: { plan, step } });
           await persistPlan(plan, step);
+          existingPlan = plan;
+          // Re-inject the updated plan as a system message so the model keeps
+          // its checklist even after the older turns are compacted away.
+          messages.push({
+            role: "system",
+            content:
+              `[Working plan updated — treat as authoritative durable memory; continue from it, do not restart completed steps]\n` +
+              plan.slice(0, 8_000),
+          });
         }
       } catch {
         // Non-critical — the plan is a convenience, not a requirement.
@@ -1902,6 +2104,8 @@ async function executeSandboxTool(
   characterToolsEnabled = false,
   /** Active card path used when a character_* call omits `path`. */
   characterPath: string | null = null,
+  /** Viewer role for admin-only provider enforcement. undefined = system/admin. */
+  viewerIsAdmin?: boolean,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
   // Defense in depth: character schemas are only advertised to Character runs,
   // but never execute a character_* tool for a run that did not opt in.
@@ -2216,6 +2420,7 @@ async function executeSandboxTool(
       let sectionsPath = String(args.sections_path ?? "");
       const inlineSections = Array.isArray(args.sections) ? args.sections : [];
       let sections: unknown[] = [...inlineSections];
+      let spilledSectionsPath: string | null = null;
       const keepCoverPage = args.keep_cover_page !== false;
       const includeToc = args.include_toc === true;
       const coverReplacements = (args.cover_replacements as Record<string, string>) ?? {};
@@ -2235,6 +2440,7 @@ async function executeSandboxTool(
           const spillPath = `temp/docx_template_sections_${Date.now()}.json`;
           try {
             await sandboxFileWrite(sessionId, spillPath, serialized, "utf8");
+            spilledSectionsPath = spillPath;
             sectionsPath = spillPath;
             sections = [];
           } catch (err) {
@@ -2274,6 +2480,11 @@ async function executeSandboxTool(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, error: `docx_template_fill failed: ${msg}` };
+      } finally {
+        // Remove the temp spill file we created (never a caller-supplied path).
+        if (spilledSectionsPath) {
+          await sandboxFileDelete(sessionId, spilledSectionsPath).catch(() => undefined);
+        }
       }
     }
     case "docx_create": {
@@ -2429,60 +2640,70 @@ async function executeSandboxTool(
       const maxResults = Math.min(Math.max(Number(args.max_results ?? 5), 1), 10);
       const searxngUrl = process.env.SEARXNG_URL ?? "";
       const searchCode = `
-import json, urllib.request, urllib.parse, re, html as html_mod
+# Run the search inside a function so none of its locals (results, fetch,
+# data, query, ...) leak into — and overwrite — the agent's persisted ipython
+# namespace. Previously this script clobbered user variables like \`results\`
+# and \`fetch\`, which looked like "session state was reset".
+def _ws_run():
+    import json, urllib.request, urllib.parse, re, html as html_mod
 
-query = ${JSON.stringify(query)}
-max_results = ${maxResults}
-searxng_url = ${JSON.stringify(searxngUrl)}
-ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    query = ${JSON.stringify(query)}
+    max_results = ${maxResults}
+    searxng_url = ${JSON.stringify(searxngUrl)}
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 
-def fetch(url, headers=None):
-    req = urllib.request.Request(url, headers=headers or {"User-Agent": ua})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    def fetch(url, headers=None):
+        req = urllib.request.Request(url, headers=headers or {"User-Agent": ua})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
-results = []
-error = None
-try:
-    if searxng_url:
-        url = f"{searxng_url.rstrip('/')}/search?q={urllib.parse.quote(query)}&format=json"
-        data = json.loads(fetch(url, {"User-Agent": ua, "Accept": "application/json"}))
-        for item in data.get("results", [])[:max_results]:
-            results.append({"title": item.get("title", ""), "url": item.get("url", ""), "snippet": item.get("content", "")})
-    else:
-        # DuckDuckGo HTML endpoint — tolerant parsing (no reliance on exact class names).
-        ddg = fetch(f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}")
-        # Result blocks are anchored by result__url links.
-        blocks = re.split(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]*', ddg)
-        for b in blocks[1:max_results + 1]:
-            href_m = re.match(r'href="([^"]+)"', b)
-            if not href_m:
-                continue
-            href = href_m.group(1)
-            # DDG wraps links in /l/?uddg=<encoded>; unwrap.
-            m = re.search(r'uddg=([^&]+)', href)
-            if m:
-                href = urllib.parse.unquote(m.group(1))
-            text_m = re.search(r'>([^<]*)<', b)
-            title = html_mod.unescape(text_m.group(1).strip()) if text_m else ""
-            snippet_m = re.search(r'<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\\s\\S]*?)</a>', b)
-            snippet = ""
-            if snippet_m:
-                snippet = html_mod.unescape(re.sub(r"<[^>]+>", "", snippet_m.group(1))).strip()
-            if href:
-                results.append({"title": title, "url": href, "snippet": snippet})
-        if not results:
-            # Last-ditch: DDG JSON api (instant answers).
-            data = json.loads(fetch(f"https://api.duckduckgo.com/?q={urllib.parse.quote(query)}&format=json&no_html=1"))
-            for topic in data.get("RelatedTopics", [])[:max_results]:
-                if isinstance(topic, dict) and "Text" in topic:
-                    results.append({"title": topic.get("Text", "")[:80], "url": topic.get("FirstURL", ""), "snippet": topic.get("Text", "")})
-        if not results:
-            error = "No search results returned for query"
-except Exception as e:
-    error = str(e)
+    results = []
+    error = None
+    try:
+        if searxng_url:
+            url = f"{searxng_url.rstrip('/')}/search?q={urllib.parse.quote(query)}&format=json"
+            data = json.loads(fetch(url, {"User-Agent": ua, "Accept": "application/json"}))
+            for item in data.get("results", [])[:max_results]:
+                results.append({"title": item.get("title", ""), "url": item.get("url", ""), "snippet": item.get("content", "")})
+        else:
+            # DuckDuckGo HTML endpoint — tolerant parsing (no reliance on exact class names).
+            ddg = fetch(f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}")
+            # Result blocks are anchored by result__url links.
+            blocks = re.split(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]*', ddg)
+            for b in blocks[1:max_results + 1]:
+                href_m = re.match(r'href="([^"]+)"', b)
+                if not href_m:
+                    continue
+                href = href_m.group(1)
+                # DDG wraps links in /l/?uddg=<encoded>; unwrap.
+                m = re.search(r'uddg=([^&]+)', href)
+                if m:
+                    href = urllib.parse.unquote(m.group(1))
+                text_m = re.search(r'>([^<]*)<', b)
+                title = html_mod.unescape(text_m.group(1).strip()) if text_m else ""
+                snippet_m = re.search(r'<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\\s\\S]*?)</a>', b)
+                snippet = ""
+                if snippet_m:
+                    snippet = html_mod.unescape(re.sub(r"<[^>]+>", "", snippet_m.group(1))).strip()
+                if href:
+                    results.append({"title": title, "url": href, "snippet": snippet})
+            if not results:
+                # Last-ditch: DDG JSON api (instant answers).
+                data = json.loads(fetch(f"https://api.duckduckgo.com/?q={urllib.parse.quote(query)}&format=json&no_html=1"))
+                for topic in data.get("RelatedTopics", [])[:max_results]:
+                    if isinstance(topic, dict) and "Text" in topic:
+                        results.append({"title": topic.get("Text", "")[:80], "url": topic.get("FirstURL", ""), "snippet": topic.get("Text", "")})
+    except Exception as e:
+        error = str(e)
+    if not results and not error:
+        error = "No search results returned for query"
+    return {"results": results[:max_results], "error": error}
 
-print(json.dumps({"results": results[:max_results], "error": error}))
+import json as _ws_json
+_ws_out = _ws_run()
+print(_ws_json.dumps(_ws_out))
+# Remove the helper imports/globals so they never persist into the session.
+del _ws_run, _ws_out, _ws_json
 `;
       const res = await sandboxExecPython(sessionId, searchCode, 30, signal);
       let parsed: { results?: unknown[]; error?: string } = { results: [], error: undefined };
@@ -2491,19 +2712,19 @@ print(json.dumps({"results": results[:max_results], "error": error}))
         parsed = JSON.parse(lastLine);
       } catch { /* ignore parse error */ }
       const results = Array.isArray(parsed.results) ? parsed.results : [];
-      // SearXNG sometimes returns an empty result set when its upstream
-      // engines rate-limit / block it — not an error, just nothing. Surface a
-      // clear hint so the model knows search is currently unreliable and should
-      // fall back to web_fetch / a more specific URL instead of retrying blindly.
+      // An empty result set usually means the backend is rate-limited/blocked.
+      // Treat it as a FAILURE (ok: false) with a clear hint so the model stops
+      // retrying the same query blindly and switches to web_fetch/a new query.
       const emptyHint =
-        results.length === 0 && !parsed.error && !res.error && !!searxngUrl
-          ? "Search returned no results (the search backend may be temporarily rate-limited or blocked). Try web_fetch against a specific URL, or rephrase the query."
+        results.length === 0 && !parsed.error && !res.error
+          ? "Search returned no results (the backend may be rate-limited or blocked). Do not retry the same query; use web_fetch against a specific URL or rephrase the query once."
           : undefined;
       const stdout = results.length > 0 ? JSON.stringify(results, null, 2) : JSON.stringify(emptyHint ? { note: emptyHint, results: [] } : results);
+      const failure = parsed.error ?? res.error ?? emptyHint;
       return {
-        ok: !res.error && !parsed.error,
+        ok: !failure,
         result: { results, error: parsed.error, note: emptyHint },
-        error: parsed.error ?? (res.error || undefined),
+        error: failure,
         stdout,
       };
     }
@@ -3033,10 +3254,14 @@ print(json.dumps(out))
       const candidateModels: string[] = [];
       const seen = new Set<string>();
       for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
-        if (m && !seen.has(m)) {
-          seen.add(m);
-          candidateModels.push(normalizeDefaultModel(m));
-        }
+        if (!m) continue;
+        const normalized = normalizeDefaultModel(m);
+        if (seen.has(normalized)) continue;
+        // Never send the user's image to an admin-only provider on behalf of a
+        // non-admin viewer.
+        if (viewerIsAdmin === false && !isModelAllowedForViewer(normalized, false)) continue;
+        seen.add(normalized);
+        candidateModels.push(normalized);
       }
 
       const VISION_SYSTEM_PROMPT =
@@ -3340,10 +3565,14 @@ print(json.dumps(out))
       const candidateModels: string[] = [];
       const seenM = new Set<string>();
       for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
-        if (m && !seenM.has(m)) {
-          seenM.add(m);
-          candidateModels.push(normalizeDefaultModel(m));
-        }
+        if (!m) continue;
+        const normalized = normalizeDefaultModel(m);
+        if (seenM.has(normalized)) continue;
+        // Never send sampled video frames to an admin-only provider on behalf
+        // of a non-admin viewer.
+        if (viewerIsAdmin === false && !isModelAllowedForViewer(normalized, false)) continue;
+        seenM.add(normalized);
+        candidateModels.push(normalized);
       }
 
       const VISION_SYSTEM_PROMPT =

@@ -140,18 +140,20 @@ export async function runTask(taskId: string): Promise<void> {
       return;
     }
 
-    await appendMessageToChat({
-      chatId: session.chatId,
-      role: "user",
-      content: prompt,
-      userKey,
-    });
-
+    // History BEFORE persisting the new user message, otherwise the orchestrator
+    // appends the same turn again and the model sees it twice.
     const priorConversation = await getConversationForModel({
       userId: task.userId,
       chatId: session.chatId,
       userKey,
       maxMessages: 30,
+    });
+
+    await appendMessageToChat({
+      chatId: session.chatId,
+      role: "user",
+      content: prompt,
+      userKey,
     });
 
     const ac = new AbortController();
@@ -167,6 +169,17 @@ export async function runTask(taskId: string): Promise<void> {
       taskSource: task.source as TaskSource,
       viewerIsAdmin: isAdminUsername(task.user?.username),
     });
+
+    // A cancel that lands between LLM turns makes the orchestrator return
+    // normally (it does not throw AbortError). Do not mark the task done or fire
+    // the completion email/push in that case.
+    if (ac.signal.aborted) {
+      await prisma.mobileTask.update({
+        where: { id: taskId },
+        data: { status: "suppressed", completedAt: new Date() },
+      });
+      return;
+    }
 
     await appendMessageToChat({
       chatId: session.chatId,
@@ -194,6 +207,7 @@ export async function runTask(taskId: string): Promise<void> {
         assistantMessage: completion.content,
         model: effectiveTaskTitleModel(),
         fallbackModel: task.model ?? getAppSettings().models.default,
+        viewerIsAdmin: isAdminUsername(task.user?.username),
       })
         .then((title) =>
           prisma.chat.update({
@@ -254,6 +268,14 @@ export async function runTask(taskId: string): Promise<void> {
       },
     });
     if (!aborted) console.error("[Task Run Error]", error);
+    // A failed run must not leave the session claimed (thinking/executing), or
+    // continuation replies stay blocked until the 15-minute sweeper.
+    await prisma.agentSession
+      .updateMany({
+        where: { id: session.id, status: { in: ["thinking", "executing"] } },
+        data: { status: aborted ? "idle" : "error", errorMessage: aborted ? null : errMsg },
+      })
+      .catch(() => undefined);
   } finally {
     agentSignals.delete(session.id);
     endLiveRun(session.id);

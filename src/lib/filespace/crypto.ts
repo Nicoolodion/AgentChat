@@ -27,6 +27,12 @@ export const FILE_CHUNK_SIZE = 4 * 1024 * 1024;
 export const FILE_MAGIC = "FSE1";
 export const FILE_HEADER_BYTES = 20;
 export const MAX_FILE_CHUNK_SIZE = 16 * 1024 * 1024;
+/**
+ * Upper bound on the chunk count we will decrypt. At the production 4 MiB chunk
+ * this is never reached (the file-size cap is far smaller); it only guards the
+ * header-controlled geometry against a tiny-chunk DoS.
+ */
+const MAX_FILE_CHUNK_COUNT = 65_536;
 
 const VAULT_AAD = "filespace:vault:private-key:v1";
 const WORKSPACE_META_AAD = "filespace:workspace-metadata:v1";
@@ -274,7 +280,11 @@ export async function deriveKeyFromPassphrase(
   saltBase64: string,
   iterations: number,
 ): Promise<Uint8Array> {
-  if (!Number.isInteger(iterations) || iterations < 1) {
+  // Bound the iteration count on every path that can carry it in untrusted
+  // data (invite blobs are embedded ciphertext the server cannot validate).
+  // The upper bound stops a crafted blob from freezing the invitee's tab; the
+  // 100k policy floor is enforced by the API (assertIterations).
+  if (!Number.isInteger(iterations) || iterations < 1 || iterations > 5_000_000) {
     throw new FilespaceCryptoError("Invalid KDF iteration count.");
   }
   const baseKey = await subtle().importKey(
@@ -858,8 +868,10 @@ function parseFileHeader(bytes: Uint8Array): {
   if (chunkSize < 1 || chunkSize > MAX_FILE_CHUNK_SIZE) {
     throw new FilespaceCryptoError("Encrypted file header is invalid.");
   }
-  const maxChunks = Math.ceil((MAX_FILE_CHUNK_SIZE * 1024) / chunkSize);
-  if (chunkCount > maxChunks) {
+  // The header is attacker-controlled ciphertext metadata. Keep the decrypt
+  // loop bounded so a crafted file (e.g. chunkSize 1) cannot force millions of
+  // AES-GCM operations and Blob allocations in the recipient's tab.
+  if (chunkCount > MAX_FILE_CHUNK_COUNT) {
     throw new FilespaceCryptoError("Encrypted file header is invalid.");
   }
   return {
@@ -1055,6 +1067,12 @@ export async function decryptStreamToBlob(
         headerInfo.header,
         index,
       );
+      // Every chunk except the last must decrypt to exactly chunkSize; the last
+      // may be shorter. Anything else means the chunk geometry was tampered with.
+      const isLast = index === headerInfo.chunkCount - 1;
+      if (isLast ? plaintext.length > headerInfo.chunkSize : plaintext.length !== headerInfo.chunkSize) {
+        throw new FilespaceCryptoError("Encrypted file chunk geometry is invalid.");
+      }
       parts.push(buf(plaintext));
       processed += plaintext.length;
       options?.onProgress?.(processed);

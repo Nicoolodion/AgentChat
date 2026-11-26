@@ -67,6 +67,10 @@ function FilespaceShell() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handledHashRef = useRef(false);
+  // Number of refresh attempts made for an invite id present in the URL but not
+  // yet in the list (accepted/expired/revoked, or the wrong account opening the
+  // link). Bounded so the effect cannot loop forever refetching.
+  const inviteRefreshAttemptsRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -103,7 +107,16 @@ function FilespaceShell() {
     }
     const invite = invites.find((item) => item.id === inviteId);
     if (!invite) {
-      void refreshInvites();
+      // One bounded retry: the invite may simply not have loaded yet. If it is
+      // still missing (already accepted/expired/revoked, or a different
+      // account), stop instead of refetching in an endless loop.
+      if (inviteRefreshAttemptsRef.current < 2) {
+        inviteRefreshAttemptsRef.current += 1;
+        void refreshInvites().catch(() => undefined);
+        return;
+      }
+      handledHashRef.current = true;
+      window.history.replaceState(null, "", window.location.pathname);
       return;
     }
     handledHashRef.current = true;

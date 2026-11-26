@@ -25,7 +25,12 @@ export async function listProvidersForAdmin(): Promise<AdminProviderView[]> {
   const activeById = new Map(getProvidersSnapshot().map((p) => [p.config.id, p.active]));
 
   return entries.map((entry) => {
-    const key = entry.apiKeyEnv ? process.env[entry.apiKeyEnv] ?? "" : entry.apiKey ?? "";
+    // Mirror resolveApiKey: an env var wins when present, but a stored key is
+    // still used as a fallback when the env var is unset.
+    const key =
+      (entry.apiKeyEnv ? process.env[entry.apiKeyEnv]?.trim() ?? "" : "") ||
+      entry.apiKey ||
+      "";
     return {
       id: entry.id,
       displayName: entry.displayName,

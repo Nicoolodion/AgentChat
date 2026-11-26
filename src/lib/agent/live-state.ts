@@ -143,6 +143,16 @@ export function truncateLiveContent(sessionId: string, length: number): void {
   notify(sessionId);
 }
 
+/** Roll back streamed reasoning after a failed attempt (mirrors content). */
+export function truncateLiveReasoning(sessionId: string, length: number): void {
+  const state = runs.get(sessionId);
+  if (!state) return;
+  state.reasoning = state.reasoning.slice(0, Math.max(0, length));
+  state.currentReasoningSeg = "";
+  state.version++;
+  notify(sessionId);
+}
+
 /**
  * Materialize a snapshot. The in-progress text/reasoning are exposed as tail
  * segments so the timeline can render them in order without the orchestrator

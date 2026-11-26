@@ -131,8 +131,10 @@ export async function DELETE(
     const { workspaceId } = await context.params;
     await requireWorkspaceOwner(workspaceId, auth.userId);
 
-    await removeWorkspaceData(workspaceId);
+    // DB first: a failed delete must not leave the workspace rows pointing at
+    // ciphertext that was already unlinked.
     await prisma.filespaceWorkspace.delete({ where: { id: workspaceId } });
+    await removeWorkspaceData(workspaceId);
 
     return NextResponse.json({ ok: true });
   } catch (error) {

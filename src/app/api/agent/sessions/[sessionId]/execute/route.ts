@@ -12,7 +12,7 @@ import { getAttachmentForUser } from "@/lib/attachments";
 import { createHostWorkspace } from "@/lib/agent/workspace";
 import { sandboxFileWrite } from "@/lib/agent/sandbox";
 import { toClientSession } from "@/lib/agent/session-view";
-import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
+import { activeAgents, agentSignals, claimAgentSessionForRun, clearGracefulStop } from "@/lib/agent/runner-store";
 import { endLiveRun } from "@/lib/agent/live-state";
 
 const executeSchema = z.object({
@@ -33,9 +33,13 @@ function sendSseEvent(
   // when the queue is full, and swallow errors from a closed stream so the
   // orchestrator keeps making progress (its results are still persisted to the
   // DB and surfaced on refresh via the stream route).
+  //
+  // Terminal frames (done/error) are never deferred: they are sent right before
+  // close(), so a microtask enqueue would land after close and be lost.
+  const terminal = event === "done" || event === "error";
   try {
     const encoded = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+    if (!terminal && controller.desiredSize !== null && controller.desiredSize <= 0) {
       void Promise.resolve().then(() => {
         try { controller.enqueue(encoded); } catch { /* stream closed */ }
       });
@@ -44,6 +48,15 @@ function sendSseEvent(
     }
   } catch {
     /* controller closed — ignore */
+  }
+}
+
+/** Close a response stream, ignoring the error a cancelled stream raises. */
+function safeClose(controller: ReadableStreamDefaultController) {
+  try {
+    controller.close();
+  } catch {
+    /* already closed / cancelled by the client */
   }
 }
 
@@ -117,8 +130,16 @@ export async function POST(
 
     const { message, attachments } = parsed.data;
 
+    // Any failure after the claim must release it, otherwise the session stays
+    // "thinking" until the 15-minute sweeper runs.
+    const releaseClaim = () =>
+      prisma.agentSession
+        .update({ where: { id: sessionId }, data: { status: "idle" } })
+        .catch(() => undefined);
+
     const chat = await getChatByIdForUser(auth.userId, session.chatId);
     if (!chat) {
+      await releaseClaim();
       return new Response(JSON.stringify({ error: "Chat not found" }), {
         status: 404,
         headers: { "Content-Type": "application/json" },
@@ -126,9 +147,7 @@ export async function POST(
     }
 
     if (!isModelAllowedForViewer(normalizeDefaultModel(chat.model), isAdmin)) {
-      await prisma.agentSession
-        .update({ where: { id: sessionId }, data: { status: "idle" } })
-        .catch(() => undefined);
+      await releaseClaim();
       return new Response(JSON.stringify({ error: "This model is not available to your account." }), {
         status: 403,
         headers: { "Content-Type": "application/json" },
@@ -164,20 +183,33 @@ export async function POST(
       }
     }
 
-    // Persist user message
-    await appendMessageToChat({
-      chatId: chat.id,
-      role: "user",
-      content: message,
-      userKey: auth.userKey,
-    });
+    // Fetch history BEFORE persisting the new user message, otherwise
+    // getConversationForModel includes it and the orchestrator appends the same
+    // user turn again (the model sees the instruction twice).
+    let priorConversation: Awaited<ReturnType<typeof getConversationForModel>>;
+    try {
+      priorConversation = await getConversationForModel({
+        userId: auth.userId,
+        chatId: chat.id,
+        userKey: auth.userKey,
+        maxMessages: 30,
+      });
 
-    const priorConversation = await getConversationForModel({
-      userId: auth.userId,
-      chatId: chat.id,
-      userKey: auth.userKey,
-      maxMessages: 30,
-    });
+      // Persist user message
+      await appendMessageToChat({
+        chatId: chat.id,
+        role: "user",
+        content: message,
+        userKey: auth.userKey,
+      });
+    } catch (setupErr) {
+      console.error("[Agent Setup Error]", setupErr);
+      await releaseClaim();
+      return new Response(JSON.stringify({ error: "Failed to start agent run" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -275,7 +307,7 @@ export async function POST(
             assistantMessage: assistantMessage ?? undefined,
           });
 
-          controller.close();
+          safeClose(controller);
         } catch (error) {
           // Surface the artifacts that were produced before the failure/stop so
           // the client's Artifacts panel is not wiped to empty on abort.
@@ -325,10 +357,11 @@ export async function POST(
               meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
             });
           }
-          controller.close();
+          safeClose(controller);
         } finally {
           activeAgents.delete(sessionId);
           agentSignals.delete(sessionId);
+          clearGracefulStop(sessionId);
           endLiveRun(sessionId);
         }
       },

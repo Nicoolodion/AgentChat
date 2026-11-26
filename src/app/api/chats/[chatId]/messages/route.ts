@@ -34,7 +34,7 @@ import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { toClientSession } from "@/lib/agent/session-view";
 import { sandboxCreateWorkspace, sandboxFileWrite } from "@/lib/agent/sandbox";
-import { activeAgents, agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
+import { activeAgents, agentSignals, claimAgentSessionForRun, clearGracefulStop } from "@/lib/agent/runner-store";
 import { endLiveRun } from "@/lib/agent/live-state";
 
 const schema = z.object({
@@ -67,13 +67,25 @@ function buildCustomAgentSystemPrompt(agent: {
 }
 
 function sendSseEvent(controller: ReadableStreamDefaultController, event: string, data: unknown) {
+  // Terminal frames must not be deferred: they are sent right before close(),
+  // so a microtask enqueue would land after the stream is closed and be lost.
+  const terminal = event === "done" || event === "error";
   const encoded = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+  if (!terminal && controller.desiredSize !== null && controller.desiredSize <= 0) {
     void Promise.resolve().then(() => {
       try { controller.enqueue(encoded); } catch { /* stream closed */ }
     });
   } else {
     try { controller.enqueue(encoded); } catch { /* controller closed — ignore */ }
+  }
+}
+
+/** Close a response stream, ignoring the error a cancelled stream raises. */
+function safeClose(controller: ReadableStreamDefaultController) {
+  try {
+    controller.close();
+  } catch {
+    /* already closed / cancelled by the client */
   }
 }
 
@@ -88,6 +100,7 @@ async function generateTitleWithTimeout(input: {
   userMessage: string;
   assistantMessage: string;
   fallbackModel?: string;
+  viewerIsAdmin?: boolean;
 }): Promise<string | undefined> {
   return Promise.race([
     generateChatTitle(input).catch(() => undefined),
@@ -345,7 +358,7 @@ export async function POST(
           const message = describeCompletionError(error);
 
           sendSseEvent(controller, "error", { message });
-          controller.close();
+          safeClose(controller);
           return;
         }
 
@@ -378,7 +391,7 @@ export async function POST(
         } catch (dbError) {
           log.error("DB write error", { error: String(dbError) });
           sendSseEvent(controller, "error", { message: "Failed to save response." });
-          controller.close();
+          safeClose(controller);
           return;
         }
 
@@ -418,6 +431,7 @@ export async function POST(
             userMessage: parsed.data.content,
             assistantMessage: completion.content,
             fallbackModel: effectiveModel,
+            viewerIsAdmin: isAdmin,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({
@@ -430,7 +444,7 @@ export async function POST(
           }
         }
 
-        controller.close();
+        safeClose(controller);
       },
     });
 
@@ -573,26 +587,39 @@ async function handleAgentMessage(input: {
     // Otherwise getConversationForModel would include the just-appended message
     // and the orchestrator would append it again (duplication the model saw as a
     // repeated user turn).
-    const priorConversation = await getConversationForModel({
-      userId: auth.userId,
-      chatId: chat.id,
-      userKey: auth.userKey,
-      maxMessages: 30,
-    });
-    // Fetched before the new user message is persisted, so an empty user
-    // history means this is the first exchange and the chat needs a title.
-    const isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
+    let priorConversation: Awaited<ReturnType<typeof getConversationForModel>>;
+    let userMessage: Awaited<ReturnType<typeof appendMessageToChat>>;
+    let isFirstExchange: boolean;
+    try {
+      priorConversation = await getConversationForModel({
+        userId: auth.userId,
+        chatId: chat.id,
+        userKey: auth.userKey,
+        maxMessages: 30,
+      });
+      // Fetched before the new user message is persisted, so an empty user
+      // history means this is the first exchange and the chat needs a title.
+      isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
 
-    // Persist user message (with attachment refs so the UI can render them)
-    const userMessage = await appendMessageToChat({
-      chatId: chat.id,
-      role: "user",
-      content,
-      toolPayload: attachmentRefs.length
-        ? encodeUserAttachmentsPayload(attachmentRefs)
-        : undefined,
-      userKey: auth.userKey,
-    });
+      // Persist user message (with attachment refs so the UI can render them)
+      userMessage = await appendMessageToChat({
+        chatId: chat.id,
+        role: "user",
+        content,
+        toolPayload: attachmentRefs.length
+          ? encodeUserAttachmentsPayload(attachmentRefs)
+          : undefined,
+        userKey: auth.userKey,
+      });
+    } catch (setupErr) {
+      // Never leave the session claimed (thinking) with no orchestrator.
+      console.error("[Agent Setup Error]", setupErr);
+      await prisma.agentSession
+        .update({ where: { id: sessionId }, data: { status: "idle" } })
+        .catch(() => undefined);
+      agentLaunchLock.delete(chatId);
+      return NextResponse.json({ error: "Failed to start agent run." }, { status: 500 });
+    }
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -788,6 +815,7 @@ async function handleAgentMessage(input: {
             userMessage: content,
             assistantMessage: completionResult.content,
             fallbackModel: chat.model,
+            viewerIsAdmin: input.viewerIsAdmin,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({
@@ -800,7 +828,7 @@ async function handleAgentMessage(input: {
           }
         }
 
-        controller.close();
+        safeClose(controller);
       } catch (error) {
         // Surface the artifacts that were produced before the failure/stop so
         // the client's Artifacts panel is not wiped to empty on abort.
@@ -857,6 +885,7 @@ async function handleAgentMessage(input: {
             userMessage: content,
             assistantMessage: completionResult?.content ?? "",
             fallbackModel: chat.model,
+            viewerIsAdmin: input.viewerIsAdmin,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({
@@ -868,10 +897,11 @@ async function handleAgentMessage(input: {
             sendSseEvent(controller, "title", { title: generatedTitle });
           }
         }
-        controller.close();
+        safeClose(controller);
       } finally {
         activeAgents.delete(sessionId);
         agentSignals.delete(sessionId);
+        clearGracefulStop(sessionId);
         agentLaunchLock.delete(chatId);
         // Backstop for paths that update the session row directly (abort /
         // execution error) instead of going through updateSessionStatus.

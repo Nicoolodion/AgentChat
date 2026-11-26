@@ -61,23 +61,24 @@ describe("compactToolHistory", () => {
   });
 
   it("compacts old tool rounds and keeps the most recent rounds verbatim", () => {
-    const msgs = [user("initial ask"), ...eightRounds(), bigUser];
-    // Total ≈ 2500 (bigUser) + 8 rounds × ~130 tokens ≈ 3540 > 0.8 × 4000 = 3200.
-    const out = compactToolHistory(msgs, 4_000);
+    const many: ChatCompletionMessageParam[] = [];
+    for (let i = 0; i < 20; i++) many.push(...bigToolRound(`c${i}`));
+    const msgs = [user("initial ask"), ...many, bigUser];
+    const out = compactToolHistory(msgs, 1_000);
     expect(out).not.toBe(msgs);
 
-    // First message is the digest; it mentions the old round's result.
+    // First message is the digest; it mentions an old round's result.
     const digest = out[0];
     expect(digest.role).toBe("user");
     expect(String(digest.content)).toContain("[Earlier tool activity compacted");
     expect(String(digest.content)).toContain("res-c0-");
-    expect(String(digest.content)).toContain("assistant tools: web_fetch");
+    expect(String(digest.content)).toContain("web_fetch");
 
-    // The most recent rounds stay verbatim (digest only covered c0..c1).
+    // The most recent rounds stay verbatim (digest only covered c0..c3).
     const joined = out.map((m) => JSON.stringify(m)).join("\n");
-    expect(joined).toContain("res-c7-");
+    expect(joined).toContain("res-c19-");
     // The recent rounds' tool_call ids appear as real tool_call entries.
-    expect(joined).toContain('"id":"c7"');
+    expect(joined).toContain('"id":"c19"');
     // The old rounds' ids appear only inside the digested text (never as a
     // tool_call/tool_call_id entry).
     expect(joined).not.toContain('"id":"c0"');
@@ -89,12 +90,14 @@ describe("compactToolHistory", () => {
   });
 
   it("preserves the last user instruction verbatim after the digest", () => {
+    const many: ChatCompletionMessageParam[] = [];
+    for (let i = 0; i < 20; i++) many.push(...bigToolRound(`c${i}`));
     const msgs = [
       user("first instruction"),
-      ...eightRounds(),
+      ...many,
       user("the active instruction"),
     ];
-    const out = compactToolHistory(msgs, 4_000);
+    const out = compactToolHistory(msgs, 1_000);
     const texts = out
       .filter((m) => m.role === "user")
       .map((m) => (typeof m.content === "string" ? m.content : ""));
@@ -102,23 +105,19 @@ describe("compactToolHistory", () => {
     expect(texts).toContain("first instruction"); // replayed verbatim too
   });
 
-  it("digests tool results truncated to 160 chars", () => {
+  it("digests long tool results with a head+tail slice", () => {
     const rounds = [
-      ...toolRound("c0", "web_fetch", "{}", "r".repeat(500)),
-      ...bigToolRound("c1"),
-      ...bigToolRound("c2"),
-      ...bigToolRound("c3"),
-      ...bigToolRound("c4"),
-      ...bigToolRound("c5"),
-      ...bigToolRound("c6"),
-      ...bigToolRound("c7"),
+      ...toolRound("c0", "web_fetch", "{}", "r".repeat(2_000)),
     ];
+    for (let i = 1; i < 20; i++) rounds.push(...bigToolRound(`c${i}`));
     const msgs = [user("prefix"), ...rounds];
-    // 8 rounds ≈ 1060 tokens > 0.8 × 1000 = 800.
     const out = compactToolHistory(msgs, 1_000);
     const digest = String(out[0].content);
-    expect(digest).toContain("result: " + "r".repeat(160));
-    expect(digest).not.toContain("result: " + "r".repeat(161));
+    // Head slice survives...
+    expect(digest).toContain("result: " + "r".repeat(420));
+    // ...and the digest is truncated (not the entire 2000-char payload).
+    expect(digest).not.toContain("r".repeat(2_000));
+    expect(digest).toContain("chars omitted");
   });
 
   it("does not mutate the input array", () => {
@@ -130,18 +129,17 @@ describe("compactToolHistory", () => {
 
   it("keeps up to COMPACT_KEEP_ROUNDS recent rounds verbatim", () => {
     const rounds: ChatCompletionMessageParam[] = [];
-    for (let i = 0; i < 10; i++) rounds.push(...bigToolRound(`c${i}`));
+    for (let i = 0; i < 20; i++) rounds.push(...bigToolRound(`c${i}`));
     const msgs = [user("prefix"), ...rounds, bigUser];
-    // 10 rounds ≈ 1330 tokens + bigUser 2500 ≈ 3830 > 0.8 × 4000 = 3200.
-    const out = compactToolHistory(msgs, 4_000);
+    const out = compactToolHistory(msgs, 1_000);
     const joined = out.map((m) => JSON.stringify(m)).join("\n");
-    // Last 6 rounds (c4..c9) kept verbatim as real tool_call entries.
-    for (let i = 4; i < 10; i++) {
+    // Last 15 rounds (c5..c19) kept verbatim as real tool_call entries.
+    for (let i = 5; i < 20; i++) {
       expect(joined).toContain(`"id":"c${i}"`);
     }
-    // Oldest 4 rounds (c0..c3) digested — their ids must not appear as
+    // Oldest 5 rounds (c0..c4) digested — their ids must not appear as
     // tool_call / tool_call_id entries (they may appear in digested text).
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 5; i++) {
       expect(joined).not.toContain(`"id":"c${i}"`);
       expect(joined).not.toContain(`"tool_call_id":"c${i}"`);
     }

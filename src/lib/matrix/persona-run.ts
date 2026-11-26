@@ -5,6 +5,8 @@
  * Posts results to the Matrix room (if configured) and persists to the Chat.
  */
 import { env } from "@/lib/env";
+import { prisma } from "@/lib/prisma";
+import { isAdminUsername } from "@/lib/admin";
 import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { normalizeDefaultModel } from "@/lib/providers";
 import {
@@ -52,14 +54,30 @@ export async function runPersonaMessage(
     return { content: "(busy — another run in progress)", error: "busy" };
   }
 
-  // Persist user message (skip for synthetic first-run messages).
-  if (!opts.skipPersistence) {
-    await appendMessageToChat({
+  // History BEFORE persisting the new user message (the orchestrator appends the
+  // new turn itself), and release the claim if setup fails.
+  let priorConversation: Awaited<ReturnType<typeof getConversationForModel>>;
+  try {
+    priorConversation = await getConversationForModel({
+      userId: owner.userId,
       chatId: persona.chatId,
-      role: "user",
-      content: message,
       userKey: owner.userKey,
+      maxMessages: 30,
     });
+    // Persist user message (skip for synthetic first-run messages).
+    if (!opts.skipPersistence) {
+      await appendMessageToChat({
+        chatId: persona.chatId,
+        role: "user",
+        content: message,
+        userKey: owner.userKey,
+      });
+    }
+  } catch (setupErr) {
+    await prisma.agentSession
+      .update({ where: { id: persona.agentSessionId }, data: { status: "idle" } })
+      .catch(() => undefined);
+    throw setupErr;
   }
 
   // For long-looking tasks, send an "I'm on it" notice to the Matrix room so
@@ -68,13 +86,6 @@ export async function runPersonaMessage(
   if (!isFirstRun && opts.postToMatrix !== false && persona.roomId && env.MATRIX_HOMESERVER_URL && looksLong(message)) {
     await sendNotice(persona.roomId, `On it — working on: "${message.slice(0, 100)}"`).catch(() => undefined);
   }
-
-  const priorConversation = await getConversationForModel({
-    userId: owner.userId,
-    chatId: persona.chatId,
-    userKey: owner.userKey,
-    maxMessages: 30,
-  });
 
   const ac = new AbortController();
   agentSignals.set(persona.agentSessionId, ac);
@@ -85,6 +96,7 @@ export async function runPersonaMessage(
       userMessage: message,
       priorConversation,
       model,
+      viewerIsAdmin: isAdminUsername(owner.username),
       sendEvent: () => undefined,
       signal: ac.signal,
       customAgentInstructions,

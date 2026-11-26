@@ -105,7 +105,9 @@ function normalizeGenericRow(row: OpenAIModelRow, provider: ResolvedProvider): M
     row.supported_endpoints ?? row.supportedEndpoints ?? row.endpoints,
   );
   const wireFormat =
-    detectedWireFormat ?? (provider.config.format === "anthropic" ? "anthropic" : undefined);
+    matchModelFormatOverride(provider, row.id) ??
+    detectedWireFormat ??
+    (provider.config.format === "anthropic" ? "anthropic" : undefined);
 
   return {
     // Namespace the id with the provider prefix so the cataloged model routes
@@ -141,6 +143,9 @@ function normalizeNeuralwattRow(row: NeuralwattModelRow, provider: ResolvedProvi
     source: provider.config.id,
     description: meta.description ?? undefined,
     contextLength: contextLength ?? undefined,
+    wireFormat:
+      matchModelFormatOverride(provider, row.id) ??
+      (provider.config.format === "anthropic" ? "anthropic" : undefined),
     supportsVision: caps.vision,
     supportsTools: caps.tools,
     supportsJsonMode: caps.json_mode,
@@ -193,13 +198,23 @@ export async function fetchProviderModels(
   }
 
   const json = (await response.json()) as { data?: unknown[] };
-  const rows = Array.isArray(json.data) ? json.data : [];
+  const rawRows = Array.isArray(json.data) ? json.data : [];
+  // Provider catalogs are external input: skip malformed rows instead of
+  // creating "cmd:undefined" entries or letting one bad row (null) throw and
+  // discard the provider's whole list.
+  const rows = rawRows.filter(
+    (row): row is Record<string, unknown> =>
+      typeof row === "object" &&
+      row !== null &&
+      typeof (row as { id?: unknown }).id === "string" &&
+      (row as { id: string }).id.trim().length > 0,
+  );
 
   const models = provider.behaviors.metadataPricingCatalog
     ? rows
         .map((row) => normalizeNeuralwattRow(row as NeuralwattModelRow, provider))
         .filter((m) => !m.deprecated)
-    : rows.map((row) => normalizeGenericRow(row as OpenAIModelRow, provider));
+    : rows.map((row) => normalizeGenericRow(row as unknown as OpenAIModelRow, provider));
 
   return filterModelsByQuery(models, search);
 }
@@ -264,6 +279,9 @@ export async function fetchAllModels(
  * provider. Returns "" when no accessible model exists.
  */
 export async function resolveDefaultModelForViewer(isAdmin: boolean): Promise<string> {
+  // The admin-only access check below reads the provider snapshot; refresh it so
+  // a cold/stale process does not treat an unroutable id as allowed.
+  await reloadProviders();
   await reloadAppSettings();
   const configured = normalizeDefaultModel(getAppSettings().models.default);
   if (isModelAllowedForViewer(configured, isAdmin)) return configured;
@@ -428,7 +446,15 @@ export async function resolveWireFormatForModel(modelId: string): Promise<WireFo
   if (override) return override;
 
   await ensureDiskCatalogLoaded();
-  const cached = catalogCache?.models.find((m) => m.id === normalized);
+  let cached = catalogCache?.models.find((m) => m.id === normalized);
+  if (!cached?.wireFormat) {
+    // Cold cache (fresh process, headless run that never hit /api/models): fetch
+    // the catalog once so a mixed provider's /messages-only model is not sent to
+    // the OpenAI endpoint. Best-effort — a fetch failure falls back to the
+    // provider default.
+    const models = await fetchModelCatalog().catch(() => null);
+    cached = models?.find((m) => m.id === normalized) ?? cached;
+  }
   if (cached?.wireFormat) return cached.wireFormat;
 
   return providerDefaultWireFormat(route.provider);
@@ -444,11 +470,17 @@ export function getCatalogCachedAt(): number {
 
 /** Resolve the context window (in tokens) for a model id, best-effort. */
 export async function resolveModelContextLength(modelId: string): Promise<number | undefined> {
-  const cached = lookupCachedModel(modelId);
+  // Accept bare and namespaced ids: the catalog keys models by their
+  // provider-prefixed id, but callers may hold either form.
+  const normalized = normalizeDefaultModel(modelId);
+  const cached = lookupCachedModel(normalized) ?? lookupCachedModel(modelId);
   if (cached) return cached.contextLength;
 
   const models = await fetchModelCatalog().catch(() => [] as ModelInfo[]);
-  return models.find((m) => m.id === modelId)?.contextLength;
+  return (
+    models.find((m) => m.id === normalized)?.contextLength ??
+    models.find((m) => m.id === modelId)?.contextLength
+  );
 }
 
 /**

@@ -750,26 +750,12 @@ def _persistable(_v):
         return False
     return True
 
-start = _time.time()
-try:
-    old_stderr = sys.stderr
-    sys.stderr = err_buffer
-    try:
-        exec({code!r}, exec_globals)
-    finally:
-        sys.stderr = old_stderr
-
-    result["execution_time_ms"] = int((_time.time() - start) * 1000)
-    result["stderr"] = err_buffer.getvalue()
-
-    # Persist globals for the next call. dill handles most objects
-    # (dataframes, numpy arrays, fitted sklearn models, dicts/lists);
-    # anything that still fails is skipped individually.
+def _persist_session_globals(_globals):
     persist = {{}}
     skipped = 0
     try:
         import dill  # type: ignore
-        for _k, _v in exec_globals.items():
+        for _k, _v in _globals.items():
             if _k.startswith("__"):
                 continue
             if _k in ("dill", "sys", "os", "io", "json", "base64", "traceback",
@@ -789,7 +775,7 @@ try:
     except Exception:
         # Fallback: keep JSON-serializable globals only.
         persist = {{}}
-        for _k, _v in exec_globals.items():
+        for _k, _v in _globals.items():
             if _k.startswith("__") or _k in ("sys", "os", "io", "json", "base64",
                                                "traceback", "time", "FlushingStream",
                                                "real_stdout", "_io",
@@ -808,11 +794,30 @@ try:
                 json.dump(persist, _f)
         except Exception:
             pass
-    result["persisted_count"] = len(persist)
+    return len(persist)
 
+start = _time.time()
+try:
+    old_stderr = sys.stderr
+    sys.stderr = err_buffer
+    try:
+        exec({code!r}, exec_globals)
+    finally:
+        sys.stderr = old_stderr
 except Exception as e:
     result["error"] = traceback.format_exc()
+finally:
+    result["execution_time_ms"] = int((_time.time() - start) * 1000)
     result["stderr"] = err_buffer.getvalue()
+    # Persist the namespace even when the code raised. Previously this ran only
+    # on success, so any error skipped the state write and returned
+    # persisted_count 0 — which the model read as "session reset" and answered
+    # by rebuilding every helper from scratch.
+    try:
+        result["persisted_count"] = _persist_session_globals(exec_globals)
+    except Exception:
+        pass
+
 
 # Collect matplotlib-generated images saved into the session image dir.
 image_dir = os.path.join({ws!r}, ".session_images")

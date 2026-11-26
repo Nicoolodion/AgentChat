@@ -111,6 +111,9 @@ export async function resetStuckSessions(): Promise<number> {
     },
   });
   for (const id of ids) {
+    // Abort any controller we still hold, otherwise the orphaned orchestrator
+    // keeps running and can later flip the row back to "completed".
+    agentSignals.get(id)?.abort();
     agentSignals.delete(id);
     agentGracefulStops.delete(id);
     endLiveRun(id);

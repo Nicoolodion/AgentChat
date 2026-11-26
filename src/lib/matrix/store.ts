@@ -9,6 +9,7 @@
  * format for the structured stores; markdown is used verbatim for the memory
  * files the operator/agent can read+edit.
  */
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -43,7 +44,9 @@ export async function readTextFile(path: string, fallback = ""): Promise<string>
  */
 export async function writeTextFileAtomic(path: string, content: string): Promise<void> {
   await ensureDir(dirname(path));
-  const tmp = `${path}.tmp-${process.pid}`;
+  // Unique temp name: a fixed `<file>.tmp-<pid>` is shared by concurrent writers
+  // in the same process, so two saves could interleave/truncate each other.
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   await writeFile(tmp, content, "utf8");
   await rename(tmp, path);
 }

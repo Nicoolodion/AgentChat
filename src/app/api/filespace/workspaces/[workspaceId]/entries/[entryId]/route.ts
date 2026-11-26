@@ -144,10 +144,13 @@ export async function DELETE(
 
     if (permanent) {
       const subtree = await collectSubtree(workspaceId, entry.id);
+      // Delete the DB rows FIRST (the self-FK cascades to the subtree). If this
+      // fails, no ciphertext is touched; the opposite order could destroy file
+      // bytes while the rows survive (visible, unreadable data loss).
+      await prisma.filespaceEntry.delete({ where: { id: entry.id } });
       for (const node of subtree) {
         await removeEntryData(workspaceId, node.id);
       }
-      await prisma.filespaceEntry.delete({ where: { id: entry.id } });
       await recordFilespaceEvent({
         workspaceId,
         actorId: auth.userId,

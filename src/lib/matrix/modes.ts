@@ -18,6 +18,7 @@
  * use.
  */
 import { prisma } from "@/lib/prisma";
+import { isAdminUsername } from "@/lib/admin";
 import { env } from "@/lib/env";
 import { effectiveMatrixModel, reloadAppSettings } from "@/lib/app-settings";
 import { normalizeDefaultModel, runModelCompletion } from "@/lib/providers";
@@ -178,8 +179,11 @@ export async function routeMessage(
 ): Promise<RouteResult> {
   await out.typing(input.roomId, true).catch(() => undefined);
   try {
-    if (mode === "chat") return runChatMode(input, out);
-    return runAgentMode(input, mode, out, opts);
+    // Await the run: a bare `return runX(...)` would fire the finally block (and
+    // clear the typing indicator) immediately, before the run finishes.
+    return mode === "chat"
+      ? await runChatMode(input, out)
+      : await runAgentMode(input, mode, out, opts);
   } finally {
     await out.typing(input.roomId, false).catch(() => undefined);
   }
@@ -199,12 +203,16 @@ async function runChatMode(input: InboundMessage, out: MatrixOutput): Promise<Ro
       : undefined,
   });
 
+  const owner = await resolveOwner();
   const result = await runModelCompletion({
     model: await matrixModel(),
     messages: [
       { role: "system", content: system },
       { role: "user", content: input.body },
     ],
+    // The configured Matrix owner is not necessarily an admin; admin-only
+    // providers must not be reachable through the transport for a plain user.
+    viewerIsAdmin: isAdminUsername(owner.username),
   });
 
   await out.send(input.roomId, result.content || "(no response)");
@@ -262,14 +270,24 @@ async function runAgentMode(
     return { content: "(busy)" };
   }
 
-  await appendMessageToChat({ chatId, role: "user", content: input.body, userKey: owner.userKey });
-
-  const priorConversation = await getConversationForModel({
-    userId: owner.userId,
-    chatId,
-    userKey: owner.userKey,
-    maxMessages: 30,
-  });
+  // History BEFORE persisting the new user message, otherwise the orchestrator
+  // appends the same user turn a second time.
+  let priorConversation: Awaited<ReturnType<typeof getConversationForModel>>;
+  try {
+    priorConversation = await getConversationForModel({
+      userId: owner.userId,
+      chatId,
+      userKey: owner.userKey,
+      maxMessages: 30,
+    });
+    await appendMessageToChat({ chatId, role: "user", content: input.body, userKey: owner.userKey });
+  } catch (setupErr) {
+    // Never leave the session claimed (thinking) with no orchestrator.
+    await prisma.agentSession
+      .update({ where: { id: agentSessionId }, data: { status: "idle" } })
+      .catch(() => undefined);
+    throw setupErr;
+  }
 
   const ac = new AbortController();
   agentSignals.set(agentSessionId, ac);
@@ -317,6 +335,7 @@ async function runAgentMode(
       userMessage: input.body,
       priorConversation,
       model: await matrixModel(),
+      viewerIsAdmin: isAdminUsername(owner.username),
       sendEvent,
       signal: ac.signal,
       customAgentInstructions,
@@ -412,6 +431,11 @@ export async function runAutonomous(
     // No control room + no target room: log only, no Matrix side effects.
     await logAction(`[autonomous][no-room] ${truncate(instruction, 120)}`);
     return { content: "(no target room)" };
+  }
+  // Honor the task's mode: "chat" is a fresh-context, no-tools completion, not
+  // a full agent session (the create-task API advertises that distinction).
+  if (mode === "chat") {
+    return runChatMode(synthetic, out);
   }
   return runAgentMode(synthetic, mode, out, { autonomous: true });
 }

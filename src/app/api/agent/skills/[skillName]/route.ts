@@ -22,7 +22,11 @@ export async function GET(
     }
 
     const { skillName } = await context.params;
-    const skillDir = path.join(SKILLS_DIR, skillName);
+    // Reject traversal: the resolved directory must stay inside SKILLS_DIR.
+    const skillDir = path.resolve(SKILLS_DIR, skillName);
+    if (skillDir !== SKILLS_DIR && !skillDir.startsWith(SKILLS_DIR + path.sep)) {
+      return NextResponse.json({ error: "Skill not found" }, { status: 404 });
+    }
 
     let skillMd = "";
     const references: SkillDetail["references"] = [];

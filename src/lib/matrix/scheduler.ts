@@ -12,11 +12,14 @@ import { claimTask, dueTasks, reclaimStuckTasks, recordTaskRun } from "./tasks";
 import { runScheduledTask } from "./matrix-tool";
 import { registerMatrixOutput } from "./matrix-tool";
 import type { MatrixOutput } from "./modes";
-import { getModeForRoom } from "./memory";
+import { getModeForRoom, logAction } from "./memory";
+import { sweepTemporaryFiles } from "./personas";
 import type { MatrixTask } from "./types";
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let running = false;
+let lastTempSweepMs = 0;
+const TEMP_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export function isSchedulerRunning(): boolean {
   return schedulerTimer !== null;
@@ -63,6 +66,14 @@ async function tick(): Promise<void> {
     const reclaimed = await reclaimStuckTasks();
     if (reclaimed > 0) {
       console.warn(`[Matrix Scheduler] reclaimed ${reclaimed} stuck task(s)`);
+    }
+    // Persona temporary/ storage promises a 14-day TTL; sweep at most once a day.
+    if (Date.now() - lastTempSweepMs > TEMP_SWEEP_INTERVAL_MS) {
+      lastTempSweepMs = Date.now();
+      const removed = await sweepTemporaryFiles().catch(() => 0);
+      if (removed > 0) {
+        await logAction(`swept ${removed} expired temporary persona file(s)`).catch(() => undefined);
+      }
     }
     const due = await dueTasks();
     for (const task of due) {

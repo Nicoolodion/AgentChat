@@ -325,7 +325,10 @@ async function handleReply(email: InboundEmail, sender: string, threadKey: strin
       model: task.model,
       status: "queued",
       emailAddress: task.emailAddress,
-      emailMessageId: email.messageId ?? null,
+      // Must match the poller's dedup key: when the client sends no Message-ID
+      // it falls back to a content hash, so storing null here would let the
+      // same reply be re-processed on refetch/restart.
+      emailMessageId: email.messageId ?? contentDedupKey(email),
       emailThreadId: email.messageId ?? task.emailThreadId,
     },
   });

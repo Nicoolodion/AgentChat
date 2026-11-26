@@ -409,5 +409,40 @@ describe("buildCharacterPromptSection", () => {
         extensions: { keep: true },
       },
     };
+    const out = buildCharacterPromptSection({
+      path: "output/aria.json",
+      text: JSON.stringify(raw),
+      raw,
+    });
+    expect(out).toContain("output/aria.json");
+    expect(out).toContain("Aria");
+    expect(out).toContain("```");
+  });
+});
+
+describe("setAtPath hardening", () => {
+  it("ignores __proto__/constructor/prototype segments", () => {
+    const card: Record<string, unknown> = { data: { name: "Aria" } };
+    applyCharacterEdits(card, [
+      { op: "set", path: ["data", "__proto__", "polluted"], value: "yes" },
+      { op: "set", path: ["constructor", "prototype", "polluted2"], value: "yes" },
+    ]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted2).toBeUndefined();
+    expect(card.data).toEqual({ name: "Aria" });
+  });
+
+  it("does not allocate a huge array for an absurd index", () => {
+    const card: Record<string, unknown> = { data: { alternate_greetings: [] } };
+    applyCharacterEdits(card, [
+      {
+        op: "set",
+        path: ["data", "alternate_greetings", 1_000_000_000],
+        value: "x",
+      },
+    ]);
+    const list = (card.data as { alternate_greetings: unknown[] }).alternate_greetings;
+    expect(Array.isArray(list)).toBe(true);
+    expect(list.length).toBeLessThan(100_000);
   });
 });

@@ -1,5 +1,9 @@
 import { inflateSync } from "node:zlib";
 
+// Bound decompression of untrusted text chunks: a small zTXt/iTXt payload can
+// otherwise inflate to many GB and exhaust the process memory.
+const MAX_INFLATED_TEXT_BYTES = 4 * 1024 * 1024;
+
 const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -110,7 +114,9 @@ function decodeTextChunk(chunk: PngChunk): TextChunkValue | null {
     const method = data[field.restIndex];
     if (method !== 0) return null;
     try {
-      const inflated = inflateSync(data.subarray(field.restIndex + 1));
+      const inflated = inflateSync(data.subarray(field.restIndex + 1), {
+        maxOutputLength: MAX_INFLATED_TEXT_BYTES,
+      });
       return { keyword: field.keyword, text: inflated.toString("latin1") };
     } catch {
       return null;
@@ -139,7 +145,7 @@ function decodeTextChunk(chunk: PngChunk): TextChunkValue | null {
     if (compressionFlag === 1) {
       if (compressionMethod !== 0) return null;
       try {
-        textData = inflateSync(textData);
+        textData = inflateSync(textData, { maxOutputLength: MAX_INFLATED_TEXT_BYTES });
       } catch {
         return null;
       }

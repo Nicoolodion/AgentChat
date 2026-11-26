@@ -18,6 +18,7 @@ import {
   workspaceCiphertextBytes,
 } from "@/lib/filespace/storage";
 import { assertCipherEnvelope } from "@/lib/filespace/validate";
+import { FILE_CHUNK_SIZE, FILE_HEADER_BYTES } from "@/lib/filespace/crypto";
 import { prisma } from "@/lib/prisma";
 import { requireCsrfHeader } from "@/lib/csrf";
 
@@ -87,7 +88,13 @@ export async function PUT(
       entryId,
       versionId,
       body: request.body,
-      maxBytes: env.FILESPACE_MAX_FILE_BYTES,
+      // The client limit is on the plaintext; ciphertext adds the fixed header
+      // plus a 4-byte length and 16-byte GCM tag per chunk. Allow that framing
+      // so a file exactly at the advertised limit is not rejected.
+      maxBytes:
+        env.FILESPACE_MAX_FILE_BYTES +
+        FILE_HEADER_BYTES +
+        20 * Math.ceil(env.FILESPACE_MAX_FILE_BYTES / FILE_CHUNK_SIZE),
     });
 
     if (total + saved.size > env.FILESPACE_MAX_WORKSPACE_BYTES) {

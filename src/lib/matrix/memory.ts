@@ -7,7 +7,7 @@
  * selection and returns a compact context block (spec §8.3).
  */
 import { env } from "@/lib/env";
-import { readTextFile, writeTextFileAtomic, readJsonFile, writeJsonFileAtomic, appendLine, matrixDir } from "./store";
+import { readTextFile, writeTextFileAtomic, readJsonFile, writeJsonFileAtomic, appendLine, matrixDir, withLock } from "./store";
 import { fullUserId } from "./client";
 import type { ConversationIndex, ConversationSummary, ModeStatus, RuntimeMode } from "./types";
 import { isRuntimeMode } from "./types";
@@ -87,11 +87,13 @@ export async function getModeForRoom(roomId: string | null): Promise<RuntimeMode
 }
 
 export async function setModeForRoom(roomId: string | null, mode: RuntimeMode): Promise<RuntimeMode> {
-  const status = await loadModeStatus();
-  if (roomId) status.rooms[roomId] = mode;
-  else status.global = mode;
-  await writeJsonFileAtomic(matrixDir(MODE_STATUS_FILE), status);
-  return mode;
+  return withLock(matrixDir(MODE_STATUS_FILE), async () => {
+    const status = await loadModeStatus();
+    if (roomId) status.rooms[roomId] = mode;
+    else status.global = mode;
+    await writeJsonFileAtomic(matrixDir(MODE_STATUS_FILE), status);
+    return mode;
+  });
 }
 
 export async function getModeStatus(): Promise<ModeStatus> {
@@ -105,13 +107,18 @@ async function loadConversationIndex(): Promise<ConversationIndex> {
 }
 
 export async function recordConversation(roomId: string, summary: ConversationSummary): Promise<void> {
-  const index = await loadConversationIndex();
-  if (!index.rooms[roomId]) index.rooms[roomId] = [];
-  const list = index.rooms[roomId];
-  list.push(summary);
-  // Keep the last 25 per room so recall stays cheap (spec §8.3).
-  if (list.length > 25) index.rooms[roomId] = list.slice(-25);
-  await writeJsonFileAtomic(matrixDir(CONVERSATION_INDEX_FILE), index);
+  // Concurrent rooms complete at the same time; without the lock two writers
+  // read the same snapshot and the slower rename silently drops the other's
+  // summaries.
+  await withLock(matrixDir(CONVERSATION_INDEX_FILE), async () => {
+    const index = await loadConversationIndex();
+    if (!index.rooms[roomId]) index.rooms[roomId] = [];
+    const list = index.rooms[roomId];
+    list.push(summary);
+    // Keep the last 25 per room so recall stays cheap (spec §8.3).
+    if (list.length > 25) index.rooms[roomId] = list.slice(-25);
+    await writeJsonFileAtomic(matrixDir(CONVERSATION_INDEX_FILE), index);
+  });
 }
 
 export async function getRecentConversationSummaries(roomId: string, limit = 4): Promise<ConversationSummary[]> {

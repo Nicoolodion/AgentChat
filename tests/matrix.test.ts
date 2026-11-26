@@ -91,3 +91,14 @@ describe("matrix task scheduling", () => {
     });
   });
 });
+
+describe("matrix room map parsing", () => {
+  it("keeps the full room id when it contains colons", async () => {
+    const { parseRoomMap } = await import("@/lib/matrix/oversight");
+    const map = parseRoomMap(
+      "!opaque:matrix.example.com:control,#general:matrix.example.com:general",
+    );
+    expect(map["!opaque:matrix.example.com"]?.role).toBe("control");
+    expect(map["#general:matrix.example.com"]?.role).toBe("general");
+  });
+});
