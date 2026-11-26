@@ -214,7 +214,8 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "pdf_from_html",
-      description: "Convert an HTML file to PDF using Playwright + Paged.js.",
+      description:
+        "Convert an HTML file to PDF using Playwright + Paged.js. Returns a deterministic layout audit (page count, blank/near-empty pages, text overflow, orphaned headings, large bottom gaps) in `audit` — fix what it reports before delivery.",
       parameters: {
         type: "object",
         properties: {
@@ -222,6 +223,24 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
           output_path: { type: "string", description: "Relative path for output PDF" },
         },
         required: ["html_path", "output_path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "pdf_check",
+      description:
+        "Audit a PDF's layout without vision: page count, blank/near-empty pages, text running outside the page box, headings orphaned at the page bottom, large bottom gaps, and unreadably small text. Returns `ok`, per-page `issues` (severity error/warn/info) and compact `stats`. pdf_from_html already runs this automatically; use pdf_check after hand edits or on docx_to_pdf output. Only when a genuinely visual question remains set render=true: it rasterizes the problematic pages to temp/pdfcheck/*.png and returns their paths so you can inspect them ALL in ONE image_analyze call. Fix [error]/[warn] issues; [info] notes are advisory. Do not render/vision-check every page.",
+      parameters: {
+        type: "object",
+        properties: {
+          input_path: { type: "string", description: "Relative path to the PDF in the workspace." },
+          pages: { type: "string", description: "Optional page range to audit, e.g. '1-5,9'. Default: all pages." },
+          render: { type: "boolean", default: false, description: "Rasterize the pages with problems to temp/pdfcheck/*.png and return the paths." },
+          dpi: { type: "number", default: 80, description: "Preview resolution when render=true." },
+        },
+        required: ["input_path"],
       },
     },
   },
@@ -866,7 +885,8 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - pip_install(package) — install a Python package
 
 ### Document Generation
-- pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright
+- pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright; also returns a deterministic layout audit ('audit': blank/near-empty pages, text overflow, orphaned headings, bottom gaps)
+- pdf_check(input_path, pages?, render?, dpi?) — audit a PDF's layout without vision. Fix what it reports, rebuild, re-read the audit. Only if a genuinely visual question remains, set render=true and pass ALL returned page images in ONE image_analyze call. Fix [error]/[warn] issues ([info] is advisory); a clean audit IS the verification — do NOT rasterize and vision-check every page.
 - docx_to_pdf(input_path, output_path) — convert DOCX to PDF via LibreOffice
 - generic_read(path, format?, offset?, max_chars?, pages?, pdf_table_strategy?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
 - docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.

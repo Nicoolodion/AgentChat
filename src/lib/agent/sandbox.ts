@@ -717,12 +717,31 @@ export async function sandboxDocxTemplateFill(
   return res;
 }
 
+export interface PdfAuditIssue {
+  page: number;
+  code: string;
+  severity: "error" | "warn" | "info" | string;
+  detail: string;
+}
+
+export interface PdfAudit {
+  ok: boolean;
+  pages: number;
+  page_size?: number[];
+  issues?: PdfAuditIssue[];
+  /** [page, chars, fillFraction, bottomFraction, images] */
+  stats?: number[][];
+  previews?: Array<{ page: number; path: string }>;
+  note?: string;
+  error?: string;
+}
+
 export async function sandboxConvertHtmlToPdf(
   sessionId: string,
   inputPath: string,
   outputPath: string,
   options?: Record<string, unknown>
-): Promise<{ output_path: string; size: number }> {
+): Promise<{ output_path: string; size: number; audit?: PdfAudit }> {
   const res = (await sandboxFetch("/convert/html-to-pdf", {
     method: "POST",
     body: JSON.stringify({
@@ -732,7 +751,26 @@ export async function sandboxConvertHtmlToPdf(
       session_id: sessionId,
     }),
     timeout: 130_000,
-  })) as { output_path: string; size: number };
+  })) as { output_path: string; size: number; audit?: PdfAudit };
+  return res;
+}
+
+export async function sandboxInspectPdf(
+  sessionId: string,
+  inputPath: string,
+  options?: { pages?: string; render?: boolean; dpi?: number }
+): Promise<{ output_path: string; audit: PdfAudit }> {
+  const res = (await sandboxFetch("/inspect/pdf", {
+    method: "POST",
+    body: JSON.stringify({
+      input_path: inputPath,
+      session_id: sessionId,
+      pages: options?.pages ?? "",
+      render: options?.render ?? false,
+      dpi: options?.dpi ?? 80,
+    }),
+    timeout: 180_000,
+  })) as { output_path: string; audit: PdfAudit };
   return res;
 }
 

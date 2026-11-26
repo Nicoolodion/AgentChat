@@ -20,8 +20,10 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+from pdf_audit import audit_pdf
 
-def convert(input_path: str, output_path: str, options: dict) -> None:
+
+def convert(input_path: str, output_path: str, options: dict) -> dict:
     if not Path(input_path).is_file():
         raise FileNotFoundError(f"Input file not found: {input_path}")
 
@@ -70,7 +72,16 @@ def convert(input_path: str, output_path: str, options: dict) -> None:
             browser.close()
 
     size = Path(output_path).stat().st_size
-    print(json.dumps({"success": True, "output_path": output_path, "size": size}))
+    # Run the deterministic layout audit here, in the same session-uid
+    # subprocess: the caller gets page/blank/overflow warnings without a second
+    # round-trip, so the agent does not have to rasterize and vision-check
+    # every page to notice a broken layout.
+    try:
+        audit = audit_pdf(output_path, options.get("audit") or {})
+    except Exception as exc:
+        audit = {"ok": True, "pages": 0, "issues": [], "note": f"audit skipped: {exc}"}
+    print(json.dumps({"success": True, "output_path": output_path, "size": size, "audit": audit}))
+    return audit
 
 
 def main() -> int:

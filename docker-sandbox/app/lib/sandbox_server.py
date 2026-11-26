@@ -252,6 +252,24 @@ def make_success(data: dict[str, Any]) -> Response:
     return jsonify({"success": True, **data})
 
 
+def _json_from_line_stream(text: str) -> Optional[dict]:
+    """Return the last JSON object printed on its own line, if any.
+
+    The PDF scripts print one JSON line as their result; anything else on
+    stdout is incidental (warnings, progress).
+    """
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    return None
+
+
 # session_id values are interpolated into workspace paths and used as alloc
 # uid keys. They must never contain path separators or traversal sequences.
 # The TS client always sends UUID/cuid ids; "default" is tolerated for legacy
@@ -4099,15 +4117,74 @@ def convert_html_to_pdf() -> Response:
                 return make_error("PDF was not generated", 500)
             size = out_file.stat().st_size
 
-        return make_success({
+        audit = _json_from_line_stream(jr.get("stdout") or "")
+        payload: dict[str, Any] = {
             "output_path": str(out_file),
             "size": size,
             "duration_ms": duration_ms,
-        })
+        }
+        if audit:
+            payload["audit"] = audit
+        return make_success(payload)
     except subprocess.TimeoutExpired:
         return make_error("PDF conversion timed out", 504)
     except Exception as e:
         return make_error(f"PDF conversion error: {e}", 500)
+
+
+@app.route("/inspect/pdf", methods=["POST"])
+def inspect_pdf() -> Response:
+    """Deterministic layout audit of a PDF (optionally rasterizing flagged pages).
+
+    Returns ``{ok, pages, page_size, issues[], stats[], previews[]}``. No vision
+    model is involved: blank/near-empty pages, text overflow, orphaned headings,
+    large bottom gaps and tiny text are detected from the PDF itself, so the
+    agent only needs image_analyze for genuinely visual/aesthetic doubts.
+    """
+    data = request.get_json(force=True) or {}
+    input_path = data.get("input_path", "")
+    session_id = data.get("session_id", "default")
+    pages = str(data.get("pages", "") or "")
+    render = bool(data.get("render", False))
+    dpi = int(data.get("dpi", 80) or 80)
+
+    if not input_path:
+        return make_error("Missing 'input_path' field", 400)
+
+    ensure_session_dirs(session_id)
+    try:
+        in_file = resolve_workspace_path(session_id, input_path)
+        workspace = resolve_workspace_path(session_id)
+    except ValueError:
+        return make_error("Invalid path", 400)
+    if not in_file.exists():
+        return make_error("PDF file not found", 404)
+
+    script_path = Path("/app/scripts/pdf_audit.py")
+    if not script_path.exists():
+        return make_error("pdf_audit.py script not found", 500)
+
+    options = {"pages": pages, "render": render, "dpi": dpi}
+    cmd = [sys.executable, str(script_path), str(in_file), json.dumps(options)]
+    start = time.time()
+    try:
+        env = _alloc_run_env(session_id)
+        jr = _run_as_alloc(session_id, cmd, env, str(workspace), 180)
+        duration_ms = int((time.time() - start) * 1000)
+        if jr.get("timed_out"):
+            return _capture_failure("PDF audit timed out", jr)
+        if jr["exit_code"] != 0:
+            return _capture_failure("PDF audit failed", jr)
+        audit = _json_from_line_stream(jr.get("stdout") or "")
+        if audit is None:
+            return make_error("PDF audit produced no result", 500)
+        return make_success({
+            "output_path": str(in_file),
+            "duration_ms": duration_ms,
+            "audit": audit,
+        })
+    except Exception as e:
+        return make_error(f"PDF audit error: {e}", 500)
 
 
 @app.route("/convert/docx-to-pdf", methods=["POST"])

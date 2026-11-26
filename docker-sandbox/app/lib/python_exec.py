@@ -750,7 +750,7 @@ def _persistable(_v):
         return False
     return True
 
-def _persist_session_globals(_globals):
+def _persist_session_globals(_globals, _wrapper_keys):
     persist = {{}}
     skipped = 0
     try:
@@ -758,9 +758,13 @@ def _persist_session_globals(_globals):
         for _k, _v in _globals.items():
             if _k.startswith("__"):
                 continue
-            if _k in ("dill", "sys", "os", "io", "json", "base64", "traceback",
-                       "time", "FlushingStream", "real_stdout", "_io",
-                       "_persistable"):
+            # Skip the wrapper's OWN names (exec_globals, result, _time, ...).
+            # Previously this was a name blacklist that also contained "time",
+            # "json", "os", ... so a user `import time` was silently dropped
+            # every call and the next call raised NameError — the "ipython lost
+            # my session" bug. Restored names are NOT in _wrapper_keys, so they
+            # (and anything the user defines) survive the rewrite.
+            if _k in _wrapper_keys:
                 continue
             if not _persistable(_v):
                 skipped += 1
@@ -776,10 +780,7 @@ def _persist_session_globals(_globals):
         # Fallback: keep JSON-serializable globals only.
         persist = {{}}
         for _k, _v in _globals.items():
-            if _k.startswith("__") or _k in ("sys", "os", "io", "json", "base64",
-                                               "traceback", "time", "FlushingStream",
-                                               "real_stdout", "_io",
-                                               "_persistable"):
+            if _k.startswith("__") or _k in _wrapper_keys:
                 continue
             if not _persistable(_v):
                 skipped += 1
@@ -795,6 +796,11 @@ def _persist_session_globals(_globals):
         except Exception:
             pass
     return len(persist)
+
+# Snapshot the names the wrapper itself put in the namespace. Anything else is
+# user state (including imported modules) and is persisted; restored entries
+# are excluded from this snapshot so they are re-written, not lost.
+_wrapper_keys = set(exec_globals) - set(restored)
 
 start = _time.time()
 try:
@@ -814,7 +820,7 @@ finally:
     # persisted_count 0 — which the model read as "session reset" and answered
     # by rebuilding every helper from scratch.
     try:
-        result["persisted_count"] = _persist_session_globals(exec_globals)
+        result["persisted_count"] = _persist_session_globals(exec_globals, _wrapper_keys)
     except Exception:
         pass
 

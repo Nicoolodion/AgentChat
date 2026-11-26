@@ -102,6 +102,8 @@ import {
   sandboxConvertDocxToPdf,
   sandboxConvertHtmlToPdf,
   sandboxDocumentRead,
+  sandboxInspectPdf,
+  type PdfAudit,
   sandboxDocxBuild,
   sandboxDocxTemplateFill,
   sandboxExecPython,
@@ -485,6 +487,29 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/** One-line-per-issue rendering of the deterministic PDF layout audit. */
+function formatPdfAudit(audit: PdfAudit | undefined): string {
+  if (!audit) return "";
+  if (audit.error) return `Layout audit failed: ${audit.error}`;
+  const issues = audit.issues ?? [];
+  if (issues.length === 0) {
+    return `Layout audit: OK (${audit.pages} page${audit.pages === 1 ? "" : "s"}, no layout issues detected).`;
+  }
+  const shown = issues.slice(0, 20);
+  const lines = shown.map(
+    (i) => `- p${i.page} [${i.severity}] ${i.code}: ${i.detail}`,
+  );
+  const more = issues.length > shown.length ? `\n… +${issues.length - shown.length} more` : "";
+  const count = (sev: string) => issues.filter((i) => i.severity === sev).length;
+  return `Layout audit (${audit.pages} page${audit.pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}`;
+}
+
+function formatPdfPreviews(audit: PdfAudit | undefined): string {
+  const previews = audit?.previews ?? [];
+  if (previews.length === 0) return "";
+  return `\nRendered ${previews.length} page image(s): ${previews.map((p) => p.path).join(", ")}\nInspect them together in ONE image_analyze call via its paths array.`;
 }
 
 /** Coerce a possibly-undefined/messy numeric usage field, defaulting to 0. */
@@ -2342,10 +2367,40 @@ async function executeSandboxTool(
       const outputPath = String(args.output_path ?? "");
       try {
         const res = await sandboxConvertHtmlToPdf(sessionId, htmlPath, outputPath);
-        return { ok: true, result: res, stdout: fileToolStatus("pdf_from_html", outputPath, {}, res.size) };
+        const auditText = formatPdfAudit(res.audit);
+        return {
+          ok: true,
+          result: res,
+          stdout: `${fileToolStatus("pdf_from_html", outputPath, {}, res.size)}${auditText ? `\n${auditText}` : ""}`,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, error: msg, stdout: fileToolStatus("pdf_from_html", outputPath, { error: msg }) };
+      }
+    }
+    case "pdf_check": {
+      const inputPath = String(args.input_path ?? "");
+      if (!inputPath) return { ok: false, error: "pdf_check requires input_path" };
+      try {
+        const res = await sandboxInspectPdf(sessionId, inputPath, {
+          pages: String(args.pages ?? ""),
+          render: Boolean(args.render),
+          dpi: Number(args.dpi) > 0 ? Number(args.dpi) : undefined,
+        });
+        const audit = res.audit;
+        const ok = !audit?.error;
+        const status = audit?.ok ? "OK" : "FOUND ISSUES";
+        return {
+          ok,
+          result: res,
+          error: ok ? undefined : (audit?.error ?? "PDF audit failed"),
+          stdout: ok
+            ? `pdf_check ${status} → ${inputPath}\n${formatPdfAudit(audit)}${formatPdfPreviews(audit)}`
+            : `pdf_check FAILED → ${inputPath}\n${audit?.error ?? "unknown error"}`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `pdf_check failed: ${msg}`, stdout: `pdf_check FAILED → ${inputPath}\n${msg}` };
       }
     }
     case "docx_to_pdf": {
