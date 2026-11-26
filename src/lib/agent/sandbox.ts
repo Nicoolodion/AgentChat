@@ -725,13 +725,16 @@ export interface PdfAuditIssue {
 }
 
 export interface PdfAudit {
+  /** True when there are no `error`-severity issues; warnings/notes do not fail. */
   ok: boolean;
+  counts?: { error: number; warn: number; info: number };
   pages: number;
   page_size?: number[];
   issues?: PdfAuditIssue[];
   /** [page, chars, fillFraction, bottomFraction, images] */
   stats?: number[][];
   previews?: Array<{ page: number; path: string }>;
+  audited?: number;
   note?: string;
   error?: string;
 }

@@ -2389,7 +2389,12 @@ async function executeSandboxTool(
         });
         const audit = res.audit;
         const ok = !audit?.error;
-        const status = audit?.ok ? "OK" : "FOUND ISSUES";
+        const issueCount = (audit?.issues ?? []).filter((i) => i.severity !== "info").length;
+        const status = audit?.ok
+          ? issueCount > 0
+            ? "OK (warnings only — read the issue list)"
+            : "OK"
+          : "FOUND ERRORS";
         return {
           ok,
           result: res,
