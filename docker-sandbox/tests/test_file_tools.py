@@ -73,6 +73,44 @@ def test_build_edits_from_args_single_and_array():
     assert len(multi) == 1
 
 
+def test_build_edits_from_args_accepts_a_json_string():
+    # Regression: this exact shape (the whole array JSON-encoded as a string)
+    # failed with "edits[0].old_string must be a non-empty string".
+    edits = file_tools.build_edits_from_args(
+        {"edits": '[{"old_string": "a", "new_string": "b"}]'}
+    )
+    assert edits == [{"old_string": "a", "new_string": "b"}]
+
+
+def test_build_edits_from_args_rejects_invalid_json_string():
+    with pytest.raises(file_tools.EditError):
+        file_tools.build_edits_from_args({"edits": "not json"})
+
+
+def test_build_edits_from_args_requires_a_usable_shape():
+    with pytest.raises(file_tools.EditError):
+        file_tools.build_edits_from_args({})
+
+
+def test_not_found_hint_explains_whitespace_difference():
+    with pytest.raises(file_tools.EditError) as ei:
+        file_tools.apply_edits(
+            "<p>Volksgut: Lied, Märchen und Sage.</p>",
+            [{"old_string": "<p>Volksgut:  Lied, Märchen und Sage.</p>", "new_string": "x"}],
+        )
+    assert "whitespace differs" in str(ei.value)
+
+
+def test_not_found_hint_reports_a_fragment_line():
+    with pytest.raises(file_tools.EditError) as ei:
+        file_tools.apply_edits(
+            "<div>Der Merksatz steht hier.</div>",
+            [{"old_string": "Merksatz steht hier!", "new_string": "x"}],
+        )
+    message = str(ei.value)
+    assert "appears inside this line" in message or "closest line" in message
+
+
 # ── glob ──────────────────────────────────────────────────────────────────────
 
 def test_glob_basename_and_path():

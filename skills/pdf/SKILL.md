@@ -34,7 +34,7 @@ pdf/
 ├── references/
 │   └── html-route.md              → HTML-to-PDF patterns and examples
 ├── scripts/
-│   └── html_to_pdf.js             → Playwright conversion script
+│   └── html_to_pdf.py             → Playwright conversion script
 └── assets/
     └── templates/
         ├── cover-styles/          → Sample cover page CSS
@@ -47,7 +47,7 @@ pdf/
 2. Create an HTML file in the workspace `output/` directory
 3. Add Paged.js and `@page` CSS rules
 4. Call `pdf_from_html` tool to convert
-5. Verify the output PDF
+5. Verify the output PDF with its deterministic audit (or `pdf_check`). Read the issue list and the per-page geometry (content bottom, column ends, boxed elements) instead of re-measuring with pdfplumber. Use `render=true` only for a genuinely visual question and batch the page previews into ONE `image_analyze` call (up to 15).
 
 ## Quality Standards
 

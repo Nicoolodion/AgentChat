@@ -18,6 +18,7 @@ import {
   htmlToText,
   isHtmlBody,
   isPrivateHost,
+  isWikimediaHost,
   parseRedditThreadUrl,
   resolveWebFetchMaxChars,
   sanitizeVisionError,
@@ -62,6 +63,17 @@ describe("web-tools: buildBrowserHeaders", () => {
     const h = buildBrowserHeaders("https://example.com/p", { referer: "https://ref.test/", accept: "*/*" });
     expect(h["Referer"]).toBe("https://ref.test/");
     expect(h["Accept"]).toBe("*/*");
+  });
+
+  it("uses Wikimedia's required descriptive User-Agent for Wikimedia hosts", () => {
+    expect(isWikimediaHost("https://commons.wikimedia.org/wiki/File:X.jpg")).toBe(true);
+    expect(isWikimediaHost("https://upload.wikimedia.org/x.jpg")).toBe(true);
+    expect(isWikimediaHost("https://example.com/x.jpg")).toBe(false);
+
+    const h = buildBrowserHeaders("https://commons.wikimedia.org/wiki/Special:FilePath/X.jpg");
+    expect(h["User-Agent"]).toContain("agentchat/");
+    expect(h["User-Agent"]).not.toMatch(/Mozilla\/5\.0/);
+    expect(h["Api-User-Agent"]).toContain("agentchat/");
   });
 });
 

@@ -724,6 +724,27 @@ export interface PdfAuditIssue {
   detail: string;
 }
 
+/** Per-page measurements from the deterministic audit. `text_bottom` and
+ *  `fill` are fractions of the page height/area with running headers and
+ *  footers excluded, so they describe the real content area. */
+export interface PdfPageGeometry {
+  page: number;
+  chars: number;
+  fill: number;
+  text_bottom: number;
+  images: number;
+  /** [left column bottom, right column bottom] in points, for genuine two-column pages. */
+  columns?: [number, number] | null;
+  footer_top?: number | null;
+  page_height?: number;
+  /** [top, bottom, width] in points for large boxed elements. */
+  boxes?: number[][];
+  /** Gap in points between the content above the lowest box and its top. */
+  gap_to_box?: number | null;
+  /** Gap in points between the last content line and the running footer. */
+  gap_to_footer?: number | null;
+}
+
 export interface PdfAudit {
   /** True when there are no `error`-severity issues; warnings/notes do not fail. */
   ok: boolean;
@@ -734,7 +755,9 @@ export interface PdfAudit {
   issues?: PdfAuditIssue[];
   /** [page, chars, fillFraction, bottomFraction, images] */
   stats?: number[][];
-  previews?: Array<{ page: number; path: string }>;
+  /** One entry per audited page; present even when the page has no issues. */
+  geometry?: PdfPageGeometry[];
+  previews?: Array<{ page: number; path: string; width?: number; height?: number; dpi?: number }>;
   audited?: number;
   note?: string;
   error?: string;
@@ -771,7 +794,7 @@ export async function sandboxInspectPdf(
       session_id: sessionId,
       pages: options?.pages ?? "",
       render: options?.render ?? false,
-      dpi: options?.dpi ?? 80,
+      dpi: options?.dpi ?? 100,
     }),
     timeout: 180_000,
   })) as { output_path: string; audit: PdfAudit };

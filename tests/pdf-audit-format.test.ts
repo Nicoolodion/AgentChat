@@ -39,4 +39,43 @@ describe("formatPdfAudit", () => {
     const text = formatPdfAudit({ ok: false, pages: 7, issues: [] });
     expect(text).toMatch(/FAILED/i);
   });
+
+  it("renders per-page geometry so the agent does not need pdfplumber", () => {
+    const text = formatPdfAudit({
+      ok: true,
+      pages: 2,
+      issues: [],
+      geometry: [
+        {
+          page: 1,
+          chars: 1200,
+          fill: 0.6,
+          text_bottom: 0.8,
+          images: 0,
+          columns: [660, 640],
+          page_height: 842,
+          boxes: [[723, 786, 487]],
+          gap_to_box: 50,
+          gap_to_footer: 20,
+        },
+        {
+          page: 2,
+          chars: 900,
+          fill: 0.5,
+          text_bottom: 0.72,
+          images: 1,
+          columns: null,
+          page_height: 842,
+          boxes: [],
+        },
+      ],
+    });
+    expect(text).toContain("Page geometry");
+    expect(text).toContain("p1: content to 80%");
+    expect(text).toContain("columns 78% / 76%");
+    expect(text).toContain("lowest box 86%-93%");
+    expect(text).toContain("gap to footer 20pt");
+    expect(text).toContain("gap to box 50pt");
+    expect(text).toContain("p2: content to 72%, 1 image(s)");
+  });
 });

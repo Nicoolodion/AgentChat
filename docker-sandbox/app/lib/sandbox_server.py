@@ -4156,17 +4156,18 @@ def convert_html_to_pdf() -> Response:
 def inspect_pdf() -> Response:
     """Deterministic layout audit of a PDF (optionally rasterizing flagged pages).
 
-    Returns ``{ok, pages, page_size, issues[], stats[], previews[]}``. No vision
-    model is involved: blank/near-empty pages, text overflow, orphaned headings,
-    large bottom gaps and tiny text are detected from the PDF itself, so the
-    agent only needs image_analyze for genuinely visual/aesthetic doubts.
+    Returns ``{ok, pages, page_size, issues[], stats[], geometry[], previews[]}``.
+    No vision model is involved: blank/near-empty pages, text/graphic overflow,
+    footer collisions, overlapping text, column imbalance, orphaned headings,
+    bottom gaps and tiny text are detected from the PDF itself, so the agent
+    only needs image_analyze for genuinely visual/aesthetic doubts.
     """
     data = request.get_json(force=True) or {}
     input_path = data.get("input_path", "")
     session_id = data.get("session_id", "default")
     pages = str(data.get("pages", "") or "")
     render = bool(data.get("render", False))
-    dpi = int(data.get("dpi", 80) or 80)
+    dpi = int(data.get("dpi", 100) or 100)
 
     if not input_path:
         return make_error("Missing 'input_path' field", 400)

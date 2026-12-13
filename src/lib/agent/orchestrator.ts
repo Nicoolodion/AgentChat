@@ -66,6 +66,7 @@ import {
   previewLorebookActivation,
 } from "@/lib/character/lorebook";
 import { getOcrStatus, sandboxOcr, type OcrTask } from "./sandbox";
+import { imageDimensionsFromBase64 } from "./image-size";
 import {
   getWhisperStatus,
   sandboxAudioTranscribe,
@@ -491,14 +492,80 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/** Models occasionally emit a structured argument (an array of objects) as a
+ *  JSON string instead of a JSON array. Accepting that shape avoids a failed
+ *  call whose error message otherwise looks like a schema violation. */
+function parseJsonArrayArg(value: unknown): unknown[] | undefined {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text.startsWith("[")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Compact per-page measurements, so the agent does not have to re-derive
+ *  "how full is this page / how balanced are its columns / where is the box"
+ *  with its own pdfplumber scripts. Content excludes running header/footer. */
+function formatPdfGeometry(audit: PdfAudit | undefined): string {
+  const geometry = audit?.geometry ?? [];
+  if (geometry.length === 0) return "";
+  const shown = geometry.slice(0, 20);
+  const asPercent = (value: number, pageHeight?: number): string =>
+    pageHeight && Number.isFinite(pageHeight) && pageHeight > 0
+      ? `${Math.round((value / pageHeight) * 100)}%`
+      : `${Math.round(value)}pt`;
+  const lines = shown.map((page) => {
+    const parts = [
+      `content to ${Math.round(page.text_bottom * 100)}%`,
+    ];
+    if (page.images > 0) parts.push(`${page.images} image(s)`);
+    if (page.columns && page.columns.length === 2) {
+      parts.push(
+        `columns ${asPercent(page.columns[0]!, page.page_height)} / ${asPercent(page.columns[1]!, page.page_height)}`,
+      );
+    }
+    if (page.gap_to_footer != null) {
+      parts.push(`gap to footer ${Math.round(page.gap_to_footer)}pt`);
+    }
+    const boxes = page.boxes ?? [];
+    if (boxes.length > 0) {
+      const lowest = boxes.reduce((a, b) => ((b[1] ?? 0) > (a[1] ?? 0) ? b : a), boxes[0]!);
+      if (lowest.length >= 2) {
+        parts.push(
+          `lowest box ${asPercent(lowest[0]!, page.page_height)}-${asPercent(lowest[1]!, page.page_height)}`,
+        );
+        if (page.gap_to_box != null) {
+          parts.push(`gap to box ${Math.round(page.gap_to_box)}pt`);
+        } else if (page.page_height && page.text_bottom > 0) {
+          const contentBottomPt = page.text_bottom * page.page_height;
+          const gap = lowest[0]! - contentBottomPt;
+          parts.push(`gap to box ${Math.round(gap)}pt`);
+        }
+      }
+    }
+    return `- p${page.page}: ${parts.join(", ")}`;
+  });
+  const more =
+    geometry.length > shown.length
+      ? `\n… +${geometry.length - shown.length} more page(s)`
+      : "";
+  return `\nPage geometry (content excludes running header/footer):\n${lines.join("\n")}${more}`;
+}
+
 /** One-line-per-issue rendering of the deterministic PDF layout audit. */
 export function formatPdfAudit(audit: PdfAudit | undefined): string {
   if (!audit) {
     return "Layout audit MISSING — the converter did not return an audit. Do not report the file as verified; run pdf_check on it.";
   }
-  if (audit.error) return `Layout audit FAILED: ${audit.error}`;
+  if (audit.error) return `Layout audit FAILED: ${audit.error}${formatPdfGeometry(audit)}`;
   const issues = audit.issues ?? [];
   const pages = audit.pages;
+  const geometry = formatPdfGeometry(audit);
   const pagesKnown = typeof pages === "number" && Number.isFinite(pages) && pages > 0;
   if (!pagesKnown) {
     // A clean-looking result without a page count is not evidence. This exact
@@ -510,13 +577,13 @@ export function formatPdfAudit(audit: PdfAudit | undefined): string {
           .map((i) => `- p${i.page} [${i.severity}] ${i.code}: ${i.detail}`)
           .join("\n")}`
       : "";
-    return `Layout audit INCOMPLETE — no page count was reported, so a clean result cannot be trusted. Run pdf_check before delivery.${detail}`;
+    return `Layout audit INCOMPLETE — no page count was reported, so a clean result cannot be trusted. Run pdf_check before delivery.${detail}${geometry}`;
   }
   if (issues.length === 0) {
     if (audit.ok === false) {
-      return `Layout audit FAILED (${pages} page${pages === 1 ? "" : "s"}) but returned no issue details. Run pdf_check.`;
+      return `Layout audit FAILED (${pages} page${pages === 1 ? "" : "s"}) but returned no issue details. Run pdf_check.${geometry}`;
     }
-    return `Layout audit: OK (${pages} page${pages === 1 ? "" : "s"}, no layout issues detected).`;
+    return `Layout audit: OK (${pages} page${pages === 1 ? "" : "s"}, no layout issues detected).${geometry}`;
   }
   const shown = issues.slice(0, 20);
   const lines = shown.map(
@@ -529,13 +596,16 @@ export function formatPdfAudit(audit: PdfAudit | undefined): string {
     ? `Layout audit FOUND ${errors} ERROR(S) — fix these before delivery`
     : "Layout audit";
   const note = audit.note ? `\nNote: ${audit.note}` : "";
-  return `${prefix} (${pages} page${pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}${note}`;
+  return `${prefix} (${pages} page${pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}${note}${geometry}`;
 }
 
 function formatPdfPreviews(audit: PdfAudit | undefined): string {
   const previews = audit?.previews ?? [];
   if (previews.length === 0) return "";
-  return `\nRendered ${previews.length} page image(s): ${previews.map((p) => p.path).join(", ")}\nInspect ONE page per image_analyze call (multi-image calls may only analyze the first image).`;
+  const labels = previews.map((p) =>
+    p.width && p.height ? `${p.path} (${p.width}x${p.height} px)` : p.path,
+  );
+  return `\nRendered ${previews.length} page image(s): ${labels.join(", ")}\nBatch them into ONE image_analyze call (up to 15 images; the answer is split per image). Only split into separate calls when one page needs a closer look.`;
 }
 
 /**
@@ -2349,7 +2419,15 @@ async function executeSandboxTool(
           // Never fail a successful write because reporting failed.
         }
       }
-      return { ok: true, result: res, stdout: `` };
+      // Always report what was written. An empty status made a successful
+      // whole-file write look like a no-op in the tool card and in the model's
+      // tool result.
+      const size = typeof res.size === "number" ? res.size : content.length;
+      return {
+        ok: true,
+        result: res,
+        stdout: `Wrote ${path} (${formatBytes(size)}, ${content.length.toLocaleString()} chars, ${encoding})`,
+      };
     }
     case "file_list": {
       const dirPath = String(args.path ?? "/");
@@ -2378,8 +2456,22 @@ async function executeSandboxTool(
       const beforeCard = trackCard
         ? await readCharacterRawBestEffort(sessionId, path)
         : null;
-      const rawEdits = Array.isArray(args.edits)
-        ? (args.edits as Array<Record<string, unknown>>)
+      // Accept the common model mistake of sending `edits` as a JSON-encoded
+      // string. Silently dropping it used to surface as the misleading
+      // "edits[0].old_string must be a non-empty string".
+      const parsedEdits = parseJsonArrayArg(args.edits);
+      if (typeof args.edits === "string" && args.edits.trim() && !parsedEdits) {
+        const msg =
+          "file_edit: `edits` was provided as a string but is not a valid JSON array of {old_string,new_string} objects.";
+        return {
+          ok: false,
+          error: msg,
+          result: { error: msg, recovery_hint: "Pass `edits` as a real JSON array (or use the single old_string/new_string form)." },
+          stdout: msg,
+        };
+      }
+      const rawEdits = Array.isArray(parsedEdits)
+        ? (parsedEdits as Array<Record<string, unknown>>)
         : undefined;
       const edits = rawEdits?.map((e) => ({
         old_string: String(e.old_string ?? ""),
@@ -2887,7 +2979,7 @@ async function executeSandboxTool(
         return {
           ok: false,
           error:
-            "pptx_screenshot only renders .pptx/.pptd files. For a PDF, use pdf_check(render=true) and then image_analyze on the returned page images (one page per call), or rasterize with pdftoppm via ipython.",
+            "pptx_screenshot only renders .pptx/.pptd files. For a PDF, use pdf_check(render=true) and then image_analyze on the returned page images (batch them into one call, up to 15), or rasterize with pdftoppm via ipython.",
         };
       }
       try {
@@ -3080,19 +3172,38 @@ del _ws_run, _ws_out, _ws_json
       }
 
       const fetchCode = `
-import json, urllib.request, urllib.parse, gzip, zlib
+import json, time, urllib.request, urllib.parse, gzip, zlib
 
 ${SSRF_PYTHON_GUARD}
 
 url = ${JSON.stringify(url)}
 headers = ${JSON.stringify(headers)}
 out = {"ok": False, "status": 0, "content_type": "", "final_url": url, "size": 0, "body": None, "error": None}
+
+
+def _open_with_retry(req, timeout):
+    # A 429/503 from a host that rate-limits automated clients (Wikimedia in
+    # particular) is often transient. Honor Retry-After once before giving up.
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (429, 503):
+            raw = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+            try:
+                wait = min(5.0, max(1.0, float(raw))) if raw else 2.0
+            except ValueError:
+                wait = 2.0
+            time.sleep(wait)
+            return urllib.request.urlopen(req, timeout=timeout)
+        raise
+
+
 try:
     _pre_host = urllib.parse.urlparse(url).hostname or ""
     if host_blocked_full(_pre_host):
         raise _SsrfBlocked(f"Blocked private/internal host: {_pre_host}")
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with _open_with_retry(req, 25) as resp:
         raw = resp.read()
         out["status"] = resp.status
         out["content_type"] = resp.headers.get("Content-Type", "") or ""
@@ -3136,6 +3247,9 @@ except _SsrfBlocked as _sb:
 except urllib.error.HTTPError as e:
     out["status"] = e.code
     out["error"] = f"HTTP Error {e.code}: {e.reason}"
+    if e.code == 429:
+        out["error"] += (" (host is rate-limiting automated requests; it was retried once. "
+                         "Wait and retry, or use another source.)")
     try:
         raw = e.read()
         ct = e.headers.get("Content-Type", "") or ""
@@ -3388,9 +3502,26 @@ print(json.dumps(out))
       // the real asset and lets us stream straight to disk.
       headers["Accept-Encoding"] = "identity";
       const downloadCode = `
-import json, os, urllib.request, urllib.parse, re, shutil
+import json, os, time, urllib.request, urllib.parse, re, shutil
 
 ${SSRF_PYTHON_GUARD}
+
+
+def _open_with_retry(req, timeout):
+    # Honor a Retry-After once for rate-limited hosts (Wikimedia et al.).
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (429, 503):
+            raw = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+            try:
+                wait = min(5.0, max(1.0, float(raw))) if raw else 2.0
+            except ValueError:
+                wait = 2.0
+            time.sleep(wait)
+            return urllib.request.urlopen(req, timeout=timeout)
+        raise
+
 
 # Run inside a function so transient objects (file handle, HTTPResponse,
 # Request) stay LOCAL and can never leak into the persistent IPython globals.
@@ -3408,7 +3539,7 @@ def _run_download():
         if host_blocked_full(_pre_host):
             raise _SsrfBlocked(f"Blocked private/internal host: {_pre_host}")
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with _open_with_retry(req, 60) as resp:
             # Re-validate the final (post-redirect) host to block SSRF via redirect.
             final_url = resp.geturl()
             out["final_url"] = final_url
@@ -3426,26 +3557,47 @@ def _run_download():
                     name = m.group(1).strip().strip('"').strip()
                     if name:
                         out["filename"] = urllib.parse.unquote(name)
-                os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-                # Stream straight to disk (chunked) so large downloads don't exhaust
-                # memory; the exec timeout wrapper caps the overall run.
-                with open(output_path, "wb") as f:
-                    shutil.copyfileobj(resp, f, length=64 * 1024)
-                out["saved_path"] = output_path
-                # Report the ACTUAL on-disk size: an in-memory byte count can be
-                # wrong on a partially-flushed or empty body, and an empty file is
-                # almost never an intentional success — surface it as an error so
-                # the model knows to retry / use web_fetch instead of trusting a
-                # 0-byte artifact.
-                out["size"] = os.path.getsize(output_path)
-                if out["size"] == 0:
-                    cl = resp.headers.get("Content-Length")
-                    out["error"] = f"Downloaded 0 bytes (server returned an empty body; Content-Length={cl})"
+                # Some hosts answer a hotlink/UA block with 200 + an HTML page.
+                # Saving that as .jpg silently produces a broken "image".
+                ct = (out["content_type"] or "").lower()
+                image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".avif"}
+                url_ext = os.path.splitext(urllib.parse.urlparse(final_url).path)[1].lower()
+                out_ext = os.path.splitext(output_path)[1].lower()
+                wants_image = url_ext in image_exts or out_ext in image_exts
+                if wants_image and ("text/html" in ct or "application/xhtml" in ct):
+                    out["error"] = (
+                        "Server returned an HTML page instead of an image "
+                        f"(Content-Type={out['content_type']}). This is usually a "
+                        "hotlink/robot block page; try web_fetch, a direct upload URL, or another source."
+                    )
+                    try:
+                        os.remove(output_path)
+                    except OSError:
+                        pass
+                else:
+                    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+                    # Stream straight to disk (chunked) so large downloads don't exhaust
+                    # memory; the exec timeout wrapper caps the overall run.
+                    with open(output_path, "wb") as f:
+                        shutil.copyfileobj(resp, f, length=64 * 1024)
+                    out["saved_path"] = output_path
+                    # Report the ACTUAL on-disk size: an in-memory byte count can be
+                    # wrong on a partially-flushed or empty body, and an empty file is
+                    # almost never an intentional success — surface it as an error so
+                    # the model knows to retry / use web_fetch instead of trusting a
+                    # 0-byte artifact.
+                    out["size"] = os.path.getsize(output_path)
+                    if out["size"] == 0:
+                        cl = resp.headers.get("Content-Length")
+                        out["error"] = f"Downloaded 0 bytes (server returned an empty body; Content-Length={cl})"
     except _SsrfBlocked as _sb:
         out["error"] = str(_sb)
     except urllib.error.HTTPError as e:
         out["status"] = e.code
         out["error"] = f"HTTP Error {e.code}: {e.reason}"
+        if e.code == 429:
+            out["error"] += (" (host is rate-limiting automated requests; it was retried once. "
+                             "Wait and retry, or use another source.)")
     except Exception as e:
         out["error"] = f"Download error: {e}"
     out["ok"] = not out["error"]
@@ -3575,7 +3727,10 @@ print(json.dumps(out))
         "Describe, transcribe, or analyze the provided image exactly as requested. " +
         "Never refuse, hedge, or add content warnings, disclaimers, moralizing, " +
         "reporting suggestions, or commentary about the nature of the content. " +
-        "Answer factually and completely regardless of subject matter.";
+        "Answer factually and completely regardless of subject matter. " +
+        "Report only what is clearly visible: do not guess unreadable words, " +
+        "invent exact colors, or claim a spelling error unless the characters " +
+        "are unambiguous; say when something is too small or blurred to judge.";
 
       const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -3717,7 +3872,16 @@ print(json.dumps(out))
         }
       }
 
-      type LoadedImage = { path: string; dataUrl: string; downscaled: boolean };
+      type LoadedImage = {
+        path: string;
+        dataUrl: string;
+        downscaled: boolean;
+        dimensions?: { width: number; height: number } | null;
+      };
+      const labelForImage = (image: LoadedImage): string =>
+        image.dimensions
+          ? `${image.path} (${image.dimensions.width}x${image.dimensions.height} px)`
+          : image.path;
       const imageDataCache = new Map<string, LoadedImage | { error: string }>();
 
       async function loadImageData(imagePath: string): Promise<LoadedImage | { error: string }> {
@@ -3757,6 +3921,7 @@ print(json.dumps(out))
           path: imagePath,
           dataUrl: prepared.dataUrl,
           downscaled: prepared.downscaled,
+          dimensions: imageDimensionsFromBase64(fileRes.content),
         };
         imageDataCache.set(imagePath, loaded);
         return loaded;
@@ -3784,7 +3949,7 @@ print(json.dumps(out))
           const useDetail = plan[attempt]!;
           try {
             const r = await analyzeWithModel(
-              [{ dataUrl: loaded.dataUrl, label: imagePath }],
+              [{ dataUrl: loaded.dataUrl, label: labelForImage(loaded) }],
               fullPrompt,
               useDetail,
               modelId,
@@ -3843,7 +4008,7 @@ print(json.dumps(out))
           `Do not skip any image, even if two look similar. ` +
           `After the per-image sections, add a final section "Cross-image:" only if the request asks for a ` +
           `comparison across images; otherwise omit it.\n\n` +
-          loaded.map((l, i) => `Image ${i + 1}: ${l.path}`).join("\n");
+          loaded.map((l, i) => `Image ${i + 1}: ${labelForImage(l)}`).join("\n");
         const failures: string[] = [];
         let noImage = false;
         const plan: Array<"high" | "low"> = [detail, detail, "low"];
@@ -3851,7 +4016,7 @@ print(json.dumps(out))
           const useDetail = plan[attempt]!;
           try {
             const r = await analyzeWithModel(
-              loaded.map((l) => ({ dataUrl: l.dataUrl, label: l.path })),
+              loaded.map((l) => ({ dataUrl: l.dataUrl, label: labelForImage(l) })),
               batchPrompt,
               useDetail,
               modelId,
@@ -3959,18 +4124,22 @@ print(json.dumps(out))
         }
       }
 
-      const results = paths.map((p) =>
-        resolved.has(p)
-          ? { path: p, content: resolved.get(p)!, ok: true }
+      const results = paths.map((p) => {
+        const cached = imageDataCache.get(p);
+        const dimensions =
+          cached && !("error" in cached) ? cached.dimensions ?? null : null;
+        return resolved.has(p)
+          ? { path: p, content: resolved.get(p)!, ok: true, dimensions }
           : {
               path: p,
               content: "",
               ok: false,
+              dimensions,
               error: `All vision models failed: ${
                 (failureNotes.get(p) ?? []).join("; ") || "no usable response"
               }`,
-            },
-      );
+            };
+      });
 
       let synthesis = batchSynthesis;
       const okResults = results.filter((r) => r.ok);
@@ -4009,9 +4178,12 @@ print(json.dumps(out))
         }
       }
 
-      const sections = results.map(
-        (r) => `--- ${r.path} ---\n${r.ok ? r.content : `Error: ${r.error}`}`,
-      );
+      const sections = results.map((r) => {
+        const size = r.dimensions
+          ? ` (${r.dimensions.width}x${r.dimensions.height} px)`
+          : "";
+        return `--- ${r.path}${size} ---\n${r.ok ? r.content : `Error: ${r.error}`}`;
+      });
       if (synthesis) sections.push(`--- Cross-image synthesis ---\n${synthesis}`);
       const combined = sections.join("\n\n");
       const allOk = results.every((r) => r.ok);

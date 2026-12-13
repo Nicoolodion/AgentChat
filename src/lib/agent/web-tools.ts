@@ -22,6 +22,31 @@ export type ClassifiedContentType =
   | "archive"
   | "binary";
 
+const DEFAULT_BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
+/** Wikimedia's robot policy rejects a generic browser User-Agent coming from a
+ *  datacenter/cloud IP with HTTP 429, even for a plain file download. Their
+ *  documented remedy is a descriptive client UA with a contact URL. */
+export const WIKIMEDIA_USER_AGENT =
+  "agentchat/1.0 (personal document agent; +https://github.com/nicoolodion/agentchat)";
+
+/** True for Wikimedia/Wikipedia hosts that require the descriptive UA. */
+export function isWikimediaHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host === "wikimedia.org" ||
+      host.endsWith(".wikimedia.org") ||
+      host === "wikipedia.org" ||
+      host.endsWith(".wikipedia.org")
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Browser-like request headers so hosts that gatekeep by UA/Accept/Referer
  *  (e.g. image CDNs such as img4.gelbooru.com) serve the real asset. */
 export function buildBrowserHeaders(
@@ -30,9 +55,7 @@ export function buildBrowserHeaders(
 ): Record<string, string> {
   const referer = opts.referer ?? deriveReferer(url);
   const headers: Record<string, string> = {
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "User-Agent": isWikimediaHost(url) ? WIKIMEDIA_USER_AGENT : DEFAULT_BROWSER_UA,
     Accept:
       opts.accept ??
       "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,image/avif,image/webp,*/*;q=0.7",
@@ -41,6 +64,10 @@ export function buildBrowserHeaders(
     "Cache-Control": "no-cache",
     Pragma: "no-cache",
   };
+  if (isWikimediaHost(url)) {
+    // Wikimedia documents this additional header for API-ish traffic.
+    headers["Api-User-Agent"] = WIKIMEDIA_USER_AGENT;
+  }
   if (referer) headers["Referer"] = referer;
   return headers;
 }

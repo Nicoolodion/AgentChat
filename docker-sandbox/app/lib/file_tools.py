@@ -7,6 +7,8 @@ The server routes (/file/edit, /file/search) do path resolution + I/O and call
 into these functions.
 """
 
+import difflib
+import json
 import os
 import re
 from typing import Any, Iterable, Optional
@@ -30,6 +32,43 @@ class EditError(Exception):
 
 class PatternError(Exception):
     """Invalid search regex / glob pattern."""
+
+
+def _normalize_ws(text: str) -> str:
+    """Collapse every whitespace run to one space (for a mismatch hint only)."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _not_found_hint(content: str, old: str) -> str:
+    """A short, actionable explanation for an old_string that did not match.
+
+    The two real-world failures are (a) the same text with different
+    indentation/line-ending whitespace and (b) a nearby line that was edited
+    from memory. Report whichever applies instead of a bare "not found".
+    """
+    normalized = _normalize_ws(old)
+    if normalized and normalized in _normalize_ws(content):
+        return (
+            "Hint: the text exists but whitespace differs. Copy the region "
+            "verbatim from file_read (indentation and line breaks included)."
+        )
+    first_line = next((line.strip() for line in old.splitlines() if line.strip()), "")
+    if not first_line:
+        return ""
+    candidates = [line.strip() for line in content.splitlines() if line.strip()]
+    # A single-line needle is often just a fragment of a longer line.
+    fragment = next((line for line in candidates if first_line in line), None)
+    if fragment:
+        if len(fragment) > 160:
+            fragment = fragment[:157] + "..."
+        return f"Hint: it appears inside this line: {fragment!r}; copy that line exactly."
+    matches = difflib.get_close_matches(first_line, candidates, n=1, cutoff=0.6)
+    if matches:
+        snippet = matches[0]
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        return f"Hint: the closest line in the file is {snippet!r}; copy it exactly."
+    return ""
 
 
 def apply_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, int]:
@@ -74,9 +113,11 @@ def apply_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, int]:
 
         count = result.count(old)
         if count == 0:
+            hint = _not_found_hint(result, old)
             raise EditError(
                 f"edits[{i}]: old_string was not found in the file. It must match "
-                f"EXACTLY, including whitespace/indentation.",
+                f"EXACTLY, including whitespace/indentation."
+                + (f" {hint}" if hint else ""),
                 status=422,
                 code="not_found",
             )
@@ -124,9 +165,29 @@ def build_edits_from_args(data: dict[str, Any]) -> list[dict[str, Any]]:
 
     raw_edits = data.get("edits")
     if raw_edits is not None:
+        # Models sometimes send the edits array as a JSON-encoded string. Parse
+        # it instead of failing with a schema-looking error.
+        if isinstance(raw_edits, str):
+            try:
+                raw_edits = json.loads(raw_edits)
+            except json.JSONDecodeError as exc:
+                raise EditError(
+                    f"'edits' was a string but is not valid JSON ({exc}); "
+                    f"pass a real array of {{old_string,new_string}} objects"
+                )
+        if isinstance(raw_edits, dict):
+            raw_edits = [raw_edits]
         if not isinstance(raw_edits, list) or not raw_edits:
-            raise EditError("'edits' must be a non-empty array")
+            raise EditError(
+                f"'edits' must be a non-empty array (received "
+                f"{type(raw_edits).__name__})"
+            )
         return raw_edits
+
+    if not isinstance(data.get("old_string"), str):
+        raise EditError(
+            "Provide either 'edits' (array) or a string 'old_string'/'new_string' pair"
+        )
 
     return [
         {
