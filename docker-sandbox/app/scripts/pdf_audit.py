@@ -163,6 +163,24 @@ def _horizontal_edges(page: Any, width: float) -> list[tuple[float, float, float
     return [e for e in edges if e[1] > 8 and e[2] < width - 8]
 
 
+# A section title at the top of the next page ("SECTION ONE", "Chapter 3") ends
+# the previous page's content, so it is not a continuation of a list item.
+_HEADING_WORD_RE = re.compile(r"^(section|chapter|part|appendix|book)\b", re.IGNORECASE)
+
+
+def _looks_like_section_heading(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    words = stripped.split()
+    if len(words) > 8:
+        return False
+    # All-caps short titles ("SECTION ONE", "APPENDIX B") are unambiguous.
+    if len(stripped) >= 3 and stripped.isupper():
+        return True
+    return len(words) <= 4 and bool(_HEADING_WORD_RE.match(stripped))
+
+
 def _check_break(
     prev_lines: list[dict],
     next_lines: list[dict],
@@ -207,6 +225,10 @@ def _check_break(
                 "warn",
                 f"number {last_num} appears on both sides of the page break",
             )
+    # A section title at the top of the next page means the previous page's
+    # list item ended at the break; its last line was merely truncated.
+    if _looks_like_section_heading(next_first):
+        return
     # A completed entry ends with punctuation; a break that continues mid-entry
     # does not. A new item starts with a marker, so it is not a continuation.
     if _TERMINAL_RE.search(prev_last):

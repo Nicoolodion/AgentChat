@@ -46,8 +46,10 @@ on:
 
 # Cancel any in-progress run for the same branch when a new commit lands.
 # The newer run will build + deploy the latest commit, so the superseded one
-# has nothing useful left to do. Safe: the host deploy-webhook is stateless
-# per-run and the next run re-triggers it.
+# has nothing useful left to do. Safe: the `changes` job diffs from the last
+# SUCCESSFUL run (not just github.event.before), so images whose build was
+# canceled are still detected and rebuilt by the newer run. The host
+# deploy-webhook is stateless per-run and the next run re-triggers it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -64,6 +66,11 @@ jobs:
   changes:
     name: Detect changed inputs
     runs-on: ubuntu-latest
+    # `gh run list` needs to read prior workflow runs to find the last
+    # successful build; contents:read covers the checkout.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       app: ${{ steps.filter.outputs.app }}
       sandbox_base: ${{ steps.filter.outputs.sandbox_base }}
@@ -79,6 +86,7 @@ jobs:
         shell: bash
         env:
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # String "true"/"false" (or "false" for non-dispatch events).
           FORCE_ALL: ${{ github.event.inputs.force_build_all || 'false' }}
         run: |
@@ -88,16 +96,38 @@ jobs:
             git ls-files > /tmp/changed.txt
           else
             base="${BEFORE}"
+            # Prefer the last SUCCESSFUL run of this workflow. With
+            # cancel-in-progress, a newer push cancels the run that would have
+            # built an image; `github.event.before` is then the canceled commit,
+            # so diffing only before..HEAD silently drops the canceled change.
+            # Diffing from the last successful run keeps it (rebuilding a bit
+            # more is safe).
+            success_base=""
+            if command -v gh >/dev/null 2>&1; then
+              success_shas="$(gh run list --workflow=build-and-deploy.yml \
+                --branch="${GITHUB_REF_NAME}" --status=success --limit=30 \
+                --json headSha --jq '.[].headSha' 2>/dev/null || true)"
+              for sha in ${success_shas}; do
+                [ -z "${sha}" ] && continue
+                [ "${sha}" = "$(git rev-parse HEAD)" ] && continue
+                if git cat-file -e "${sha}^{commit}" 2>/dev/null \
+                   && git merge-base --is-ancestor "${sha}" HEAD; then
+                  success_base="${sha}"
+                  break
+                fi
+              done
+            fi
+            if [ -n "${success_base}" ]; then
+              base="${success_base}"
+              echo "last successful run base: ${base}"
+            fi
             # No usable base (branch creation, force push, shallow clone) ->
-            # fall back to the previous commit; if there is none, treat every
-            # image as changed. Rebuilding too much is safe; too little is not.
+            # treat EVERY image as changed. Rebuilding too much is safe;
+            # rebuilding too little is not. Do not fall back to HEAD~1: on a
+            # multi-commit force push that silently misses earlier changes.
             if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ] \
                || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              if git rev-parse --verify -q HEAD~1 >/dev/null; then
-                base="$(git rev-parse HEAD~1)"
-              else
-                base=""
-              fi
+              base=""
             fi
             if [ -z "${base}" ]; then
               echo "no usable diff base: treating every image as changed"
@@ -270,7 +300,18 @@ jobs:
   build-sandbox:
     name: Build & push sandbox
     needs: [changes, build-sandbox-base]
-    if: needs.changes.outputs.sandbox == 'true'
+    # `always()` is required: when the base image is unchanged,
+    # build-sandbox-base is SKIPPED, and GitHub skips every job that needs a
+    # skipped job unless the condition opts out with always(). Without this,
+    # sandbox-only changes never built unless force_build_all forced the base.
+    # The base output still feeds the build arg below (empty -> :latest).
+    if: >-
+      always()
+      && !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.sandbox == 'true'
+      && (needs.build-sandbox-base.result == 'success'
+          || needs.build-sandbox-base.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read

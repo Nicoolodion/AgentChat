@@ -127,7 +127,7 @@ export function AgentFileExplorer({
   function formatModified(value: string): string {
     const date = new Date(value);
     if (!Number.isFinite(date.getTime())) return "";
-    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   }
 
   function fullModified(value: string): string {

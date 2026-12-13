@@ -143,6 +143,15 @@ const AGENT_SIDEBAR_MIN_WIDTH = 260;
 const AGENT_SIDEBAR_MAX_WIDTH = 560;
 const AGENT_SIDEBAR_DEFAULT_WIDTH = 360;
 
+// Reasoning-effort selector options ("none" = let the provider decide).
+const REASONING_EFFORT_OPTIONS: { value: "none" | ReasoningEffort; label: string }[] = [
+  { value: "none", label: "Auto" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+  { value: "max", label: "max" },
+];
+
 function clampComposerHeight(px: number, viewportHeight?: number): number {
   const max = viewportHeight
     ? Math.min(COMPOSER_MAX_HEIGHT, Math.max(COMPOSER_MIN_HEIGHT, Math.floor(viewportHeight * 0.6)))
@@ -1138,6 +1147,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // it is otherwise only laid out in the xl grid.
   const [mobileAgentSidebarOpen, setMobileAgentSidebarOpen] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<"none" | ReasoningEffort>("none");
+  const [effortDropdownOpen, setEffortDropdownOpen] = useState(false);
   // Inline chat rename: editingChatId holds the chat being renamed; renameDraft
   // is the live text. Enter/blur commits, Escape cancels.
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
@@ -1151,6 +1161,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   const modelDropdownRef = useRef<HTMLDivElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
+  const effortDropdownRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   // The scroll-to-bottom button sits directly above the composer grip; hide it
@@ -1671,6 +1682,29 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     document.addEventListener("mousedown", onClick);
     return () => document.removeEventListener("mousedown", onClick);
   }, [modelDropdownOpen]);
+
+  // Effort menu: close on outside click or Escape, returning focus to the trigger.
+  useEffect(() => {
+    if (!effortDropdownOpen) return;
+    function onMouseDown(e: MouseEvent) {
+      if (effortDropdownRef.current && !effortDropdownRef.current.contains(e.target as Node)) {
+        setEffortDropdownOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setEffortDropdownOpen(false);
+        effortDropdownRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+      }
+    }
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [effortDropdownOpen]);
 
   // Arrow-key navigation inside the model/agent listbox: arrows move focus
   // between options, Enter/Space activates, Escape closes and returns focus
@@ -2796,21 +2830,56 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               </div>
 
               {activeModelInfo?.supportsReasoningEffort && (
-                <label className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300" title="Reasoning effort (optional — leave on Auto for the provider's default)">
-                  <Brain className="mt-px h-3.5 w-3.5 text-slate-500" />
-                  <span className="hidden font-mono text-[10px] uppercase tracking-wide text-slate-500 lg:inline">Effort</span>
-                  <select
-                    value={reasoningEffort}
-                    onChange={(e) => setReasoningEffort(e.target.value as "none" | ReasoningEffort)}
-                    className="cursor-pointer bg-transparent font-mono text-[11px] text-slate-200 outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                <div className="relative" ref={effortDropdownRef}>
+                  <button
+                    type="button"
+                    onClick={() => setEffortDropdownOpen((open) => !open)}
+                    aria-label="Reasoning effort"
+                    aria-haspopup="listbox"
+                    aria-expanded={effortDropdownOpen}
+                    title="Reasoning effort (optional — leave on Auto for the provider's default)"
+                    className="inline-flex h-8 items-center gap-1.5 border border-line bg-surface px-2.5 text-xs text-slate-300 transition hover:border-line-strong hover:text-white"
                   >
-                    <option className="bg-surface" value="none">Auto</option>
-                    <option className="bg-surface" value="low">low</option>
-                    <option className="bg-surface" value="medium">medium</option>
-                    <option className="bg-surface" value="high">high</option>
-                    <option className="bg-surface" value="max">max</option>
-                  </select>
-                </label>
+                    <Brain className="mt-px h-3.5 w-3.5 text-slate-500" />
+                    <span className="hidden font-mono text-[10px] uppercase tracking-wide text-slate-500 lg:inline">Effort</span>
+                    <span className="font-mono text-[11px] text-slate-200">
+                      {REASONING_EFFORT_OPTIONS.find((option) => option.value === reasoningEffort)?.label ?? "Auto"}
+                    </span>
+                    <ChevronDown className={cn("mt-px h-3 w-3 text-slate-500 transition-transform", effortDropdownOpen && "rotate-180")} />
+                  </button>
+                  {effortDropdownOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Reasoning effort"
+                      className="animate-menu-in absolute right-0 z-50 mt-1 min-w-[112px] border border-line-strong bg-surface py-1 shadow-2xl shadow-black/40"
+                    >
+                      {REASONING_EFFORT_OPTIONS.map((option) => {
+                        const selected = option.value === reasoningEffort;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setReasoningEffort(option.value);
+                              setEffortDropdownOpen(false);
+                            }}
+                            className={cn(
+                              "flex w-full items-center gap-2 px-2.5 py-1.5 text-left font-mono text-[11px] transition",
+                              selected
+                                ? "bg-accent/10 text-white"
+                                : "text-slate-300 hover:bg-surface-soft hover:text-white",
+                            )}
+                          >
+                            <span className={cn("h-1.5 w-1.5 shrink-0", selected ? "bg-accent" : "bg-transparent")} />
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
 
               {!isCharacterMode && (
