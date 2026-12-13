@@ -5133,6 +5133,11 @@ function formatPptxPreflight(res: import("@/lib/agent/sandbox").SandboxPptxRunRe
   for (const w of pre.path_warnings ?? []) lines.push(`path: ${w}`);
   for (const w of pre.missing_assets ?? []) lines.push(`missing asset: ${w}`);
   for (const w of pre.font_warnings ?? []) lines.push(`font: ${w}`);
+  if (typeof pre.renderer_fonts === "number" && pre.renderer_fonts === 0) {
+    lines.push(
+      "renderer fonts: no PPTD runtime fonts are linked into this session (system fonts still apply); a deck using a bundled family may render substituted.",
+    );
+  }
   if (lines.length === 0) return "";
   const shown = lines.slice(0, 12);
   const more = lines.length > shown.length ? `\n…and ${lines.length - shown.length} more` : "";

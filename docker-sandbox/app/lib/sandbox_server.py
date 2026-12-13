@@ -1006,6 +1006,11 @@ def shell_session_exec() -> Response:
 
 SKILLS_ROOT = Path(os.environ.get("SANDBOX_SKILLS_ROOT", "/app/skills"))
 
+# Fonts bundled with the PPTD runtime. `check` measures with these files, but
+# `convert`/`screenshot` render through LibreOffice, which only sees fontconfig;
+# `_ensure_renderer_fonts` links them into the session's user font dir.
+PPTX_RUNTIME_FONTS = SKILLS_ROOT / "pptx" / "scripts" / "runtime" / "fonts"
+
 
 @app.route("/file/read", methods=["POST"])
 def file_read() -> Response:
@@ -4076,10 +4081,21 @@ def _pptx_preflight(in_file: Path, session_id: str) -> dict:
                     "the renderer will fall back and may overflow the text box."
                 )
 
+    renderer_fonts_dir = _session_home(session_id) / ".local" / "share" / "fonts" / "pptd"
+    try:
+        renderer_fonts = sum(
+            1
+            for entry in renderer_fonts_dir.iterdir()
+            if entry.suffix.lower() in (".ttf", ".otf", ".ttc") and entry.is_file()
+        )
+    except OSError:
+        renderer_fonts = 0
+
     return {
         "project_dir": str(project_dir),
         "checked_files": len(texts),
         "requested_fonts": sorted(requested_fonts),
+        "renderer_fonts": renderer_fonts,
         "path_warnings": path_warnings[:20],
         "missing_assets": missing_assets[:20],
         "font_warnings": font_warnings[:20],
@@ -4167,6 +4183,37 @@ def _pptx_argv(
     return [str(binary), action, str(in_file)] + argv_tail
 
 
+def _ensure_renderer_fonts(session_id: str) -> None:
+    """Make the PPTD runtime fonts visible to LibreOffice/fontconfig.
+
+    The checker measures with the bundled TTFs, but ``convert``/``screenshot``
+    shell out to LibreOffice, which resolves fonts through fontconfig. Without
+    this, decks using Liter/Oranienbaum render in a substitute face and both
+    the visual QA and the final PPTX disagree with the checker. The session
+    HOME is alloc-owned and fontconfig scans ``$XDG_DATA_HOME/fonts``, so
+    per-file symlinks are cheap, per-session, and leave system fonts intact.
+    """
+    source = PPTX_RUNTIME_FONTS
+    try:
+        if not source.is_dir():
+            return
+        target = _session_home(session_id) / ".local" / "share" / "fonts" / "pptd"
+        with as_session_uid(session_id):
+            target.mkdir(parents=True, exist_ok=True)
+            for font in source.iterdir():
+                if font.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                    continue
+                link = target / font.name
+                if link.is_symlink() or link.exists():
+                    continue
+                try:
+                    os.symlink(str(font), str(link))
+                except OSError as exc:
+                    logger.warning("[pptx] could not link font %s: %s", font.name, exc)
+    except Exception as exc:  # never let a cosmetic setup break the render
+        logger.warning("[pptx] renderer font setup failed: %s", exc)
+
+
 def _prepare_pptx_run(
     session_id: str,
     action: str,
@@ -4186,6 +4233,7 @@ def _prepare_pptx_run(
         raise ValueError("Missing 'input_path'")
 
     ensure_session_dirs(session_id)
+    _ensure_renderer_fonts(session_id)
     in_file = resolve_workspace_path(session_id, input_path)
     # Re-assert alloc ownership of the input (+ its parents) and the output
     # path BEFORE the alloc-uid block. Host-created / uploaded entries on the

@@ -16,6 +16,7 @@ The pptx skill is responsible for generating, creating, or editing PPTX presenta
 >    - `pptx_screenshot(input_path, output_path, pages?)` — the `screenshot` step (render `.pptx`/`.pptd` pages to PNGs in an output directory).
 > 4. **In-place delivery still applies:** keep the `.pptd`, its `pages/`, and `images/` together in one project directory; do not move the `.pptd` alone.
 > 5. **Other rules below (file isolation, workflow, parallel writes, checker fix loop, quality standards) apply as written.**
+> 6. **Renderer fidelity.** The sandbox links the PPTD runtime fonts into LibreOffice, so `pptx_screenshot`/`pptx_render` use the same faces as `pptx_check`; if a family is not in `format/fonts.md`, switch to one that is. Short all-caps labels with `letterSpacing` can lose the trailing glyph in the renderer — see the tracked-label note in `guideline/generate_slides.md` "Fix Precautions".
 
 # .pptd Format
 - The .pptd format is a simplified abstraction layer over OOXML, based on YAML syntax, designed specifically for AI to read and write presentations. This abstraction retains the core content of OOXML (themes, page layouts, element positions and definitions, etc.) while removing complex nested logic such as Masters, making each page self-contained and WYSIWYG.

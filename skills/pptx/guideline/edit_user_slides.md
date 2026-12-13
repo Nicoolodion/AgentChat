@@ -86,6 +86,7 @@ scripts/check.sh output.pptd
   3. TextDriftWarning (text drift): Text box is not fully aligned with underlying elements
   4. TextUnderfillWarning (text underfill): Text box too large or font size too small, causing large blank areas
   5. BoundsOutsideWarning (out of bounds): Element partially or fully outside the canvas
+  6. LetterSpacingClipWarning: a short all-caps label with `letterSpacing` may lose its trailing glyph in the LibreOffice/PPT renderer. Remove `letterSpacing`, add right padding/widen the box, or append a trailing space, then verify the label is complete in the rendered screenshot/PDF
 - **Fix in parallel**: **You must call the edit_file tool in parallel as much as possible in a single response**, fixing issues across multiple files at once rather than fixing files one by one sequentially.
 - Repeat checking until all ERRORs are eliminated and all unexpected WARNINGs are handled
 

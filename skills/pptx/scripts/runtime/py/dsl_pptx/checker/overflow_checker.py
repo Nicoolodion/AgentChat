@@ -330,6 +330,7 @@ class OverflowChecker:
         total_height = 0.0
         max_line_width = 0.0
         min_line_height = None
+        tracked_upper_label = None
         for idx, para in enumerate(paragraphs):
             if para.letter_spacing is not None:
                 letter_spacing = para.letter_spacing
@@ -347,6 +348,15 @@ class OverflowChecker:
                 para, box_eff, wrap, base_font_family, font_size,
                 letter_spacing, lh_override, lh_mult,
             )
+            if not wrap and letter_spacing and box_eff > 0 and line_w >= box_eff * 0.9:
+                plain = "".join((run.text or "") for run in (para.runs or [])).strip()
+                if (
+                    len(plain) >= 4
+                    and len(plain) <= 30
+                    and plain == plain.upper()
+                    and any(c.isalpha() for c in plain)
+                ):
+                    tracked_upper_label = (plain[:40], letter_spacing, line_w, box_eff)
             total_lines += lines
             total_height += lines * line_h
             if line_w > max_line_width:
@@ -437,6 +447,29 @@ class OverflowChecker:
                     actual_value=f"text height {total_height:.1f}px, box height {box_h:.1f}px",
                     expected="fill ratio >= 40%",
                 ))
+        if tracked_upper_label:
+            label, spacing, line_w, track_box = tracked_upper_label
+            fill = (line_w / track_box * 100.0) if track_box else 0.0
+            issues.append(Issue(
+                severity=Severity.WARNING,
+                category=Category.OVERFLOW,
+                issue_type="LetterSpacingClipWarning",
+                message=(
+                    f"Tracked all-caps label '{label}' uses letterSpacing {spacing:g}px and fills "
+                    f"{fill:.0f}% of its text box. The LibreOffice/PPT renderer can drop the trailing "
+                    "glyph even when the measured width fits. Remove letterSpacing, add right "
+                    "padding/widen the box, or append a trailing space; verify the label is complete "
+                    "in the rendered PDF."
+                ),
+                source_file=source_file,
+                page_id=page_id,
+                page_index=page_idx,
+                element_id=element_id,
+                element_tag="Text",
+                attribute="TextContent.letterSpacing",
+                actual_value=f"{label!r}, letterSpacing {spacing:g}px, width {line_w:.0f}/{track_box:.0f}px",
+                expected="no tracking on short all-caps labels (renderer clips the last glyph)",
+            ))
         return issues
 
     def _measure_paragraph(self, para, box_width, wrap, base_font_family, base_font_size,

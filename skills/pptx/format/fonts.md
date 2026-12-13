@@ -1,5 +1,9 @@
 # Font System
 
+> **Bundled and renderer-ready.** Every family below ships with the PPTD runtime. The sandbox links these files into the session fontconfig before `pptx_check`/`pptx_render`/`pptx_screenshot`, so LibreOffice renders the same faces the checker measured. Use the exact names below; if a family is not listed, choose one that is instead of asking for a system font to be installed.
+>
+> **Portability.** These fonts are bundled for authoring and verification inside the sandbox; a `.pptx` opened on a machine without them will substitute. For decks that must look identical everywhere, use widely available families (Arial, Times New Roman, Impact) for critical text, keep specialized faces for decorative titles, and tell the user which fonts the deck requires.
+
 ## Selection Principles
 
 1. Language matching: When the user's query is in Chinese or requests a Chinese PPT, both Chinese and English fonts need to be specified; otherwise, only English fonts need to be set.

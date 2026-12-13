@@ -863,6 +863,7 @@ export type SandboxPptxRunResult = {
     project_dir?: string;
     checked_files?: number;
     requested_fonts?: string[];
+    renderer_fonts?: number;
     path_warnings?: string[];
     missing_assets?: string[];
     font_warnings?: string[];
