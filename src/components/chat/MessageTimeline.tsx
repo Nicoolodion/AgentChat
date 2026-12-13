@@ -693,6 +693,7 @@ function toolCallLabel(toolName: string, args?: Record<string, unknown>): string
     audio_analyze: "input_path",
     video_analyze: "paths",
     docx_to_pdf: "input_path",
+    docx_check: "input_path",
     generic_read: "path",
     docx_template_fill: "template_path",
     pdf_from_html: "html_path",

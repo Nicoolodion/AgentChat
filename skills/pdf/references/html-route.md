@@ -177,15 +177,19 @@ Generate professional PDFs from HTML using Playwright + Paged.js inside the sand
 
 ## Playwright Options
 
-When calling `pdf_from_html`, these options are passed to Playwright:
+When calling `pdf_from_html`, these options are passed to the converter:
 
-- `format`: "A4" (default), "Letter", "A3", etc.
+- `page_size`: "A4" (default), "Letter", "A3", etc. When set it overrides the CSS `@page` size
+- `orientation`: "portrait" (default) or "landscape"
+- `margin`: a CSS length ("2cm") for all sides; the converter default is 2cm
 - `print_background`: true (required for colored backgrounds)
-- `margin`: { top, right, bottom, left } in CSS units
+- `scale`: 0.1-2 (a slightly smaller scale can rescue a page that is a few percent too tall)
+- `header_template` / `footer_template`: Chromium header/footer HTML (classes `date`, `title`, `url`, `pageNumber`, `totalPages`)
+- `metadata`: `{title, author, subject, keywords}` PDF document properties
 
 ## Common Issues
 
 1. **Backgrounds not printing**: Ensure `print_background: true` is set
-2. **Paged.js not applying**: The script tag must load before content renders; add a small delay if needed
+2. **Paged.js not applying**: The sandbox serves the polyfill locally and waits for `.pagedjs_page`; if `pagedjs.rendered` is false in the result, the HTML did not load a Paged.js script (or the local asset is missing) — check the script tag
 3. **Fonts missing**: Use system fonts (Liberation, Noto) available in the sandbox
 4. **Long tables breaking badly**: Add `break-inside: avoid` to `tr` elements

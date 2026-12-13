@@ -215,12 +215,37 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     function: {
       name: "pdf_from_html",
       description:
-        "Convert an HTML file to PDF using Playwright + Paged.js. Returns a deterministic layout audit (page count, blank/near-empty pages, text overflow, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs) in `audit` — fix what it reports before delivery.",
+        "Convert an HTML file to PDF using Playwright + Paged.js. Paged.js is served locally by the sandbox (no CDN needed), so pagination, running headers/footers and @page margin boxes work offline. Page setup can be set here instead of fighting CSS: page_size, orientation, margin, print_background, scale, header/footer templates and document metadata. Returns a deterministic layout audit (page count, blank/near-empty pages, text overflow, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs) in `audit` — fix what it reports before delivery. `pagedjs.rendered` reports whether Paged.js actually ran; if it is false and you rely on @page margin boxes/page numbers, check the HTML.",
       parameters: {
         type: "object",
         properties: {
           html_path: { type: "string", description: "Relative path to HTML file" },
           output_path: { type: "string", description: "Relative path for output PDF" },
+          page_size: {
+            type: "string",
+            description: "Paper size, e.g. 'A4', 'A5', 'Letter', 'Legal', 'Tabloid'. When set it overrides any CSS @page size; omit to let the CSS decide.",
+          },
+          orientation: { type: "string", enum: ["portrait", "landscape"], description: "Page orientation (default portrait)." },
+          margin: {
+            type: "string",
+            description: "Margin for all sides as a CSS length, e.g. '2cm', '18mm', '1in'. Overrides the converter default. For per-side margins write the CSS @page rule instead.",
+          },
+          print_background: { type: "boolean", default: true, description: "Print background colors/images (default true). Set false for ink-saving text-only output." },
+          scale: { type: "number", description: "Scale of the rendered page, 0.1-2 (default 1). Slightly below 1 can rescue a page that is a few percent too tall." },
+          header_template: { type: "string", description: "Optional Chromium header HTML (turns the native header on). Classes: date, title, url, pageNumber, totalPages. Example: '<div style=\"font-size:8px;width:100%;text-align:center\"><span class=\"title\"></span></div>'." },
+          footer_template: { type: "string", description: "Optional Chromium footer HTML (turns the native footer on). Use the same classes as header_template; e.g. a centered pageNumber/totalPages footer." },
+          metadata: {
+            type: "object",
+            description: "PDF document properties written after conversion: {title, author, subject, keywords, creator, producer}.",
+            properties: {
+              title: { type: "string" },
+              author: { type: "string" },
+              subject: { type: "string" },
+              keywords: { type: "string" },
+            },
+          },
+          outline: { type: "boolean", default: false, description: "Generate PDF bookmarks from document headings (newer Chromium; silently ignored if unsupported)." },
+          tagged: { type: "boolean", default: false, description: "Produce a tagged/accessible PDF (newer Chromium; silently ignored if unsupported)." },
         },
         required: ["html_path", "output_path"],
       },
@@ -256,6 +281,24 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
           output_path: { type: "string" },
         },
         required: ["input_path", "output_path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "docx_check",
+      description:
+        "Verify a Word document's laid-out result without vision: converts the DOCX to PDF with LibreOffice, then runs the same deterministic PDF audit as pdf_check (page count, blank/near-empty pages, text/box overflow, footer collisions, overlapping text, column imbalance, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs, ruled rows cut at the page edge). Use it before delivering any DOCX produced by docx_template_fill, docx_create or docx_build — Word has no other layout verification. Returns `ok`, `counts`, per-page `issues` and per-page `geometry`, plus the intermediate `pdf_path` (under temp/docxcheck/) which you can pass to pdf_check(render=true) or image_analyze only if a page genuinely needs a visual check.",
+      parameters: {
+        type: "object",
+        properties: {
+          input_path: { type: "string", description: "Relative path to the .docx file to verify." },
+          pages: { type: "string", description: "Optional page range to audit after conversion, e.g. '1-5,9'. Default: all pages." },
+          render: { type: "boolean", default: false, description: "Rasterize the flagged pages (or the pages= given) to temp/pdfcheck/*.png and return the paths." },
+          dpi: { type: "number", default: 100, description: "Preview resolution when render=true (100 dpi keeps 9pt text legible)." },
+        },
+        required: ["input_path"],
       },
     },
   },
@@ -341,7 +384,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
               properties: {
                 heading: { type: "string", description: "Section heading text" },
                 heading_level: { type: "number", description: "Heading level (1-4, default 1)", default: 1 },
-                content: { type: "string", description: "Section body content (supports **bold**, *italic*, - bullets, 1. numbered lists, ### sub-headings)" },
+                content: { type: "string", description: "Section body content. Blank lines separate paragraphs. Supports **bold**, *italic*, `inline code`, [links](https://…), pipe tables (| a | b |), > blockquotes, - bullets (indent for nesting), 1. numbered lists, # sub-headings, fenced code blocks and --- page breaks." },
                 images: {
                   type: "array",
                   description: "Images to insert in this section",
@@ -930,13 +973,14 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - pip_install(package) — install a Python package
 
 ### Document Generation
-- pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright; also returns a deterministic layout audit ('audit': blank/near-empty pages, text/box overflow, footer collisions, overlapping text, column imbalance, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs) plus per-page geometry
+- pdf_from_html(html_path, output_path, page_size?, orientation?, margin?, print_background?, scale?, header_template?, footer_template?, metadata?) — convert HTML to PDF via Playwright. Paged.js is served locally (no CDN needed). Page setup can be set via the arguments (page_size overrides CSS @page size). Also returns a deterministic layout audit ('audit': blank/near-empty pages, text/box overflow, footer collisions, overlapping text, column imbalance, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs) plus per-page geometry, and 'pagedjs.rendered' tells you whether Paged.js actually ran
 - pdf_check(input_path, pages?, render?, dpi?) — audit a PDF's layout without vision: blank/near-empty pages, text or boxes clipped by the page edge, content colliding with a running footer, overlapping text, imbalanced columns, overflow, orphan headings, bottom gaps, tiny text, list items split across page/column breaks, hyphenated word breaks, duplicate list numbers, missing glyphs, ruled rows cut at the page edge. Returns per-page \`geometry\` (content bottom %, column ends, box positions) for every audited page; use it instead of bespoke pdfplumber measurement loops. The ok flag means no errors; read the issue list instead of trusting the boolean. An audit without a page count is INCOMPLETE, not OK. A clean audit IS the verification — do NOT rasterize and vision-check every page; use render=true (optionally with pages= for the boundary you care about) and batch the previews into ONE image_analyze call (up to 15; the answer is split per image). Split only when a single page needs a closer look.
 - docx_to_pdf(input_path, output_path) — convert DOCX to PDF via LibreOffice
 - generic_read(path, format?, offset?, max_chars?, pages?, pdf_table_strategy?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
-- docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.
+- docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Section content supports paragraphs (blank-line separated), *italic*/**bold**, \`inline code\`, [links](https://…), pipe tables, > quotes, - bullets and 1. numbered lists, # sub-headings, fenced code blocks and --- page breaks. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.
 - docx_create(output_path, python_code) — create Word doc using python-docx
 - docx_build(output_path, program_cs_path?, program_cs?) — build high-quality Word doc using C# + OpenXML SDK. IMPORTANT: write Program.cs via file_write first, then pass the path in program_cs_path.
+- docx_check(input_path, pages?, render?, dpi?) — verify the laid-out DOCX (converts to PDF via LibreOffice then runs the deterministic PDF audit). Run this before delivering any DOCX; it reports page count, blank pages, overflow/overlap, footer collisions, split lists/words and per-page geometry, and returns the intermediate pdf_path.
 - xlsx_create(output_path, python_code) — create Excel sheet using openpyxl
 - pptx_render(input_path, output_path) — render a .pptd project to the final .pptx (or convert a user .pptx to .pptd) via the pptx skill's kimi_pptd runtime. This is the ONLY allowed way to produce presentations — do NOT use python-pptx.
 - pptx_check(input_path) — validate a .pptd project (format + overflow/occlusion checks). Always run after authoring and before delivery.

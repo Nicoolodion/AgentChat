@@ -21,6 +21,8 @@ The user provides a template (e.g. "Musterprotokoll.docx", "report_template.docx
 
 **How it works:** You call `docx_template_fill` with the template path, output path, and an array of sections (each with heading + content + images). The tool preserves the cover page, replaces body content, and inserts images — all in one call.
 
+Section `content` is real Markdown, not one-line-per-paragraph: blank lines separate paragraphs, and **bold**, *italic*, `inline code`, [links](https://example.com), pipe tables, > blockquotes, indented bullets, numbered lists, `#` sub-headings, fenced code blocks and `---` page breaks are rendered. After the fill, run `docx_check` on the output to verify the laid-out pages (it converts to PDF and runs the deterministic audit).
+
 **2. WIR** (`references/wir-reference.md`) — A .docx exists that needs **surgical edits** preserving its exact structure.
 
 Use WIR ONLY for **small, targeted edits** to an existing document: adding comments, tracked changes, modifying specific paragraphs, filling in a few fields. WIR works in "windows" of paragraphs and requires careful, edit-by-edit operations.
@@ -89,6 +91,7 @@ docx/
 
 - **Creation**: The `docx_build` tool runs the full pipeline (compile → generate → auto-fix element order → OpenXML validate → business rules)
 - **Template Fill**: The `docx_template_fill` tool handles validation internally
+- **Verification**: Run `docx_check` on every generated `.docx` before delivery — it converts to PDF and runs the deterministic layout audit (blank pages, overflow, footer collisions, split lists/words, per-page geometry). A clean `docx_check` is the Word equivalent of a clean `pdf_check`.
 - **Editing**: The engine validates internally; after saving, spot-check high-risk areas
 
 ## Hard Rules

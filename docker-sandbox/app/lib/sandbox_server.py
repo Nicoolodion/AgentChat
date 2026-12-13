@@ -3206,54 +3206,11 @@ def docx_template_fill() -> Response:
                     h_para = doc.add_paragraph(heading)
                     h_para.style = doc.styles[style_name] if style_name in [s.name for s in doc.styles] else None
             
-            # Add content (parse simple markdown-like formatting)
+            # Add content (markdown-like blocks: paragraphs, tables, links,
+            # inline code, quotes, lists, page breaks, fenced code)
             if content:
-                lines = content.split('\n')
-                prev_was_blank = False
-                for line in lines:
-                    line_stripped = line.strip()
-                    if not line_stripped:
-                        if not prev_was_blank:
-                            pass
-                        prev_was_blank = True
-                        continue
-                    prev_was_blank = False
-                    
-                    if line_stripped.startswith('- ') or line_stripped.startswith('* '):
-                        text = line_stripped[2:]
-                        try:
-                            p = doc.add_paragraph(style='List Bullet')
-                        except KeyError:
-                            p = doc.add_paragraph()
-                            run = p.add_run('\u2022 ')
-                            run.font.name = 'Symbol'
-                        _add_formatted_runs(p, text)
-                        continue
-                    
-                    list_match = re.match(r'^(\d+)[.)]\s+(.*)', line_stripped)
-                    if list_match:
-                        text = list_match.group(2)
-                        try:
-                            p = doc.add_paragraph(style='List Number')
-                        except KeyError:
-                            p = doc.add_paragraph()
-                            p.add_run(f'{list_match.group(1)}. ')
-                        _add_formatted_runs(p, text)
-                        continue
-                    
-                    heading_match = re.match(r'^(#{1,4})\s+(.*)', line_stripped)
-                    if heading_match:
-                        level = min(len(heading_match.group(1)), 4)
-                        text = heading_match.group(2)
-                        try:
-                            doc.add_heading(text, level=level + 1)
-                        except Exception:
-                            doc.add_paragraph(text)
-                        continue
-                    
-                    p = doc.add_paragraph()
-                    _add_formatted_runs(p, line_stripped)
-            
+                _add_markdown_blocks(doc, content)
+
             # Add images
             for img in images:
                 img_path = img.get("path", "")
@@ -3306,25 +3263,245 @@ def docx_template_fill() -> Response:
         return make_error(f"Template fill failed: {traceback.format_exc()}", 500)
 
 
-def _add_formatted_runs(paragraph, text: str):
-    """Add runs with **bold** and *italic* formatting to a paragraph."""
-    import re
-    from docx.shared import Pt
-    
-    pattern = r'(\*\*.*?\*\*|\*.*?\*)'
-    parts = re.split(pattern, text)
-    
-    for part in parts:
-        if not part:
+_INLINE_TOKEN_RE = re.compile(
+    r"(\*\*.+?\*\*|\*[^*\n]+?\*|`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\)|https?://[^\s<>()]+)"
+)
+
+
+def _add_hyperlink(paragraph, url: str, text: str) -> None:
+    """Append a real Word hyperlink run (external relationship) to a paragraph."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+
+    part = paragraph.part
+    r_id = part.relate_to(url, RT.HYPERLINK, is_external=True)
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("r:id"), r_id)
+    run = OxmlElement("w:r")
+    r_pr = OxmlElement("w:rPr")
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0563C1")
+    r_pr.append(color)
+    underline = OxmlElement("w:u")
+    underline.set(qn("w:val"), "single")
+    r_pr.append(underline)
+    run.append(r_pr)
+    text_node = OxmlElement("w:t")
+    text_node.set(qn("xml:space"), "preserve")
+    text_node.text = text
+    run.append(text_node)
+    hyperlink.append(run)
+    paragraph._p.append(hyperlink)
+
+
+def _add_formatted_runs(paragraph, text: str) -> None:
+    """Add runs with **bold**, *italic*, `inline code`, [links](url), bare URLs
+    and explicit line breaks (a literal newline becomes a Word line break)."""
+    if text is None:
+        return
+    for line_index, line in enumerate(str(text).replace("\r\n", "\n").split("\n")):
+        if line_index:
+            paragraph.add_run().add_break()
+        position = 0
+        for match in _INLINE_TOKEN_RE.finditer(line):
+            if match.start() > position:
+                paragraph.add_run(line[position:match.start()])
+            token = match.group(0)
+            if token.startswith("**") and token.endswith("**") and len(token) > 4:
+                run = paragraph.add_run(token[2:-2])
+                run.bold = True
+            elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+                run = paragraph.add_run(token[1:-1])
+                run.italic = True
+            elif token.startswith("`") and token.endswith("`") and len(token) > 2:
+                run = paragraph.add_run(token[1:-1])
+                run.font.name = "Consolas"
+            elif token.startswith("["):
+                link = re.match(r"^\[([^\]]+)\]\(([^)\s]+)\)$", token)
+                if link:
+                    _add_hyperlink(paragraph, link.group(2), link.group(1))
+                else:
+                    paragraph.add_run(token)
+            elif token.startswith("http"):
+                _add_hyperlink(paragraph, token, token)
+            else:
+                paragraph.add_run(token)
+            position = match.end()
+        if position < len(line):
+            paragraph.add_run(line[position:])
+
+
+def _split_table_row(line: str) -> list:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in text.split("|")]
+
+
+def _is_table_separator(cells: list) -> bool:
+    if not any(cells):
+        return False
+    return all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells if cell)
+
+
+def _add_markdown_table(doc, lines: list) -> None:
+    rows = [_split_table_row(line) for line in lines]
+    header = None
+    if len(rows) >= 2 and _is_table_separator(rows[1]):
+        header = rows[0]
+        rows = rows[2:]
+    width = max((len(row) for row in rows + ([header] if header else [])), default=0)
+    if width == 0:
+        return
+    table = doc.add_table(rows=0, cols=width)
+    try:
+        table.style = "Table Grid"
+    except Exception:
+        pass
+
+    def add_row(cells: list, bold: bool = False) -> None:
+        row_cells = table.add_row().cells
+        for index in range(width):
+            value = cells[index] if index < len(cells) else ""
+            paragraph = row_cells[index].paragraphs[0]
+            _add_formatted_runs(paragraph, value)
+            if bold:
+                for run in paragraph.runs:
+                    run.bold = True
+
+    if header:
+        add_row(header, bold=True)
+    for row in rows:
+        add_row(row)
+
+
+def _add_markdown_blocks(doc, content: str) -> None:
+    """Render a small but real Markdown subset into Word blocks.
+
+    Paragraphs are formed from consecutive lines (blank line = paragraph break),
+    which fixes the old behaviour of turning every source line into its own
+    paragraph. Pipe tables, fenced code, blockquotes, nested bullets, numbered
+    lists, sub-headings and ``---`` page breaks are supported.
+    """
+    from docx.shared import Cm, Pt
+
+    if not content:
+        return
+    lines = str(content).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    buffer: list = []
+
+    def flush_paragraph() -> None:
+        nonlocal buffer
+        if not buffer:
+            return
+        text = " ".join(part.strip() for part in buffer).strip()
+        buffer = []
+        if text:
+            paragraph = doc.add_paragraph()
+            _add_formatted_runs(paragraph, text)
+
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        stripped = raw.strip()
+
+        if stripped.startswith("```"):
+            flush_paragraph()
+            index += 1
+            code_lines = []
+            while index < len(lines) and not lines[index].strip().startswith("```"):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            paragraph = doc.add_paragraph()
+            run = paragraph.add_run("\n".join(code_lines))
+            run.font.name = "Consolas"
+            run.font.size = Pt(9)
             continue
-        if part.startswith('**') and part.endswith('**'):
-            run = paragraph.add_run(part[2:-2])
-            run.bold = True
-        elif part.startswith('*') and part.endswith('*') and not part.startswith('**'):
-            run = paragraph.add_run(part[1:-1])
-            run.italic = True
-        else:
-            paragraph.add_run(part)
+
+        if not stripped:
+            flush_paragraph()
+            index += 1
+            continue
+
+        if stripped in ("---", "***", "___"):
+            flush_paragraph()
+            doc.add_page_break()
+            index += 1
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            flush_paragraph()
+            level = min(len(heading.group(1)) + 1, 6)
+            title = heading.group(2).strip()
+            try:
+                doc.add_heading(title, level=level)
+            except Exception:
+                paragraph = doc.add_paragraph()
+                paragraph.add_run(title).bold = True
+            index += 1
+            continue
+
+        if stripped.startswith("|") and stripped.count("|") >= 2:
+            flush_paragraph()
+            table_lines = []
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                table_lines.append(lines[index].strip())
+                index += 1
+            _add_markdown_table(doc, table_lines)
+            continue
+
+        if stripped.startswith(">"):
+            flush_paragraph()
+            quote_lines = []
+            while index < len(lines) and lines[index].strip().startswith(">"):
+                quote_lines.append(lines[index].strip().lstrip(">").strip())
+                index += 1
+            text = " ".join(part for part in quote_lines if part)
+            if text:
+                paragraph = doc.add_paragraph()
+                paragraph.paragraph_format.left_indent = Cm(0.75)
+                _add_formatted_runs(paragraph, text)
+                for run in paragraph.runs:
+                    run.italic = True
+            continue
+
+        bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
+        if bullet:
+            flush_paragraph()
+            indent = len(bullet.group(1).replace("\t", "    "))
+            level = min(indent // 2, 2)
+            style = "List Bullet" if level == 0 else f"List Bullet {level + 1}"
+            try:
+                paragraph = doc.add_paragraph(style=style)
+            except KeyError:
+                paragraph = doc.add_paragraph()
+                paragraph.add_run("\u2022 ")
+            _add_formatted_runs(paragraph, bullet.group(2).strip())
+            index += 1
+            continue
+
+        numbered = re.match(r"^(\s*)(\d+)[.)]\s+(.*)$", raw)
+        if numbered:
+            flush_paragraph()
+            try:
+                paragraph = doc.add_paragraph(style="List Number")
+            except KeyError:
+                paragraph = doc.add_paragraph()
+                paragraph.add_run(f"{numbered.group(2)}. ")
+            _add_formatted_runs(paragraph, numbered.group(3).strip())
+            index += 1
+            continue
+
+        buffer.append(stripped)
+        index += 1
+
+    flush_paragraph()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3754,6 +3931,161 @@ def _resolve_kimi_pptd(needs_certifi: bool = False) -> tuple[Path, Path]:
     return cache_binary, cache_root
 
 
+_PPTD_SRC_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?src:[ \t]*(?P<value>.+?)[ \t]*$", re.MULTILINE)
+_PPTD_FONT_RE = re.compile(
+    r"(?:fontFamily|font-family)[ \t]*:[ \t]*(?P<value>.+?)[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def _norm_font_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def _pptd_available_fonts() -> set:
+    """Installed system families + the pptx runtime's bundled font files."""
+    available: set = set()
+    try:
+        proc = subprocess.run(
+            ["fc-list", ":", "family"], capture_output=True, text=True, timeout=5
+        )
+        for line in (proc.stdout or "").splitlines():
+            for family in line.split(","):
+                key = _norm_font_name(family)
+                if key:
+                    available.add(key)
+    except Exception:
+        pass
+    try:
+        for path in (SKILLS_ROOT / "pptx" / "scripts" / "runtime" / "fonts").glob("*"):
+            if path.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                stem = re.sub(
+                    r"(?i)(bold|italic|oblique|regular|light|medium|semibold|black|heavy|thin)$",
+                    "",
+                    path.stem,
+                )
+                key = _norm_font_name(stem)
+                if key:
+                    available.add(key)
+    except Exception:
+        pass
+    return available
+
+
+def _pptx_preflight(in_file: Path, session_id: str) -> dict:
+    """Cheap, non-mutating sanity check of a PPTD project before kimi_pptd runs.
+
+    Relative image ``src`` values are resolved by the runtime against the
+    project directory (the .pptd's folder). This reports the two failures that
+    otherwise surface only as confusing checker/render errors: a src that was
+    written relative to the workspace root, and a font family that is neither
+    installed nor bundled with the runtime.
+    """
+    project_dir = in_file.parent
+    session_root = in_file.parents[0]
+    if in_file.suffix.lower() != ".pptd":
+        # Reverse conversion (.pptx -> .pptd) and screenshots of .pptx inputs
+        # have no PPTD project to inspect; skip the binary read.
+        return {"skipped": "input is not a .pptd project"}
+    if in_file.is_symlink() or not in_file.is_file():
+        return {"skipped": "input is not a regular file"}
+    # Walk up to the session workspace root reliably: resolve_workspace_path has
+    # already guaranteed the input lives under WORKSPACE_ROOT/<session>/.
+    try:
+        rel_parts = in_file.resolve().relative_to(WORKSPACE_ROOT.resolve()).parts
+        if rel_parts:
+            session_root = WORKSPACE_ROOT.joinpath(rel_parts[0])
+    except Exception:
+        pass
+
+    project_files = [in_file]
+    try:
+        for candidate in sorted(project_dir.rglob("*.page"))[:200]:
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+            except OSError:
+                continue
+            project_files.append(candidate)
+    except Exception:
+        pass
+
+    # Read once, under the session uid (the Flask worker is root): a session
+    # controls these paths, so never follow symlinks or block on FIFOs, and cap
+    # the size. Reusing the texts also avoids reading every file twice.
+    texts: dict = {}
+    with as_session_uid(session_id):
+        for path in project_files:
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 2_000_000:
+                    continue
+                texts[path] = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+    path_warnings: list = []
+    font_warnings: list = []
+    missing_assets: list = []
+    requested_fonts: set = set()
+
+    for path, text in texts.items():
+        location = str(path.relative_to(project_dir)) if path != in_file else in_file.name
+        for match in _PPTD_SRC_RE.finditer(text):
+            value = match.group("value").strip().strip("'\"")
+            if not value or value.startswith(("http://", "https://", "data:")):
+                continue
+            candidate = Path(value)
+            if candidate.is_absolute():
+                if not candidate.exists():
+                    missing_assets.append(f"{location}: {value}")
+                continue
+            if (project_dir / candidate).exists():
+                continue
+            workspace_candidate = session_root / candidate
+            if workspace_candidate.exists():
+                fixed = os.path.relpath(str(workspace_candidate), str(project_dir)).replace(os.sep, "/")
+                path_warnings.append(
+                    f"{location}: src '{value}' resolves relative to the project folder, "
+                    f"not the workspace root. Use '{fixed}' or the absolute path."
+                )
+            else:
+                missing_assets.append(f"{location}: {value}")
+
+    available = _pptd_available_fonts()
+    generic_families = {
+        "sans-serif", "serif", "monospace", "cursive", "fantasy",
+        "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace",
+    }
+    for text in texts.values():
+        for match in _PPTD_FONT_RE.finditer(text):
+            # Cut inline-CSS declarations and YAML trailing comments, then
+            # strip the quotes around a double/single-quoted family name.
+            value = re.split(r"[;}]", match.group("value"), maxsplit=1)[0]
+            value = re.split(r"\s+#", value, maxsplit=1)[0]
+            for family in value.split(","):
+                family = family.strip().strip("'\"")
+                if family and not family.startswith("$") and family.lower() not in generic_families:
+                    requested_fonts.add(family)
+
+    if available:
+        for family in sorted(requested_fonts):
+            key = _norm_font_name(family)
+            if key and key not in available:
+                font_warnings.append(
+                    f"font '{family}' has no bundled or installed match; "
+                    "the renderer will fall back and may overflow the text box."
+                )
+
+    return {
+        "project_dir": str(project_dir),
+        "checked_files": len(texts),
+        "requested_fonts": sorted(requested_fonts),
+        "path_warnings": path_warnings[:20],
+        "missing_assets": missing_assets[:20],
+        "font_warnings": font_warnings[:20],
+    }
+
+
 def _build_pptx_result(
     session_id: str,
     action: str,
@@ -3811,6 +4143,10 @@ def _build_pptx_result(
                 result["images"] = rel_files
             else:
                 result["output_dir"] = str(out_file)
+    try:
+        result["preflight"] = _pptx_preflight(in_file, session_id)
+    except Exception as exc:  # never let a cosmetic check break a render
+        result["preflight"] = {"error": f"preflight skipped: {exc}"}
     return result
 
 
@@ -4145,6 +4481,12 @@ def convert_html_to_pdf() -> Response:
                     audit["ok"] = False
                     audit["error"] = f"audit page count unavailable: {page_exc}"
             payload["audit"] = audit
+            # The converter also reports whether Paged.js actually ran and
+            # whether metadata was applied; forward them instead of dropping
+            # the fields the tool schema and PDF skill document.
+            for key in ("pagedjs", "metadata_applied", "metadata_note"):
+                if key in parsed:
+                    payload[key] = parsed[key]
         return make_success(payload)
     except subprocess.TimeoutExpired:
         return make_error("PDF conversion timed out", 504)

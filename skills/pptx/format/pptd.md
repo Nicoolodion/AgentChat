@@ -25,9 +25,11 @@ project/
 ```
 ## Path Rules
 - Paths in the `pages` list of the main entry `.pptd` file are relative to the directory containing the main entry file
-- Image `src` (including Image element `src`, `background.src`, shape `fill.src`, `mask.src`) only supports absolute paths or URLs:
-  - **Absolute path**: e.g. `/abs/path/to/img.png` (relative paths are not supported)
+- Image `src` (including Image element `src`, `background.src`, shape `fill.src`, `mask.src`) accepts:
+  - **Relative path** (recommended): resolved against the project directory (the folder containing the main `.pptd`), e.g. `images/hero.png` next to `pages/` and `deck.pptd`
+  - **Absolute path**: e.g. `/abs/path/to/img.png`
   - **http(s) URL**: e.g. `https://example.com/img.jpg`
+  - Do **not** write a path relative to the workspace root (e.g. `output/mydeck/images/x.png` from inside `output/mydeck/`) — it is resolved against the project folder and will be reported missing. The `pptx_check`/`pptx_render`/`pptx_screenshot` tools now print a preflight warning for this case.
 ## Cannot Directly Operate .page Files
 - `.page` files cannot be passed individually to the convert or check commands; they must go through the main entry `.pptd` file
 

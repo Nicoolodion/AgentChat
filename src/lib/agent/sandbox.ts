@@ -768,7 +768,14 @@ export async function sandboxConvertHtmlToPdf(
   inputPath: string,
   outputPath: string,
   options?: Record<string, unknown>
-): Promise<{ output_path: string; size: number; audit?: PdfAudit }> {
+): Promise<{
+  output_path: string;
+  size: number;
+  audit?: PdfAudit;
+  pagedjs?: { requested: boolean; local_asset: boolean | null; rendered: boolean };
+  metadata_applied?: boolean;
+  metadata_note?: string;
+}> {
   const res = (await sandboxFetch("/convert/html-to-pdf", {
     method: "POST",
     body: JSON.stringify({
@@ -851,6 +858,16 @@ export type SandboxPptxRunResult = {
   timed_out?: boolean;
   /** Human-readable error summary (present on timeouts and setup failures). */
   error?: string;
+  /** Non-mutating checks run before kimi_pptd (path resolution + font match). */
+  preflight?: {
+    project_dir?: string;
+    checked_files?: number;
+    requested_fonts?: string[];
+    path_warnings?: string[];
+    missing_assets?: string[];
+    font_warnings?: string[];
+    error?: string;
+  };
 };
 
 /**

@@ -599,6 +599,34 @@ export function formatPdfAudit(audit: PdfAudit | undefined): string {
   return `${prefix} (${pages} page${pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}${note}${geometry}`;
 }
 
+/**
+ * Shared delivery gate for the deterministic PDF audit. `pdf_check` and
+ * `docx_check` must agree on what "clean" means, so both use this.
+ */
+export function summarizePdfAudit(
+  audit: PdfAudit | undefined,
+  label = "PDF",
+): { complete: boolean; ok: boolean; status: string; failure: string } {
+  const complete =
+    !!audit &&
+    typeof audit.pages === "number" &&
+    Number.isFinite(audit.pages) &&
+    audit.pages > 0;
+  const ok = complete && audit?.ok !== false && !audit?.error;
+  const issueCount = (audit?.issues ?? []).filter((i) => i.severity !== "info").length;
+  const status = !complete
+    ? "INCOMPLETE (no page count — do not trust)"
+    : audit?.ok
+      ? issueCount > 0
+        ? "OK (warnings only — read the issue list)"
+        : "OK"
+      : "FOUND ERRORS";
+  const failure =
+    audit?.error ??
+    (!complete ? `${label} audit was incomplete (no page count reported)` : `${label} audit failed`);
+  return { complete, ok, status, failure };
+}
+
 function formatPdfPreviews(audit: PdfAudit | undefined): string {
   const previews = audit?.previews ?? [];
   if (previews.length === 0) return "";
@@ -2650,7 +2678,32 @@ async function executeSandboxTool(
       const htmlPath = String(args.html_path ?? "");
       const outputPath = String(args.output_path ?? "");
       try {
-        const res = await sandboxConvertHtmlToPdf(sessionId, htmlPath, outputPath);
+        const pdfOptions: Record<string, unknown> = {};
+        const pageSize = typeof args.page_size === "string" ? args.page_size.trim() : "";
+        if (pageSize) pdfOptions.format = pageSize;
+        if (args.orientation === "landscape" || args.orientation === "portrait") {
+          pdfOptions.landscape = args.orientation === "landscape";
+        }
+        if (typeof args.margin === "string" && args.margin.trim()) {
+          pdfOptions.margin = args.margin.trim();
+        }
+        if (typeof args.print_background === "boolean") {
+          pdfOptions.print_background = args.print_background;
+        }
+        const scale = Number(args.scale);
+        if (Number.isFinite(scale) && scale >= 0.1 && scale <= 2) pdfOptions.scale = scale;
+        if (typeof args.header_template === "string" && args.header_template.trim()) {
+          pdfOptions.header_template = args.header_template;
+        }
+        if (typeof args.footer_template === "string" && args.footer_template.trim()) {
+          pdfOptions.footer_template = args.footer_template;
+        }
+        if (args.metadata && typeof args.metadata === "object") {
+          pdfOptions.metadata = args.metadata;
+        }
+        if (args.outline === true) pdfOptions.outline = true;
+        if (args.tagged === true) pdfOptions.tagged = true;
+        const res = await sandboxConvertHtmlToPdf(sessionId, htmlPath, outputPath, pdfOptions);
         let audit = res.audit;
         let auditSource: "converter" | "pdf_check" = "converter";
         const hasPageCount = (a: PdfAudit | undefined): boolean =>
@@ -2694,23 +2747,7 @@ async function executeSandboxTool(
         });
         const audit = res.audit;
         // An audit without a page count is incomplete, not "no errors".
-        const auditComplete =
-          !!audit &&
-          typeof audit.pages === "number" &&
-          Number.isFinite(audit.pages) &&
-          audit.pages > 0;
-        const ok = auditComplete && audit?.ok !== false && !audit?.error;
-        const issueCount = (audit?.issues ?? []).filter((i) => i.severity !== "info").length;
-        const status = !auditComplete
-          ? "INCOMPLETE (no page count — do not trust)"
-          : audit?.ok
-            ? issueCount > 0
-              ? "OK (warnings only — read the issue list)"
-              : "OK"
-            : "FOUND ERRORS";
-        const failure =
-          audit?.error ??
-          (!auditComplete ? "PDF audit was incomplete (no page count reported)" : "PDF audit failed");
+        const { ok, status, failure } = summarizePdfAudit(audit);
         return {
           ok,
           result: res,
@@ -2733,6 +2770,39 @@ async function executeSandboxTool(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, error: msg, stdout: fileToolStatus("docx_to_pdf", outputPath, { error: msg }) };
+      }
+    }
+    case "docx_check": {
+      const inputPath = String(args.input_path ?? "");
+      if (!inputPath) return { ok: false, error: "docx_check requires input_path" };
+      if (!/\.docx?$/i.test(inputPath)) {
+        return { ok: false, error: "docx_check expects a .docx/.doc file; use pdf_check for PDFs" };
+      }
+      const base =
+        (inputPath.split("/").pop() ?? "document")
+          .replace(/\.[^.]+$/, "")
+          .replace(/[^A-Za-z0-9._-]+/g, "_") || "document";
+      const pdfPath = `temp/docxcheck/${base}.pdf`;
+      try {
+        const conv = await sandboxConvertDocxToPdf(sessionId, inputPath, pdfPath);
+        const res = await sandboxInspectPdf(sessionId, pdfPath, {
+          pages: String(args.pages ?? ""),
+          render: Boolean(args.render),
+          dpi: Number(args.dpi) > 0 ? Number(args.dpi) : undefined,
+        });
+        const audit = res.audit;
+        const { ok, status, failure } = summarizePdfAudit(audit, "DOCX");
+        return {
+          ok,
+          result: { ...res, docx_path: inputPath, docx_size: conv.size, pdf_path: pdfPath, audit, audit_ok: ok },
+          error: ok ? undefined : failure,
+          stdout: ok
+            ? `docx_check ${status} → ${inputPath} (converted to ${pdfPath})\n${formatPdfAudit(audit)}${formatPdfPreviews(audit)}`
+            : `docx_check FAILED → ${inputPath}\n${failure}`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: `docx_check failed: ${msg}`, stdout: `docx_check FAILED → ${inputPath}\n${msg}` };
       }
     }
     case "generic_read": {
@@ -2936,8 +3006,8 @@ async function executeSandboxTool(
         const trimmed = (res.stdout ?? "").trim();
         const ok = res.exit_code === 0;
         const stdout = ok
-          ? fileToolStatus(label, outputPath, { stdout: trimmed }, sizeBytes)
-          : `${label} FAILED → ${outputPath}\n${trimmed}\n${(res.stderr ?? "").trim()}`.slice(0, 4000);
+          ? fileToolStatus(label, outputPath, { stdout: trimmed }, sizeBytes) + formatPptxPreflight(res)
+          : `${label} FAILED → ${outputPath}\n${trimmed}\n${(res.stderr ?? "").trim()}${formatPptxPreflight(res)}`.slice(0, 4000);
         return { ok, result: res, error: ok ? undefined : (res.error ?? `pptx_render failed (exit ${res.exit_code})`), stdout, streamed };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2952,7 +3022,8 @@ async function executeSandboxTool(
         const ok = res.exit_code === 0 && !res.timed_out;
         const report = [res.stdout ?? "", res.stderr ?? ""].filter(Boolean).join("\n").trim();
         const detail = report.slice(0, 12000) || (ok ? "OK — 0 errors, 0 warnings" : "Checker returned no output");
-        const stdout = ok ? detail : `pptx_check FAILED → ${inputPath}\n${detail}`;
+        const preflight = formatPptxPreflight(res);
+        const stdout = ok ? detail + preflight : `pptx_check FAILED → ${inputPath}\n${detail}${preflight}`;
         return {
           ok,
           result: res,
@@ -2987,8 +3058,8 @@ async function executeSandboxTool(
         const ok = res.exit_code === 0;
         const imgs = Array.isArray(res.images) ? res.images : [];
         const summary = ok
-          ? `Rendered ${imgs.length} screenshot(s) → ${outputPath}\n${imgs.slice(0, 30).join("\n")}`
-          : `pptx_screenshot FAILED → ${outputPath}\n${(res.stdout ?? "").trim()}\n${(res.stderr ?? "").trim()}`.slice(0, 4000);
+          ? `Rendered ${imgs.length} screenshot(s) → ${outputPath}\n${imgs.slice(0, 30).join("\n")}${formatPptxPreflight(res)}`
+          : `pptx_screenshot FAILED → ${outputPath}\n${(res.stdout ?? "").trim()}\n${(res.stderr ?? "").trim()}${formatPptxPreflight(res)}`.slice(0, 4000);
         return { ok, result: res, error: ok ? undefined : (res.error ?? `pptx_screenshot failed (exit ${res.exit_code})`), stdout: summary, streamed };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -5047,6 +5118,25 @@ async function runPptxAction(
     };
   }
   return { result: await sandboxPptxRun(sessionId, action, params), streamed: false };
+}
+
+/**
+ * Surface PPTD preflight findings (relative image paths that resolve against
+ * the wrong base, missing assets, unbundled fonts) next to the tool output so
+ * the model fixes them before delivering, instead of debugging a later
+ * checker/render failure.
+ */
+function formatPptxPreflight(res: import("@/lib/agent/sandbox").SandboxPptxRunResult): string {
+  const pre = res.preflight;
+  if (!pre || pre.error) return "";
+  const lines: string[] = [];
+  for (const w of pre.path_warnings ?? []) lines.push(`path: ${w}`);
+  for (const w of pre.missing_assets ?? []) lines.push(`missing asset: ${w}`);
+  for (const w of pre.font_warnings ?? []) lines.push(`font: ${w}`);
+  if (lines.length === 0) return "";
+  const shown = lines.slice(0, 12);
+  const more = lines.length > shown.length ? `\n…and ${lines.length - shown.length} more` : "";
+  return `\n\nPreflight warnings (fix before delivery):\n- ${shown.join("\n- ")}${more}`;
 }
 
 async function updateSessionStatus(sessionId: string, status: AgentSessionStatus): Promise<void> {
