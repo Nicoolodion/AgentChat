@@ -6,5 +6,6 @@ export { AgentTerminal } from "./AgentTerminal";
 export { AgentFileExplorer } from "./AgentFileExplorer";
 export { AgentArtifactsPanel } from "./AgentArtifactsPanel";
 export { AgentPlanPanel } from "./AgentPlanPanel";
+export { AgentQuestionCard } from "./AgentQuestionCard";
 export { useAgent } from "./use-agent";
 export type { TerminalEntry, AgentUIState } from "./use-agent";

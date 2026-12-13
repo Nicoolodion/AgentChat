@@ -250,6 +250,9 @@ export async function POST(
             },
             signal: ac.signal,
             viewerIsAdmin: isAdmin,
+            // This route always has a live browser on the stream, so the run
+            // may pause on an ask_user question and continue when answered.
+            allowUserQuestions: true,
           });
 
           // Persist assistant message

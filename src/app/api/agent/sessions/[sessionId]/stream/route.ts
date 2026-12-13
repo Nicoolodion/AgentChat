@@ -15,6 +15,7 @@ import { prisma } from "@/lib/prisma";
 import { safeParseArgs } from "@/lib/agent/parse-args";
 import { toClientSession } from "@/lib/agent/session-view";
 import { getLiveSnapshot, subscribeLiveRun } from "@/lib/agent/live-state";
+import { getPendingQuestion } from "@/lib/agent/ask-user";
 
 const querySchema = z.object({
   fromCreatedAt: z.string().datetime().optional(),
@@ -154,6 +155,13 @@ export async function GET(
       try {
         // 1. Hand the client back the current session state.
         sse(controller, "session", { session: toClientSession(session) });
+
+        // A re-attached client must still see an open ask_user question;
+        // otherwise the run would wait invisibly for an answer.
+        const pendingQuestion = getPendingQuestion(sessionId);
+        if (pendingQuestion) {
+          sse(controller, "question", pendingQuestion);
+        }
 
         // Transition tracker: emits each tool-call lifecycle event AT MOST ONCE
         // per connection, keyed by toolCallId. This fixes:

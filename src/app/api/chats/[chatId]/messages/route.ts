@@ -735,6 +735,9 @@ async function handleAgentMessage(input: {
           characterToolsEnabled: input.characterMode === true,
           characterPath: activeCharacterPath,
           viewerIsAdmin: input.viewerIsAdmin,
+          // Interactive web chat: the run may pause on ask_user and continue
+          // in the same stream once the user answers.
+          allowUserQuestions: true,
         });
 
         // Persist assistant message with toolCalls (incl. arguments + output) and

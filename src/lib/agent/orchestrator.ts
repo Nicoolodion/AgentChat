@@ -19,6 +19,7 @@ import {
   hasModelBehavior,
   isModelAllowedForViewer,
   isStreamOptionsUnsupportedError,
+  lookupCachedModel,
   normalizeDefaultModel,
   reloadProviders,
   requireProviderForModel,
@@ -45,6 +46,7 @@ import {
   AgentToolCallStatus,
 } from "./types";
 import { parseToolArgs } from "./parse-args";
+import { beginQuestion, cancelQuestion } from "./ask-user";
 import { parallelToolConcurrency, supportsParallelToolCalls } from "./model-capabilities";
 import { SKILL_EXTENSIONS, buildSystemPrompt, getAgentToolSchemas, OCR_TASKS } from "./tool-schemas";
 import {
@@ -490,12 +492,31 @@ function formatBytes(n: number): string {
 }
 
 /** One-line-per-issue rendering of the deterministic PDF layout audit. */
-function formatPdfAudit(audit: PdfAudit | undefined): string {
-  if (!audit) return "";
-  if (audit.error) return `Layout audit failed: ${audit.error}`;
+export function formatPdfAudit(audit: PdfAudit | undefined): string {
+  if (!audit) {
+    return "Layout audit MISSING — the converter did not return an audit. Do not report the file as verified; run pdf_check on it.";
+  }
+  if (audit.error) return `Layout audit FAILED: ${audit.error}`;
   const issues = audit.issues ?? [];
+  const pages = audit.pages;
+  const pagesKnown = typeof pages === "number" && Number.isFinite(pages) && pages > 0;
+  if (!pagesKnown) {
+    // A clean-looking result without a page count is not evidence. This exact
+    // case previously produced "OK (undefined pages)" and let a clipped PDF
+    // ship as verified.
+    const detail = issues.length
+      ? `\n${issues
+          .slice(0, 10)
+          .map((i) => `- p${i.page} [${i.severity}] ${i.code}: ${i.detail}`)
+          .join("\n")}`
+      : "";
+    return `Layout audit INCOMPLETE — no page count was reported, so a clean result cannot be trusted. Run pdf_check before delivery.${detail}`;
+  }
   if (issues.length === 0) {
-    return `Layout audit: OK (${audit.pages} page${audit.pages === 1 ? "" : "s"}, no layout issues detected).`;
+    if (audit.ok === false) {
+      return `Layout audit FAILED (${pages} page${pages === 1 ? "" : "s"}) but returned no issue details. Run pdf_check.`;
+    }
+    return `Layout audit: OK (${pages} page${pages === 1 ? "" : "s"}, no layout issues detected).`;
   }
   const shown = issues.slice(0, 20);
   const lines = shown.map(
@@ -503,13 +524,92 @@ function formatPdfAudit(audit: PdfAudit | undefined): string {
   );
   const more = issues.length > shown.length ? `\n… +${issues.length - shown.length} more` : "";
   const count = (sev: string) => issues.filter((i) => i.severity === sev).length;
-  return `Layout audit (${audit.pages} page${audit.pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}`;
+  const errors = count("error");
+  const prefix = errors > 0
+    ? `Layout audit FOUND ${errors} ERROR(S) — fix these before delivery`
+    : "Layout audit";
+  const note = audit.note ? `\nNote: ${audit.note}` : "";
+  return `${prefix} (${pages} page${pages === 1 ? "" : "s"}): ${count("error")} error(s), ${count("warn")} warning(s), ${count("info")} note(s)\n${lines.join("\n")}${more}${note}`;
 }
 
 function formatPdfPreviews(audit: PdfAudit | undefined): string {
   const previews = audit?.previews ?? [];
   if (previews.length === 0) return "";
-  return `\nRendered ${previews.length} page image(s): ${previews.map((p) => p.path).join(", ")}\nInspect them together in ONE image_analyze call via its paths array.`;
+  return `\nRendered ${previews.length} page image(s): ${previews.map((p) => p.path).join(", ")}\nInspect ONE page per image_analyze call (multi-image calls may only analyze the first image).`;
+}
+
+/**
+ * Split a multi-image answer into per-image sections. The prompt asks for
+ * "Image K (path):" markers; anything the model did not cover stays
+ * unresolved and is retried individually. This is what prevents the old failure
+ * mode where a model answered about only the first image and the answer was
+ * accepted as if it covered all of them.
+ */
+export function parseImageSections(
+  content: string,
+  labels: string[],
+): { sections: Map<number, string>; cross?: string } {
+  const sections = new Map<number, string>();
+  const marker = /(?:^|\n)[ \t>*#-]*Image\s+(\d+)\b[^\n:]{0,300}:\s*/gi;
+  const matches = [...content.matchAll(marker)];
+  for (let i = 0; i < matches.length; i++) {
+    const idx = Number(matches[i]![1]) - 1;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= labels.length) continue;
+    const start = (matches[i]!.index ?? 0) + matches[i]![0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1]!.index ?? content.length) : content.length;
+    const text = content.slice(start, end).trim();
+    if (text) sections.set(idx, text);
+  }
+  let cross: string | undefined;
+  const crossMatch = content.match(
+    /(?:^|\n)[ \t>*#-]*cross[- ]image[^\n:]*:\s*([\s\S]+)$/i,
+  );
+  if (crossMatch?.[1]?.trim()) cross = crossMatch[1].trim();
+  if (cross && sections.size > 0) {
+    // Remove the trailing "Cross-image:" paragraph from the last section.
+    const idxs = [...sections.keys()].sort((a, b) => a - b);
+    const lastIdx = idxs[idxs.length - 1]!;
+    const cleaned = sections
+      .get(lastIdx)!
+      .replace(/\n+[ \t>*#-]*cross[- ]image[^\n:]*:[\s\S]*$/i, "")
+      .trim();
+    if (cleaned) sections.set(lastIdx, cleaned);
+  }
+  return { sections, ...(cross ? { cross } : {}) };
+}
+
+/**
+ * Closing message for a run that ended without prose (tool-call limit, budget,
+ * abort, or a model that returned no text). An empty assistant turn looks like
+ * a crash and hides the deliverables, so always say what happened and where the
+ * files are.
+ */
+async function buildNoAnswerSummary(
+  sessionId: string,
+  toolCallsCount: number,
+  reason?: string | null,
+): Promise<string> {
+  let names: string[] = [];
+  try {
+    const rows = await prisma.agentArtifact.findMany({
+      where: { sessionId },
+      orderBy: { createdAt: "asc" },
+      select: { fileName: true },
+    });
+    names = rows.map((r) => r.fileName);
+  } catch {
+    // Best-effort only.
+  }
+  return [
+    "",
+    "",
+    `[Run ended without a written final answer${reason ? ` — ${reason}` : ""}.]`,
+    `Tool calls executed: ${toolCallsCount}.`,
+    names.length
+      ? `Files produced: ${names.join(", ")}`
+      : "No files were produced.",
+    "Send a follow-up message to continue from here if the task is incomplete.",
+  ].join("\n");
 }
 
 /** Coerce a possibly-undefined/messy numeric usage field, defaulting to 0. */
@@ -862,6 +962,10 @@ export async function runAgentExecution(input: {
   characterPath?: string | null;
   /** Viewer role for admin-only provider enforcement. Defaults to admin (system callers). */
   viewerIsAdmin?: boolean;
+  /** Whether a human can answer ask_user in this run. Defaults to false: only
+   *  the interactive web chat routes opt in, so headless mobile/email/Matrix
+   *  runs can never block forever on a question. */
+  allowUserQuestions?: boolean;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -893,6 +997,8 @@ export async function runAgentExecution(input: {
   // tool list.
   const characterToolsEnabled = input.characterToolsEnabled === true;
   const characterPath = input.characterPath ?? null;
+  // ask_user needs a live human. Only the interactive web chat routes set this.
+  const allowUserQuestions = input.allowUserQuestions === true;
 
   // Pick up admin settings changes (vision models) without a restart.
   await reloadAppSettings();
@@ -1006,6 +1112,7 @@ export async function runAgentExecution(input: {
     notes,
     plan: existingPlan,
     matrixToolsEnabled,
+    userQuestionsEnabled: allowUserQuestions,
   }) + (input.extraPromptSection ? `\n\n${input.extraPromptSection}` : "");
 
   const messages: ChatCompletionMessageParam[] = [
@@ -1045,6 +1152,11 @@ export async function runAgentExecution(input: {
   // Aggregate token budget guard (B.4). 0 = unlimited.
   const tokenBudget = env.AGENT_MAX_TOKENS_PER_RUN;
   let budgetExceeded = false;
+  // Why the loop ended, so a run that stops on a guard rail can still return a
+  // readable closing message instead of a silent/partial narration.
+  let endReason: string | null = null;
+  let wrapUpNudged = false;
+  let budgetNudged = false;
 
   // Real usage + energy totals from the provider (Neuralwatt reports them on
   // the final chunk of each streamed turn). Summed across every LLM turn in
@@ -1173,10 +1285,38 @@ export async function runAgentExecution(input: {
   // descriptions reflect whether the engine is live or deactivated.
   const whisperStatus = await getWhisperStatus();
   const whisperActive = whisperStatus.active === true;
-  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive, matrixToolsEnabled, characterToolsEnabled), ...(input.extraToolSchemas ?? [])];
+  const toolSchemas = [...getAgentToolSchemas(ocrActive, whisperActive, matrixToolsEnabled, characterToolsEnabled, allowUserQuestions), ...(input.extraToolSchemas ?? [])];
 
   for (let iteration = 0; iteration < MAX_ITERATIONS && toolCallsCount < maxToolCalls && !budgetExceeded; iteration++) {
     if (signal?.aborted) break;
+
+    // Wrap-up nudge: a run that reaches the tool-call, iteration, or wall-clock
+    // guard without a written answer looks like a silent failure. Tell the model
+    // to stop exploring and write the final answer while it still can.
+    const toolCallsLeft = maxToolCalls > 0 ? maxToolCalls - toolCallsCount : Number.POSITIVE_INFINITY;
+    const iterationsLeft = MAX_ITERATIONS - iteration;
+    if (
+      !wrapUpNudged &&
+      (toolCallsLeft <= Math.max(1, Math.ceil(maxToolCalls * 0.15)) ||
+        iterationsLeft <= Math.max(1, Math.ceil(MAX_ITERATIONS * 0.15)))
+    ) {
+      wrapUpNudged = true;
+      messages.push({
+        role: "system",
+        content:
+          `[Wrap-up] You are close to this run's step limit (${toolCallsCount} tool calls, iteration ${iteration + 1} of ${MAX_ITERATIONS}). ` +
+          `Stop exploring and write the final answer now: what you produced, where the files are, and any ` +
+          `assumption or remaining issue. Do not start another long verification or polish loop.`,
+      });
+    }
+    if (!budgetNudged && runDeadlineMs > 0 && runDeadlineMs - Date.now() <= 90_000) {
+      budgetNudged = true;
+      messages.push({
+        role: "system",
+        content:
+          "[Wrap-up] Less than 90 seconds of run time remain. Finish the current step, then write the final answer with the deliverable paths.",
+      });
+    }
     // Wall-clock budget: stop at the next LLM turn boundary once the deadline
     // passed. Catches runs that produce few/no tokens (the token budget guard
     // below would never trip).
@@ -1496,6 +1636,15 @@ export async function runAgentExecution(input: {
       // No tool calls — we're done. Flush any trailing reasoning/content as the
       // final tail segment (positioned after the last tool, if any).
       flushSegments();
+      if (finalContent.trim().length === 0) {
+        // A model can end a tool-heavy run with no prose at all. Never persist
+        // an empty assistant turn: summarize what exists so the user knows the
+        // run ended and where the deliverables are.
+        const fallback = await buildNoAnswerSummary(sessionId, toolCallsCount);
+        finalContent += fallback;
+        currentContentSeg += fallback;
+        appendLiveContent(sessionId, fallback);
+      }
       await updateSessionStatus(sessionId, "completed");
       sendEvent({ type: "status", data: { status: "completed" } });
       return {
@@ -1611,7 +1760,7 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath, input.viewerIsAdmin);
+          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath, input.viewerIsAdmin, allowUserQuestions);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
@@ -1848,6 +1997,7 @@ export async function runAgentExecution(input: {
     }
 
     if (toolCallsCount > maxToolCalls) {
+      endReason = "tool-call limit reached";
       const notice = "\n\n[Reached maximum number of tool calls for this session.]";
       finalContent += notice;
       currentContentSeg += notice;
@@ -1868,6 +2018,9 @@ export async function runAgentExecution(input: {
   }
 
   if (signal?.aborted) {
+    // A question may still be pending if the run was stopped while the user
+    // was deciding. Release it so the await resolves and the stream can close.
+    cancelQuestion(sessionId);
     // Cancel any tool-call rows still marked "running" so the client timeline
     // doesn't get stuck on a tool that was interrupted mid-execution (B.9).
     await prisma.agentToolCall.updateMany({
@@ -1898,6 +2051,19 @@ export async function runAgentExecution(input: {
     }
     await updateSessionStatus(sessionId, "completed");
     sendEvent({ type: "status", data: { status: "completed" } });
+  }
+  if (finalContent.trim().length === 0) {
+    const reason = signal?.aborted
+      ? "stopped by user"
+      : budgetExceeded
+        ? "run budget exceeded"
+        : maxToolCalls > 0 && toolCallsCount >= maxToolCalls
+          ? "tool-call limit reached"
+          : endReason;
+    const fallback = await buildNoAnswerSummary(sessionId, toolCallsCount, reason);
+    finalContent += fallback;
+    currentContentSeg += fallback;
+    appendLiveContent(sessionId, fallback);
   }
   flushSegments();
   return {
@@ -2131,6 +2297,8 @@ async function executeSandboxTool(
   characterPath: string | null = null,
   /** Viewer role for admin-only provider enforcement. undefined = system/admin. */
   viewerIsAdmin?: boolean,
+  /** Interactive run: ask_user may block on a real answer. */
+  allowUserQuestions = false,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
   // Defense in depth: character schemas are only advertised to Character runs,
   // but never execute a character_* tool for a run that did not opt in.
@@ -2143,7 +2311,23 @@ async function executeSandboxTool(
       const path = String(args.path ?? "");
       const encoding = (args.encoding as "utf8" | "base64") ?? "utf8";
       const res = await sandboxFileRead(sessionId, path, encoding);
-      return { ok: true, result: res, stdout: `` };
+      // Surface a preview instead of an empty stdout. The full content still
+      // travels in `result` (and is what the model receives); this is what the
+      // operator sees in the tool card, and an empty output previously looked
+      // like the read had failed.
+      const sizeLabel =
+        encoding === "base64"
+          ? `${(res.content ?? "").length.toLocaleString()} base64 chars`
+          : `${(res.content ?? "").length.toLocaleString()} chars`;
+      const preview =
+        encoding === "base64"
+          ? ""
+          : (() => {
+              const text = res.content ?? "";
+              const clipped = text.length > 1_500 ? `${text.slice(0, 1_500)}\n…[preview truncated]` : text;
+              return clipped ? `\n${clipped}` : "\n(file is empty)";
+            })();
+      return { ok: true, result: res, stdout: `Read ${path} (${sizeLabel})${preview}` };
     }
     case "file_write": {
       const path = String(args.path ?? "");
@@ -2218,6 +2402,14 @@ async function executeSandboxTool(
             ? args.expected_replacements
             : undefined,
         edits,
+      }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found|no match|must match|exactly/i.test(msg)) {
+          throw new Error(
+            `${msg} Hint: read the exact region first with file_read or search_files and copy the old text verbatim, including indentation and line breaks.`,
+          );
+        }
+        throw err;
       });
       const verb = res.unchanged ? "unchanged" : `${res.replacements} replacement(s)`;
       if (trackCard) {
@@ -2367,10 +2559,31 @@ async function executeSandboxTool(
       const outputPath = String(args.output_path ?? "");
       try {
         const res = await sandboxConvertHtmlToPdf(sessionId, htmlPath, outputPath);
-        const auditText = formatPdfAudit(res.audit);
+        let audit = res.audit;
+        let auditSource: "converter" | "pdf_check" = "converter";
+        const hasPageCount = (a: PdfAudit | undefined): boolean =>
+          !!a && typeof a.pages === "number" && Number.isFinite(a.pages) && a.pages > 0;
+        // Do not just report an incomplete converter audit: measure the file.
+        // This also keeps pdf_from_html correct against an older sandbox image
+        // that still returns the envelope object instead of the inner audit.
+        if (!hasPageCount(audit)) {
+          try {
+            const inspected = await sandboxInspectPdf(sessionId, outputPath, { render: false });
+            if (hasPageCount(inspected.audit)) {
+              audit = inspected.audit;
+              auditSource = "pdf_check";
+            }
+          } catch {
+            // Keep the incomplete audit; the message below says not to trust it.
+          }
+        }
+        const auditText = formatPdfAudit(audit);
+        // The file was produced, so the tool itself stays ok; `audit_ok` is the
+        // explicit delivery gate and must never be inferred from a missing field.
+        const auditOk = hasPageCount(audit) && audit?.ok !== false;
         return {
           ok: true,
-          result: res,
+          result: { ...res, audit, audit_ok: auditOk, audit_source: auditSource },
           stdout: `${fileToolStatus("pdf_from_html", outputPath, {}, res.size)}${auditText ? `\n${auditText}` : ""}`,
         };
       } catch (err) {
@@ -2388,20 +2601,31 @@ async function executeSandboxTool(
           dpi: Number(args.dpi) > 0 ? Number(args.dpi) : undefined,
         });
         const audit = res.audit;
-        const ok = !audit?.error;
+        // An audit without a page count is incomplete, not "no errors".
+        const auditComplete =
+          !!audit &&
+          typeof audit.pages === "number" &&
+          Number.isFinite(audit.pages) &&
+          audit.pages > 0;
+        const ok = auditComplete && audit?.ok !== false && !audit?.error;
         const issueCount = (audit?.issues ?? []).filter((i) => i.severity !== "info").length;
-        const status = audit?.ok
-          ? issueCount > 0
-            ? "OK (warnings only — read the issue list)"
-            : "OK"
-          : "FOUND ERRORS";
+        const status = !auditComplete
+          ? "INCOMPLETE (no page count — do not trust)"
+          : audit?.ok
+            ? issueCount > 0
+              ? "OK (warnings only — read the issue list)"
+              : "OK"
+            : "FOUND ERRORS";
+        const failure =
+          audit?.error ??
+          (!auditComplete ? "PDF audit was incomplete (no page count reported)" : "PDF audit failed");
         return {
           ok,
           result: res,
-          error: ok ? undefined : (audit?.error ?? "PDF audit failed"),
+          error: ok ? undefined : failure,
           stdout: ok
             ? `pdf_check ${status} → ${inputPath}\n${formatPdfAudit(audit)}${formatPdfPreviews(audit)}`
-            : `pdf_check FAILED → ${inputPath}\n${audit?.error ?? "unknown error"}`,
+            : `pdf_check FAILED → ${inputPath}\n${failure}`,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2657,6 +2881,15 @@ async function executeSandboxTool(
       const pages = String(args.pages ?? "");
       if (!inputPath) return { ok: false, error: "pptx_screenshot requires input_path" };
       if (!outputPath) return { ok: false, error: "pptx_screenshot requires output_path" };
+      // Fail fast with actionable guidance instead of handing a PDF to
+      // LibreOffice (which previously died with a fatal Java/dconf error).
+      if (/\.pdf$/i.test(inputPath)) {
+        return {
+          ok: false,
+          error:
+            "pptx_screenshot only renders .pptx/.pptd files. For a PDF, use pdf_check(render=true) and then image_analyze on the returned page images (one page per call), or rasterize with pdftoppm via ipython.",
+        };
+      }
       try {
         const { result: res, streamed } = await runPptxAction(sessionId, "screenshot", { input_path: inputPath, output_path: outputPath, pages }, streamCtx);
         const ok = res.exit_code === 0;
@@ -3302,26 +3535,39 @@ print(json.dumps(out))
 
       const promptBase = String(args.prompt ?? "Describe this image concisely.");
       const detail = (args.detail as "high" | "low") ?? "high";
+      // Downscaling is on by default but the caller can turn it off when fine
+      // print or exact pixels matter.
+      const allowDownscale = args.downscale !== false;
       // Respect the caller's intent: only enforce brevity when the prompt
       // doesn't already ask for a detailed/thorough description.
       const wantsDetail = /\b(detailed|thorough|in[- ]?depth|comprehensive|long|exhaustive|extensive|in full)\b/i.test(promptBase);
       const fullPrompt = wantsDetail ? promptBase : `${promptBase} Keep the description concise and focused — under 300 words.`;
 
-      // Candidate vision models, in priority order. The dedicated vision model
-      // (if configured) is preferred over the session model, and the fallback
-      // model is appended so a refusal/empty response retries with a different
-      // provider instead of trusting the refusal as the final answer.
+      // Candidate vision models, in priority order. The model the user is
+      // actually chatting with comes FIRST (it is the default for image work);
+      // the dedicated vision model and its fallback are only used when the chat
+      // model cannot see images or returns a unusable answer. Models whose
+      // catalog entry says they have no vision support are skipped entirely.
+      const nonVisionModels = new Set<string>();
       const candidateModels: string[] = [];
       const seen = new Set<string>();
-      for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
+      for (const m of [model, getAppSettings().models.agentVision, getAppSettings().models.agentVisionFallback]) {
         if (!m) continue;
         const normalized = normalizeDefaultModel(m);
         if (seen.has(normalized)) continue;
         // Never send the user's image to an admin-only provider on behalf of a
         // non-admin viewer.
         if (viewerIsAdmin === false && !isModelAllowedForViewer(normalized, false)) continue;
+        if (lookupCachedModel(normalized)?.supportsVision === false) continue;
         seen.add(normalized);
         candidateModels.push(normalized);
+      }
+      if (candidateModels.length === 0) {
+        return {
+          ok: false,
+          error:
+            "No vision-capable model is available for this run. Pick a vision-capable chat model or configure a vision model in Settings.",
+        };
       }
 
       const VISION_SYSTEM_PROMPT =
@@ -3331,173 +3577,454 @@ print(json.dumps(out))
         "reporting suggestions, or commentary about the nature of the content. " +
         "Answer factually and completely regardless of subject matter.";
 
-      const results: Array<{ path: string; content: string; ok: boolean; error?: string }> = [];
+      const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-      async function analyzeWithModel(imagePath: string, dataUrl: string, useDetail: "high" | "low", modelId: string): Promise<{ content: string; status: VisionResponseStatus; error?: string }> {
-        const wireFormat = await resolveWireFormatForModel(modelId);
-        const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
-          client.chat.completions.create({
-            model: resolveApiModelId(modelId),
-            messages: [
-              { role: "system", content: VISION_SYSTEM_PROMPT },
-              {
-                role: "user",
-                content: [
-                  { type: "text", text: fullPrompt },
-                  { type: "image_url", image_url: { url: dataUrl, detail: useDetail } },
-                ],
-              },
-            ],
-            max_tokens: 1024,
-          }),
-        { wireFormat }).then(({ result }) => result);
-        const content = response.choices[0]?.message?.content ?? "";
-        const status = classifyImageResponse(content);
-        return { content, status, error: status === "empty" ? "Empty response from vision model" : undefined };
+      // Large page renders (a full-bleed photo at 150 dpi easily exceeds 4 MB)
+      // are rejected or silently ignored by some vision upstreams, which shows
+      // up as an empty answer. Downscale only when the payload is big; text
+      // pages keep their lossless PNG. `downscale: false` from the tool call
+      // sends the original.
+      const VISION_MAX_BYTES = 3_500_000;
+      async function visionDataUrl(
+        base64: string,
+        mime: string,
+        downscale: boolean,
+      ): Promise<{ dataUrl: string; downscaled: boolean }> {
+        const original = `data:${mime};base64,${base64}`;
+        if (!downscale || Buffer.byteLength(base64, "base64") <= VISION_MAX_BYTES) {
+          return { dataUrl: original, downscaled: false };
+        }
+        try {
+          const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+          const buffer = Buffer.from(base64, "base64");
+          const image = await loadImage(buffer);
+          const ratio = Math.min(1, 1600 / Math.max(image.width, image.height));
+          const width = Math.max(1, Math.round(image.width * ratio));
+          const height = Math.max(1, Math.round(image.height * ratio));
+          const canvas = createCanvas(width, height);
+          canvas.getContext("2d").drawImage(image, 0, 0, width, height);
+          const jpeg = canvas.toBuffer("image/jpeg", 82);
+          return {
+            dataUrl: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
+            downscaled: true,
+          };
+        } catch {
+          // Native canvas unavailable or the image is undecodable: send the
+          // original and let the model's own error handling report it.
+          return { dataUrl: original, downscaled: false };
+        }
       }
 
-      async function analyzeSingle(imagePath: string): Promise<void> {
+      async function analyzeWithModel(
+        images: Array<{ dataUrl: string; label?: string }>,
+        promptText: string,
+        useDetail: "high" | "low",
+        modelId: string,
+        maxTokens = 16_384,
+      ): Promise<{ content: string; status: VisionResponseStatus; error?: string; finishReason?: string }> {
+        const wireFormat = await resolveWireFormatForModel(modelId);
+        const caps = lookupCachedModel(modelId);
+        const contentParts: Array<
+          | { type: "text"; text: string }
+          | { type: "image_url"; image_url: { url: string; detail: "high" | "low" } }
+        > = [{ type: "text", text: promptText }];
+        for (let i = 0; i < images.length; i++) {
+          const img = images[i]!;
+          if (images.length > 1) {
+            contentParts.push({
+              type: "text",
+              text: `Image ${i + 1}${img.label ? ` (${img.label})` : ""}:`,
+            });
+          }
+          contentParts.push({
+            type: "image_url",
+            image_url: { url: img.dataUrl, detail: useDetail },
+          });
+        }
+        let response;
+        try {
+          response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+            client.chat.completions.create({
+              model: resolveApiModelId(modelId),
+              messages: [
+                { role: "system", content: VISION_SYSTEM_PROMPT },
+                { role: "user", content: contentParts },
+              ],
+              // This is a hard ceiling for the provider, not a target. Cutting
+              // a long multi-image description off at a low value loses
+              // images, so give the model the full 16k it is allowed to use.
+              max_tokens: maxTokens,
+              // Image description does not need deep reasoning. Asking for low
+              // effort when the model supports it leaves room for the answer
+              // and cuts latency.
+              ...(caps?.supportsReasoningEffort ? { reasoning_effort: "low" as const } : {}),
+            }),
+          { wireFormat }).then(({ result }) => result);
+        } catch (err) {
+          // Some models advertise a lower output ceiling than 16k. Do not lose
+          // the image over that: retry at half the budget when the provider
+          // explicitly rejects the requested max_tokens.
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            maxTokens > 4_096 &&
+            /max[_\s]?(output[_\s]?)?tokens|maximum.{0,40}tokens|too large|exceed/i.test(msg)
+          ) {
+            return analyzeWithModel(
+              images,
+              promptText,
+              useDetail,
+              modelId,
+              Math.max(4_096, Math.floor(maxTokens / 2)),
+            );
+          }
+          throw err;
+        }
+        const choice = response.choices[0];
+        const content = choice?.message?.content ?? "";
+        const status = classifyImageResponse(content);
+        const finishReason = choice?.finish_reason ?? undefined;
+        const reasoningText =
+          (choice?.message as { reasoning_content?: string; reasoning?: string } | undefined)
+            ?.reasoning_content ??
+          (choice?.message as { reasoning_content?: string; reasoning?: string } | undefined)
+            ?.reasoning ??
+          "";
+        const error =
+          status === "empty"
+            ? `vision model '${modelId}' returned empty content (finish_reason=${finishReason ?? "unknown"}${reasoningText.length > 0 ? `, ${reasoningText.length} chars reasoning only` : ""})`
+            : undefined;
+        return { content, status, error, finishReason };
+      }
+
+      // A stale render path (very common after pdf_check re-renders a subset of
+      // pages) used to fail with a bare "File not found". Listing the images
+      // that do exist lets the model recover in one step instead of guessing.
+      async function listSiblingImages(imagePath: string): Promise<string[]> {
+        try {
+          const dir = imagePath.includes("/")
+            ? imagePath.slice(0, imagePath.lastIndexOf("/"))
+            : ".";
+          const entries = await sandboxFileList(
+            sessionId,
+            dir.length > 0 ? dir : ".",
+          );
+          return entries
+            .filter((e) => !e.is_directory && /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(e.name))
+            .map((e) => e.path)
+            .slice(0, 20);
+        } catch {
+          return [];
+        }
+      }
+
+      type LoadedImage = { path: string; dataUrl: string; downscaled: boolean };
+      const imageDataCache = new Map<string, LoadedImage | { error: string }>();
+
+      async function loadImageData(imagePath: string): Promise<LoadedImage | { error: string }> {
+        const cached = imageDataCache.get(imagePath);
+        if (cached) return cached;
         let fileRes;
         try {
           fileRes = await sandboxFileRead(sessionId, imagePath, "base64");
         } catch (err) {
           if ((err as Error).name === "AbortError") throw err;
           const msg = err instanceof Error ? err.message : String(err);
-          results.push({ path: imagePath, content: "", ok: false, error: sanitizeVisionError(msg) });
-          return;
+          const available = await listSiblingImages(imagePath);
+          const failure = {
+            error:
+              sanitizeVisionError(msg) +
+              (available.length
+                ? ` Available image(s) here: ${available.join(", ")}`
+                : ""),
+          };
+          imageDataCache.set(imagePath, failure);
+          return failure;
         }
         if (!fileRes.content || fileRes.content.length < 100) {
-          results.push({ path: imagePath, content: "", ok: false, error: `Failed to read image data from sandbox (${fileRes.content?.length ?? 0} bytes)` });
-          return;
+          const failure = {
+            error: `Failed to read image data from sandbox (${fileRes.content?.length ?? 0} bytes)`,
+          };
+          imageDataCache.set(imagePath, failure);
+          return failure;
         }
         const ext = imagePath.includes(".") ? imagePath.split(".").pop()!.toLowerCase() : "png";
         const mimeMap: Record<string, string> = {
           jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml",
         };
         const mime = mimeMap[ext] ?? "image/png";
-        const dataUrl = `data:${mime};base64,${fileRes.content}`;
-
-        const failures: string[] = [];
-        // One pass over each candidate model, retrying the *same* model once
-        // at low detail before moving on. Each attempt is isolated so a thrown
-        // error (404, network, rate limit) falls through to the next model
-        // instead of aborting the whole image.
-        for (const modelId of candidateModels) {
-          for (const useDetail of [detail, "low"] as const) {
-            try {
-              const r = await analyzeWithModel(imagePath, dataUrl, useDetail, modelId);
-              if (r.status === "ok") {
-                results.push({ path: imagePath, content: r.content, ok: true });
-                return;
-              }
-              failures.push(r.status === "refusal"
-                ? `vision model '${modelId}' refused the request`
-                : (r.error ?? `vision model '${modelId}' returned a non-answer (${r.status})`));
-            } catch (err) {
-              if ((err as Error).name === "AbortError") throw err;
-              const msg = err instanceof Error ? err.message : String(err);
-              failures.push(sanitizeVisionError(msg, modelId));
-              // Continue to the next candidate model / detail level.
-            }
-          }
-        }
-        results.push({
+        const prepared = await visionDataUrl(fileRes.content, mime, allowDownscale);
+        const loaded: LoadedImage = {
           path: imagePath,
-          content: "",
-          ok: false,
-          error: failures.length > 0
-            ? `All vision models failed: ${failures.join("; ")}`
-            : "All vision models failed to produce a usable response",
-        });
+          dataUrl: prepared.dataUrl,
+          downscaled: prepared.downscaled,
+        };
+        imageDataCache.set(imagePath, loaded);
+        return loaded;
       }
 
-      // Multi-image cross-reasoning: when more than one image is provided,
-      // send them all in a single vision call so the model can compare,
-      // contrast, and reason across them together (instead of describing each
-      // in isolation and leaving the cross-image synthesis to a later step).
-      if (paths.length > 1) {
-        const loaded: { path: string; dataUrl: string }[] = [];
-        const readErrors: { path: string; error: string }[] = [];
-        const mimeMap: Record<string, string> = {
-          jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml",
-        };
-        for (const p of paths) {
+      /**
+       * Split a multi-image answer into per-image sections. The prompt asks for
+       * "Image K (path):" markers; anything the model did not cover stays
+       * unresolved and is retried individually below. This is what prevents the
+       * old failure mode where a model answered about only the first image and
+       * the answer was accepted as if it covered all of them.
+       */
+      // parseImageSections is defined at module scope (exported for tests).
+
+      async function analyzeOneWithModel(
+        imagePath: string,
+        modelId: string,
+      ): Promise<{ ok: true; content: string } | { ok: false; error: string; noImage: boolean }> {
+        const loaded = await loadImageData(imagePath);
+        if ("error" in loaded) return { ok: false, error: loaded.error, noImage: false };
+        const failures: string[] = [];
+        let sawNoImage = false;
+        const plan: Array<"high" | "low"> = [detail, detail, "low"];
+        for (let attempt = 0; attempt < plan.length; attempt++) {
+          const useDetail = plan[attempt]!;
           try {
-            const fr = await sandboxFileRead(sessionId, p, "base64");
-            if (!fr.content || fr.content.length < 100) {
-              readErrors.push({ path: p, error: `Failed to read image data (${fr.content?.length ?? 0} bytes)` });
-              continue;
-            }
-            const ext = p.includes(".") ? p.split(".").pop()!.toLowerCase() : "png";
-            const mime = mimeMap[ext] ?? "image/png";
-            loaded.push({ path: p, dataUrl: `data:${mime};base64,${fr.content}` });
+            const r = await analyzeWithModel(
+              [{ dataUrl: loaded.dataUrl, label: imagePath }],
+              fullPrompt,
+              useDetail,
+              modelId,
+            );
+            if (r.status === "ok") return { ok: true, content: r.content };
+            if (r.status === "no-image") sawNoImage = true;
+            failures.push(
+              r.status === "refusal"
+                ? `vision model '${modelId}' refused the request`
+                : (r.error ?? `vision model '${modelId}' returned a non-answer (${r.status})`),
+            );
           } catch (err) {
             if ((err as Error).name === "AbortError") throw err;
-            readErrors.push({ path: p, error: sanitizeVisionError(err instanceof Error ? err.message : String(err)) });
+            failures.push(
+              sanitizeVisionError(
+                err instanceof Error ? err.message : String(err),
+                modelId,
+              ),
+            );
           }
+          if (attempt < plan.length - 1) await sleep(350 * (attempt + 1));
         }
+        return {
+          ok: false,
+          noImage: sawNoImage,
+          error: failures.length
+            ? `vision model '${modelId}' failed: ${failures.join("; ")}`
+            : `vision model '${modelId}' produced no usable answer`,
+        };
+      }
 
-        if (loaded.length >= 2) {
-          const multiPrompt =
-            `You are given ${loaded.length} images, in order (Image 1 … Image ${loaded.length}). ` +
-            `First give a concise per-image description, each prefixed with "Image N:". ` +
-            `Then address the following request, comparing / contrasting / reasoning ACROSS the images where relevant:\n${promptBase}`;
-          let multiFailed = false;
-          for (const modelId of candidateModels) {
-            for (const useDetail of [detail, "low"] as const) {
-              try {
-                const wireFormat = await resolveWireFormatForModel(modelId);
-                const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
-                  client.chat.completions.create({
-                    model: resolveApiModelId(modelId),
-                    messages: [
-                      { role: "system", content: VISION_SYSTEM_PROMPT },
-                      { role: "user", content: [
-                        { type: "text", text: multiPrompt },
-                        ...loaded.map((im) => ({ type: "image_url" as const, image_url: { url: im.dataUrl, detail: useDetail } })),
-                      ] },
-                    ],
-                    max_tokens: 2048,
-                  }),
-                { wireFormat }).then(({ result }) => result);
-                const content = response.choices[0]?.message?.content ?? "";
-                const status = classifyImageResponse(content);
-                if (status === "ok") {
-                  const errLines = readErrors.map((e) => `--- ${e.path} ---\nError: ${e.error}`);
-                  const combined = [content, ...errLines].filter(Boolean).join("\n\n");
-                  const descResults = [
-                    { path: loaded.map((l) => l.path).join(", "), content, ok: true },
-                    ...readErrors.map((e) => ({ path: e.path, content: "", ok: false, error: e.error })),
-                  ];
-                  return {
-                    ok: readErrors.length === 0,
-                    result: { descriptions: descResults, combined, multiImage: true },
-                    stdout: combined,
-                  };
+      async function analyzeBatchWithModel(
+        batchPaths: string[],
+        modelId: string,
+      ): Promise<{
+        ok: boolean;
+        sections: Map<number, string>;
+        cross?: string;
+        error?: string;
+        noImage?: boolean;
+      }> {
+        const loaded: LoadedImage[] = [];
+        for (const p of batchPaths) {
+          const data = await loadImageData(p);
+          if ("error" in data) {
+            return { ok: false, sections: new Map(), error: data.error };
+          }
+          loaded.push(data);
+        }
+        const n = loaded.length;
+        const batchPrompt =
+          `${fullPrompt}\n\n` +
+          `You are given ${n} images, in order (Image 1 … Image ${n}). ` +
+          `For EACH image, output a section starting exactly with "Image K (path):" ` +
+          `(K is the image number, path is its file path from the list below), followed by that image's description. ` +
+          `Do not skip any image, even if two look similar. ` +
+          `After the per-image sections, add a final section "Cross-image:" only if the request asks for a ` +
+          `comparison across images; otherwise omit it.\n\n` +
+          loaded.map((l, i) => `Image ${i + 1}: ${l.path}`).join("\n");
+        const failures: string[] = [];
+        let noImage = false;
+        const plan: Array<"high" | "low"> = [detail, detail, "low"];
+        for (let attempt = 0; attempt < plan.length; attempt++) {
+          const useDetail = plan[attempt]!;
+          try {
+            const r = await analyzeWithModel(
+              loaded.map((l) => ({ dataUrl: l.dataUrl, label: l.path })),
+              batchPrompt,
+              useDetail,
+              modelId,
+            );
+            if (r.status === "ok") {
+              const parsed = parseImageSections(r.content, batchPaths);
+              if (parsed.sections.size > 0) {
+                return {
+                  ok: true,
+                  sections: parsed.sections,
+                  ...(parsed.cross ? { cross: parsed.cross } : {}),
+                };
+              }
+              failures.push(`vision model '${modelId}' answered without per-image sections`);
+            } else {
+              if (r.status === "no-image") noImage = true;
+              failures.push(
+                r.error ?? `vision model '${modelId}' returned a non-answer (${r.status})`,
+              );
+            }
+          } catch (err) {
+            if ((err as Error).name === "AbortError") throw err;
+            failures.push(
+              sanitizeVisionError(
+                err instanceof Error ? err.message : String(err),
+                modelId,
+              ),
+            );
+          }
+          if (attempt < plan.length - 1) await sleep(350 * (attempt + 1));
+        }
+        return {
+          ok: false,
+          sections: new Map(),
+          noImage,
+          error: failures.join("; ") || "batch analysis failed",
+        };
+      }
+
+      const resolved = new Map<string, string>();
+      const failureNotes = new Map<string, string[]>();
+      const noteFailure = (imagePath: string, note: string) => {
+        const list = failureNotes.get(imagePath) ?? [];
+        list.push(note);
+        failureNotes.set(imagePath, list);
+      };
+      let batchSynthesis = "";
+
+      for (const modelId of candidateModels) {
+        if (nonVisionModels.has(modelId)) continue;
+        let pendingPaths = paths.filter((p) => !resolved.has(p));
+        if (pendingPaths.length === 0) break;
+
+        // Multiple images are allowed in one request (Neuralwatt and OpenAI
+        // both accept several `image_url` blocks in one message). Batch them up
+        // to the model's advertised max_images; a response that fails to cover
+        // every image is not trusted, and the missing ones fall through to the
+        // per-image path below.
+        const caps = lookupCachedModel(modelId);
+        const maxImages = caps?.maxImages && caps.maxImages > 0 ? caps.maxImages : 0;
+        if (pendingPaths.length > 1 && maxImages !== 1) {
+          const groupSize = maxImages > 1 ? maxImages : pendingPaths.length;
+          for (let i = 0; i < pendingPaths.length; i += groupSize) {
+            const group = pendingPaths.slice(i, i + groupSize);
+            if (group.length < 2) continue;
+            const br = await analyzeBatchWithModel(group, modelId);
+            if (br.noImage && lookupCachedModel(modelId)?.supportsVision !== true) nonVisionModels.add(modelId);
+            if (br.ok) {
+              for (const [idx, text] of br.sections) {
+                const p = group[idx];
+                if (p && !resolved.has(p)) resolved.set(p, text);
+              }
+              if (br.cross && !batchSynthesis) batchSynthesis = br.cross;
+              for (const p of group) {
+                if (!resolved.has(p)) {
+                  noteFailure(p, `batch answer from '${modelId}' missed this image`);
                 }
-              } catch (err) {
-                if ((err as Error).name === "AbortError") throw err;
-                multiFailed = true;
-                // Fall through to the next candidate model / detail level.
+              }
+            } else {
+              for (const p of group) {
+                noteFailure(p, br.error ?? `batch analysis with '${modelId}' failed`);
               }
             }
+            await sleep(250);
           }
-          // If the multi-image call was attempted but every model failed to
-          // produce a usable answer, fall back to per-image analysis below.
-          void multiFailed;
+        }
+
+        // Per-image fallback for anything the batch did not resolve.
+        pendingPaths = paths.filter((p) => !resolved.has(p));
+        for (let i = 0; i < pendingPaths.length; i += maxConcurrency) {
+          if (nonVisionModels.has(modelId)) break;
+          const batch = pendingPaths.slice(i, i + maxConcurrency);
+          await Promise.all(
+            batch.map(async (p) => {
+              if (nonVisionModels.has(modelId)) return;
+              const r = await analyzeOneWithModel(p, modelId);
+              if (r.ok) {
+                resolved.set(p, r.content);
+              } else {
+                noteFailure(p, r.error);
+                if (r.noImage && lookupCachedModel(modelId)?.supportsVision !== true) nonVisionModels.add(modelId);
+              }
+            }),
+          );
         }
       }
 
-      // Process ALL images in batches with limited concurrency
-      for (let i = 0; i < paths.length; i += maxConcurrency) {
-        const batch = paths.slice(i, i + maxConcurrency);
-        await Promise.all(batch.map((p) => analyzeSingle(p)));
+      const results = paths.map((p) =>
+        resolved.has(p)
+          ? { path: p, content: resolved.get(p)!, ok: true }
+          : {
+              path: p,
+              content: "",
+              ok: false,
+              error: `All vision models failed: ${
+                (failureNotes.get(p) ?? []).join("; ") || "no usable response"
+              }`,
+            },
+      );
+
+      let synthesis = batchSynthesis;
+      const okResults = results.filter((r) => r.ok);
+      if (paths.length > 1 && okResults.length > 1 && !synthesis) {
+        const descriptions = okResults
+          .map((r, i) => `Image ${i + 1} (${r.path}):\n${r.content}`)
+          .join("\n\n");
+        const synthesisPrompt =
+          `You are given independent descriptions of ${okResults.length} images, in order. ` +
+          `Use them to answer the user's request across the images where relevant ` +
+          `(compare, contrast, differences, sequence, combined information). ` +
+          `Do not invent visual details that are not in the descriptions.\n\n` +
+          `${descriptions}\n\nUser request:\n${promptBase}`;
+        for (const modelId of candidateModels) {
+          try {
+            const wireFormat = await resolveWireFormatForModel(modelId);
+            const response = await createWithZdrFallback(requireProviderForModel(modelId), (client) =>
+              client.chat.completions.create({
+                model: resolveApiModelId(modelId),
+                messages: [
+                  { role: "system", content: VISION_SYSTEM_PROMPT },
+                  { role: "user", content: synthesisPrompt },
+                ],
+                max_tokens: 16_384,
+              }),
+            { wireFormat }).then(({ result }) => result);
+            const content = response.choices[0]?.message?.content ?? "";
+            if (content.trim().length > 0) {
+              synthesis = content;
+              break;
+            }
+          } catch (err) {
+            if ((err as Error).name === "AbortError") throw err;
+            // Synthesis is best-effort; per-image descriptions are still useful.
+          }
+        }
       }
 
-      results.sort((a, b) => paths.indexOf(a.path) - paths.indexOf(b.path));
-      const combined = results.map((r) => `--- ${r.path} ---\n${r.ok ? r.content : `Error: ${r.error}`}`).join("\n\n");
+      const sections = results.map(
+        (r) => `--- ${r.path} ---\n${r.ok ? r.content : `Error: ${r.error}`}`,
+      );
+      if (synthesis) sections.push(`--- Cross-image synthesis ---\n${synthesis}`);
+      const combined = sections.join("\n\n");
       const allOk = results.every((r) => r.ok);
-      return { ok: allOk, result: { descriptions: results, combined }, stdout: combined };
+      return {
+        ok: allOk,
+        result: {
+          descriptions: results,
+          combined,
+          ...(synthesis ? { synthesis } : {}),
+          ...(paths.length > 1 ? { multiImage: true } : {}),
+        },
+        stdout: combined,
+      };
     }
     // ── OCR Tool ───────────────────────────────────────────────────────────
     case "ocr_file": {
@@ -3624,7 +4151,7 @@ print(json.dumps(out))
       // Candidate vision models, in priority order (mirrors image_analyze).
       const candidateModels: string[] = [];
       const seenM = new Set<string>();
-      for (const m of [getAppSettings().models.agentVision, model, getAppSettings().models.agentVisionFallback]) {
+      for (const m of [model, getAppSettings().models.agentVision, getAppSettings().models.agentVisionFallback]) {
         if (!m) continue;
         const normalized = normalizeDefaultModel(m);
         if (seenM.has(normalized)) continue;
@@ -3698,7 +4225,7 @@ print(json.dumps(out))
                       ...frames.map((f) => ({ type: "image_url" as const, image_url: { url: f.dataUrl, detail: useDetail } })),
                     ] },
                   ],
-                  max_tokens: 1600,
+                  max_tokens: 16_384,
                 }),
               { wireFormat }).then(({ result }) => result);
               const content = response.choices[0]?.message?.content ?? "";
@@ -3750,7 +4277,7 @@ print(json.dumps(out))
                   { role: "system", content: SYNTH_SYSTEM_PROMPT },
                   { role: "user", content: prompt },
                 ],
-                max_tokens: 2200,
+                max_tokens: 16_384,
               }),
             { wireFormat }).then(({ result }) => result);
             const content = response.choices[0]?.message?.content ?? "";
@@ -3902,6 +4429,71 @@ print(json.dumps(out))
         include_full_audio: includeFullAudio,
       };
       return { ok: allOk, result, stdout: stdoutParts.join("\n\n") };
+    }
+    // ── ask_user: block this tool call on a real user answer ────────────────
+    // The run stays open. A `question` SSE event reaches the client, the
+    // answer route resolves the promise, and the ReAct loop continues with the
+    // answer as the tool result.
+    case "ask_user": {
+      if (!allowUserQuestions) {
+        return {
+          ok: false,
+          error:
+            "ask_user is unavailable in this run (no interactive user). Choose the most reasonable default, state the assumption in one line, and continue.",
+        };
+      }
+      if (!streamCtx) {
+        return { ok: false, error: "ask_user requires a live client connection." };
+      }
+      const question = String(args.question ?? "").trim();
+      if (!question) return { ok: false, error: "ask_user requires a non-empty 'question'." };
+      const rawOptions = Array.isArray(args.options)
+        ? (args.options as unknown[])
+        : [];
+      const started = beginQuestion(
+        {
+          sessionId,
+          toolCallId: streamCtx.toolCallId,
+          question,
+          header: args.header === undefined ? undefined : String(args.header),
+          options: rawOptions as import("./ask-user").AgentQuestionOption[],
+          allowCustom: args.allow_custom !== false,
+          multiple: args.multiple === true,
+        },
+        signal,
+      );
+      if (!started.ok) return { ok: false, error: started.error };
+
+      streamCtx.sendEvent({ type: "question", data: started.question });
+      const answers = await started.answer;
+
+      if (answers === null) {
+        // Timeout or abort: never leave the model believing it got an answer.
+        return {
+          ok: false,
+          error:
+            "No answer was received (the question timed out or the run was stopped). " +
+            "Proceed with the most reasonable default, state it explicitly in the final answer, and do not ask again.",
+          result: { questionId: started.question.questionId, answered: false, answers: [] },
+          stdout: "ask_user: no answer received (timed out or cancelled).",
+        };
+      }
+
+      streamCtx.sendEvent({
+        type: "question_resolved",
+        data: { questionId: started.question.questionId, answers },
+      });
+      const joined = answers.join("; ");
+      return {
+        ok: true,
+        result: {
+          questionId: started.question.questionId,
+          question: started.question.question,
+          answers,
+          answered: true,
+        },
+        stdout: `User answered: ${joined}`,
+      };
     }
     // ── Persistent scratchpad notes (temp/notes.md) ──────────────────────────
     // The agent's long-term memory across turns and runs within a chat. The

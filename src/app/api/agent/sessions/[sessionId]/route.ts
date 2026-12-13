@@ -6,6 +6,7 @@ import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
 import { deleteHostWorkspace } from "@/lib/agent/workspace";
 import { agentSignals } from "@/lib/agent/runner-store";
+import { getPendingQuestion } from "@/lib/agent/ask-user";
 import { toClientSession } from "@/lib/agent/session-view";
 
 const patchSchema = z.object({
@@ -51,7 +52,14 @@ export async function GET(
       orderBy: { createdAt: "asc" },
     });
 
-    return NextResponse.json({ session: toClientSession(session), toolCalls, artifacts });
+    return NextResponse.json({
+      session: toClientSession(session),
+      toolCalls,
+      artifacts,
+      // Survives a refresh: the client can re-render the question card even if
+      // the original SSE stream is gone.
+      pendingQuestion: getPendingQuestion(sessionId),
+    });
   } catch (error) {
     console.error("[Agent Session GET Error]", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

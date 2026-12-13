@@ -79,6 +79,10 @@ export type AgentSseEvent =
   | { type: "retry_marker"; data: { reason: string; contentTruncatedTo: number } }
   | { type: "plan_update"; data: { plan: string; step: string } }
   | { type: "run_budget"; data: { remainingMs: number; totalMs: number } }
+  /** ask_user paused the run and is waiting for the user's choice. */
+  | { type: "question"; data: import("./ask-user").AgentQuestion }
+  /** The pending ask_user question was answered, timed out, or cancelled. */
+  | { type: "question_resolved"; data: { questionId: string; answers: string[] } }
   | { type: "character_report"; data: { path: string; report: CharacterChangeReport } }
   | { type: "done"; data: { session: AgentSession; artifacts: AgentArtifact[]; meta?: { totalToolCalls: number; totalDurationMs: number } } };
 

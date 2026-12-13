@@ -728,7 +728,8 @@ export interface PdfAudit {
   /** True when there are no `error`-severity issues; warnings/notes do not fail. */
   ok: boolean;
   counts?: { error: number; warn: number; info: number };
-  pages: number;
+  /** Optional on purpose: an incomplete audit must be detected, not rendered as OK. */
+  pages?: number;
   page_size?: number[];
   issues?: PdfAuditIssue[];
   /** [page, chars, fillFraction, bottomFraction, images] */

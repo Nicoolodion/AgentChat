@@ -485,15 +485,17 @@ def _render_pages(input_path: str, pages: list[int], dpi: int) -> list[dict[str,
     if not pdftoppm:
         return []
     out_dir = Path("temp") / "pdfcheck"
-    for old in out_dir.glob("page-*.png"):
-        try:
-            old.unlink()
-        except Exception:
-            pass
     out_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
     for page_no in pages:
         stem = out_dir / f"page-{page_no:02d}"
+        # Only replace the pages being re-rendered. Wiping the whole directory
+        # used to delete images the client had just been told to inspect, which
+        # then failed with a confusing "File not found".
+        try:
+            stem.with_suffix(".png").unlink(missing_ok=True)
+        except Exception:
+            pass
         try:
             subprocess.run(
                 [

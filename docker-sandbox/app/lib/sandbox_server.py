@@ -4117,13 +4117,33 @@ def convert_html_to_pdf() -> Response:
                 return make_error("PDF was not generated", 500)
             size = out_file.stat().st_size
 
-        audit = _json_from_line_stream(jr.get("stdout") or "")
+        parsed = _json_from_line_stream(jr.get("stdout") or "")
         payload: dict[str, Any] = {
             "output_path": str(out_file),
             "size": size,
             "duration_ms": duration_ms,
         }
-        if audit:
+        if parsed:
+            # html_to_pdf.py prints one envelope object:
+            #   {"success": true, "output_path": ..., "size": ..., "audit": {...}}
+            # The audit must be the INNER object. Assigning the envelope here
+            # (the old bug) made the client read `audit.pages` as undefined and
+            # report "OK (undefined pages)".
+            audit = parsed.get("audit") if isinstance(parsed.get("audit"), dict) else parsed
+            if not isinstance(audit, dict):
+                audit = {"ok": False, "issues": [], "error": "converter returned no usable audit"}
+            # Guarantee a numeric page count even when an older converter or a
+            # skipped audit omitted it: the file exists, so measure it.
+            pages = audit.get("pages")
+            if not isinstance(pages, int) or pages <= 0:
+                try:
+                    from pypdf import PdfReader  # type: ignore
+                    with as_session_uid(session_id):
+                        audit["pages"] = len(PdfReader(str(out_file)).pages)
+                except Exception as page_exc:
+                    audit["pages"] = 0
+                    audit["ok"] = False
+                    audit["error"] = f"audit page count unavailable: {page_exc}"
             payload["audit"] = audit
         return make_success(payload)
     except subprocess.TimeoutExpired:

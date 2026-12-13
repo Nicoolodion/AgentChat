@@ -49,6 +49,7 @@ import { useRouter, usePathname } from "next/navigation";
 import {
   AgentModeToggle,
   AgentProgressBar,
+  AgentQuestionCard,
   AgentSidebar,
   useAgent,
 } from "@/components/agent";
@@ -2958,6 +2959,21 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             )}
             </div>
 
+            {/* ask_user: the run is paused until this is answered. Placed
+                above the composer so it is visible with the sidebar closed. */}
+            {agent.pendingQuestion && (
+              <AgentQuestionCard
+                key={agent.pendingQuestion.questionId}
+                question={agent.pendingQuestion}
+                answering={agent.answeringQuestion}
+                error={agent.questionError}
+                onAnswer={(answers) => {
+                  const pending = agent.pendingQuestion;
+                  if (pending) void agent.answerQuestion(pending.questionId, answers);
+                }}
+              />
+            )}
+
             {/* Composer — resizable via the drag handle on its top edge; with
                 auto-grow on it follows the typed content up to the same max,
                 then the textarea scrolls internally. */}
@@ -3761,6 +3777,11 @@ function forwardAgentEvent(
       return { event: "tool_done", data };
     case "status":
       return { event: "status", data };
+    // The early `session` event carries the id of the run the server just
+    // started. Forwarding it lets the agent hook resolve the session id before
+    // any ask_user question can be answered (a fresh chat has no session yet).
+    case "session":
+      return { event: "session", data };
     case "error":
       return { event: "error", data };
     // `artifact` events are emitted by the orchestrator as files are created,
@@ -3781,6 +3802,12 @@ function forwardAgentEvent(
       return { event: "run_budget", data };
     case "budget_exceeded":
       return { event: "budget_exceeded", data };
+    // ask_user: forward the question so the sidebar hook tracks it, and so the
+    // answer card can render (and survive a refresh via the session poll).
+    case "question":
+      return { event: "question", data };
+    case "question_resolved":
+      return { event: "question_resolved", data };
     default:
       return null;
   }

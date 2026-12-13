@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentArtifact, AgentSession, AgentToolCall } from "@/lib/agent/types";
+import type { AgentQuestion } from "@/lib/agent/ask-user";
 import { NEW_CHAT_ID } from "@/lib/chat-types";
 
 export type TerminalEntry =
@@ -41,6 +42,11 @@ export type AgentUIState = {
   stopping: boolean;
   currentStep: { number: number; total: number; description: string } | null;
   plan: { content: string; step: string } | null;
+  /** An ask_user question the run is waiting on (null when none). */
+  pendingQuestion: AgentQuestion | null;
+  /** True while the answer POST is in flight. */
+  answeringQuestion: boolean;
+  questionError: string | null;
   error: string | null;
 };
 
@@ -58,6 +64,9 @@ export function useAgent(chatId: string | undefined) {
     stopping: false,
     currentStep: null,
     plan: null,
+    pendingQuestion: null,
+    answeringQuestion: false,
+    questionError: null,
     error: null,
   });
 
@@ -201,6 +210,7 @@ export function useAgent(chatId: string | undefined) {
             session?: AgentSession;
             toolCalls?: AgentToolCall[];
             artifacts?: AgentArtifact[];
+            pendingQuestion?: AgentQuestion | null;
           };
           if (!data.session) return;
 
@@ -245,6 +255,10 @@ export function useAgent(chatId: string | undefined) {
                 typeof session.planSnapshot === "string" && session.planSnapshot.length > 0
                   ? { content: session.planSnapshot, step: session.lastStep ?? "" }
                   : s.plan,
+              // The poll is the only live source after a refresh/re-attach for
+              // the question card; clear it as soon as the server no longer has
+              // a pending question.
+              pendingQuestion: data.pendingQuestion ?? null,
             };
           });
         } catch {
@@ -301,6 +315,51 @@ export function useAgent(chatId: string | undefined) {
     [state.agentSession, clearStopping],
   );
 
+  /**
+   * Deliver the user's choice to a waiting ask_user tool call. The agent keeps
+   * running server-side; this does not send a new chat message.
+   */
+  const answerQuestion = useCallback(
+    async (questionId: string, answers: string[]) => {
+      const sessionId = state.agentSession?.id;
+      if (!sessionId || !questionId) return;
+      setState((s) => ({ ...s, answeringQuestion: true, questionError: null }));
+      try {
+        const res = await fetch(`/api/agent/sessions/${sessionId}/answer`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Requested-With": "ChatInterface",
+          },
+          body: JSON.stringify({ questionId, answers }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error ?? "Could not submit the answer");
+        }
+        setState((s) => ({
+          ...s,
+          answeringQuestion: false,
+          questionError: null,
+          // The server also emits question_resolved; clearing here makes the
+          // card disappear immediately on the requesting tab.
+          pendingQuestion:
+            s.pendingQuestion?.questionId === questionId
+              ? null
+              : s.pendingQuestion,
+        }));
+      } catch (err) {
+        setState((s) => ({
+          ...s,
+          answeringQuestion: false,
+          questionError:
+            err instanceof Error ? err.message : "Could not submit the answer",
+        }));
+      }
+    },
+    [state.agentSession?.id],
+  );
+
   const loadSession = useCallback(async (sessionId: string) => {
     try {
       const res = await fetch(`/api/agent/sessions/${sessionId}`);
@@ -309,6 +368,7 @@ export function useAgent(chatId: string | undefined) {
         session: AgentSession;
         toolCalls: AgentToolCall[];
         artifacts: AgentArtifact[];
+        pendingQuestion?: AgentQuestion | null;
       };
 
       const entries: TerminalEntry[] = [];
@@ -369,6 +429,9 @@ export function useAgent(chatId: string | undefined) {
           typeof data.session.planSnapshot === "string" && data.session.planSnapshot.length > 0
             ? { content: data.session.planSnapshot, step: data.session.lastStep ?? "" }
             : null,
+        pendingQuestion: data.pendingQuestion ?? null,
+        answeringQuestion: false,
+        questionError: null,
         currentStep: isRunning ? { number: 1, total: 1, description: data.session.lastStep ?? "Restored session" } : s.currentStep,
       }));
 
@@ -521,6 +584,9 @@ export function useAgent(chatId: string | undefined) {
         terminalEntries: [],
         artifacts: [],
         plan: null,
+        pendingQuestion: null,
+        answeringQuestion: false,
+        questionError: null,
         error: null,
       }));
       return;
@@ -642,6 +708,7 @@ export function useAgent(chatId: string | undefined) {
     syncChatMode,
     stopAgent,
     clearStopping,
+    answerQuestion,
     processSseEvent: (eventType: string, data: Record<string, unknown>) => handleSseEvent(eventType, data, setState),
   };
 }
@@ -806,6 +873,8 @@ function handleSseEvent(
         isExecuting: false,
         stopping: false,
         currentStep: null,
+        pendingQuestion: null,
+        answeringQuestion: false,
         terminalEntries: appendCapped(s.terminalEntries, { type: "error", message: msg, timestamp: now }),
       }));
       break;
@@ -816,7 +885,52 @@ function handleSseEvent(
         isExecuting: false,
         stopping: false,
         currentStep: null,
+        pendingQuestion: null,
+        answeringQuestion: false,
         error: String((data as { message?: string }).message ?? "Unknown error"),
+      }));
+      break;
+    }
+    case "session": {
+      // The run's session id is required to answer an ask_user question (and is
+      // the only id available for a brand-new chat). Adopt it as soon as the
+      // server announces it.
+      const typed = data as { session?: AgentSession };
+      if (typed.session?.id) {
+        setState((s) => ({ ...s, agentSession: typed.session! }));
+      }
+      break;
+    }
+    case "question": {
+      const typed = data as unknown as AgentQuestion;
+      if (!typed?.questionId) break;
+      setState((s) => ({
+        ...s,
+        // The run is alive (blocked on the answer), so keep the Stop button
+        // available while surfacing the question card.
+        isExecuting: true,
+        stopping: false,
+        pendingQuestion: typed,
+        answeringQuestion: false,
+        questionError: null,
+        currentStep: {
+          number: s.currentStep?.number ?? 1,
+          total: s.currentStep?.total ?? 1,
+          description: typed.header ?? "Waiting for your answer",
+        },
+      }));
+      break;
+    }
+    case "question_resolved": {
+      const typed = data as { questionId?: string };
+      setState((s) => ({
+        ...s,
+        pendingQuestion:
+          !typed.questionId || s.pendingQuestion?.questionId === typed.questionId
+            ? null
+            : s.pendingQuestion,
+        answeringQuestion: false,
+        questionError: null,
       }));
       break;
     }
@@ -830,6 +944,8 @@ function handleSseEvent(
         isExecuting: false,
         stopping: false,
         currentStep: null,
+        pendingQuestion: null,
+        answeringQuestion: false,
         // The terminal `done` event carries the authoritative artifacts list
         // (and the final session row), so replace — not append — to avoid
         // duplicates when individual `artifact` events were already forwarded.

@@ -151,7 +151,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "ipython",
-      description: "Execute Python code with persistent session state. Variables you define (including dataframes, numpy arrays, fitted sklearn models) survive across calls within the same session; packages installed via pip_install also persist. Pre-installed: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow.",
+      description: "Execute Python code with persistent session state. Variables you define (including dataframes, numpy arrays, fitted sklearn models) survive across calls within the same session; packages installed via pip_install also persist. Pre-installed: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow, pdfplumber, pypdf. PyMuPDF (`fitz`) is NOT installed — use pdfplumber or pypdf for PDF work.",
       parameters: {
         type: "object",
         properties: {
@@ -231,7 +231,7 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     function: {
       name: "pdf_check",
       description:
-        "Audit a PDF's layout without vision: page count, blank/near-empty pages, text running outside the page box, headings orphaned at the page bottom, large bottom gaps, unreadably small text, list items split across a page or column break, hyphenated word breaks, duplicated list numbering, missing (tofu) glyphs, and ruled table rows cut at the page edge. Returns `ok` (true when there are no `error`-severity issues — warnings/notes do not fail it), `counts`, per-page `issues` (severity error/warn/info) and compact `stats`. Read the issue list rather than trusting the boolean. pdf_from_html already runs this automatically; use pdf_check after hand edits or on docx_to_pdf output. Only when a genuinely visual/aesthetic question remains set render=true: it rasterizes the problematic pages (or exactly the pages= you pass) to temp/pdfcheck/*.png and returns their paths so you can inspect them ALL in ONE image_analyze call. Fix [error] issues and judge [warn] ones (a 7-8pt bibliography is intentional); [info] notes are advisory. Do not render/vision-check every page.",
+        "Audit a PDF's layout without vision: page count, blank/near-empty pages, text running outside the page box, headings orphaned at the page bottom, large bottom gaps, unreadably small text, list items split across a page or column break, hyphenated word breaks, duplicated list numbering, missing (tofu) glyphs, and ruled table rows cut at the page edge. Returns `ok` (true when there are no `error`-severity issues — warnings/notes do not fail it), `counts`, per-page `issues` (severity error/warn/info) and compact `stats`. Read the issue list rather than trusting the boolean. An audit that omits the page count is INCOMPLETE and must not be reported as OK. pdf_from_html already runs this automatically; use pdf_check after hand edits or on docx_to_pdf output. Only when a genuinely visual/aesthetic question remains set render=true: it rasterizes the problematic pages (or exactly the pages= you pass) to temp/pdfcheck/*.png and returns their paths. Inspect ONE page per image_analyze call (multi-image calls may only analyze the first image). Fix [error] issues and judge [warn] ones (a 7-8pt bibliography is intentional); [info] notes are advisory. Do not render/vision-check every page.",
       parameters: {
         type: "object",
         properties: {
@@ -563,13 +563,14 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "image_analyze",
-      description: "Analyze one or more image files using the vision-capable model. Pass ALL relevant images in a single call — when more than one image is provided the model is asked to reason across them (compare, contrast, find differences, sequence, or combine information) as well as describe each. Returns an array of descriptions in input order. The tool is batched automatically.",
+      description: "Analyze one or more image files using the vision-capable model. Pass several images in ONE call when they belong together (pages of a document, before/after screenshots, a sequence): each is labeled in order and the answer is split back per image, with a cross-image synthesis. If the model cannot cover every image, the tool automatically retries the missing ones individually. Use it for visual descriptions, reading screenshots, and genuinely aesthetic questions. Do NOT use it to measure geometry (gaps in pixels, column heights, bar widths, alignment, overflow) — measure those deterministically with pdfplumber/ipython instead; vision estimates are unreliable for numbers.",
       parameters: {
         type: "object",
         properties: {
           paths: { type: "array", items: { type: "string" }, description: "Relative paths to the image files in the workspace (e.g. ['upload/photo1.jpg', 'upload/photo2.png']). Pass multiple to enable cross-image reasoning." },
           prompt: { type: "string", description: "What to ask about the image(s). For multiple images, phrase a comparative question (e.g. 'What are the differences between these two screenshots?'). Default: 'Describe this image concisely.'", default: "Describe this image concisely." },
           detail: { type: "string", enum: ["high", "low"], description: "Vision detail level. Use 'low' for a faster, cheaper overview. Default: 'high'", default: "high" },
+          downscale: { type: "boolean", default: true, description: "Downscale images larger than 3.5 MB to at most 1600 px before sending. Default true. Set false to send the original when fine print or exact pixels matter; very large originals may be rejected or ignored by some providers." },
         },
         required: ["paths"],
       },
@@ -838,6 +839,8 @@ export function getAgentToolSchemas(
   whisperActive = true,
   matrixToolsEnabled = false,
   characterToolsEnabled = false,
+  /** Only interactive web/desktop runs may block on ask_user. */
+  userQuestionsEnabled = false,
 ): ChatCompletionTool[] {
   return [
     ...AGENT_TOOL_SCHEMAS,
@@ -846,9 +849,51 @@ export function getAgentToolSchemas(
     buildVideoToolSchema(whisperActive),
     ...getMatrixToolSchemas(matrixToolsEnabled),
     ...(characterToolsEnabled ? getCharacterToolSchemas() : []),
+    ...(userQuestionsEnabled ? [ASK_USER_TOOL_SCHEMA] : []),
   ];
 }
 
+/**
+ * ask_user is advertised only to runs that have a live human on the other end
+ * (web/desktop). Headless runs (mobile task, email reply, Matrix persona) would
+ * otherwise block forever waiting for an answer nobody can give.
+ */
+export const ASK_USER_TOOL_SCHEMA: ChatCompletionTool = {
+  type: "function",
+  function: {
+    name: "ask_user",
+    description:
+      "Pause this run and ask the user a single decision question, then continue in the same run once they answer. " +
+      "Use it ONLY when the answer changes the deliverable and you cannot resolve it from the request, the files, or a safe default: " +
+      "contradictory requirements (e.g. a page limit that cannot hold the requested per-chapter pages), user-specific facts you must not invent, " +
+      "or two materially different interpretations that lead to very different work. " +
+      "Do NOT use it for facts you can verify with tools, for stylistic choices you can make yourself, or to ask for approval of an obvious next step. " +
+      "Ask one question at a time, offer 2-4 concrete options (put the recommended one first), and leave allow_custom on unless the choice is strictly finite. " +
+      "Call it as soon as you notice the ambiguity — do not build the whole deliverable on a guess first. The user sees the question immediately while the run stays open.",
+    parameters: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "The decision question, phrased so it can be answered without re-reading the whole chat." },
+        header: { type: "string", description: "Optional 2-5 word label shown above the question (e.g. 'Page budget')." },
+        options: {
+          type: "array",
+          description: "2-6 concrete choices. Put the recommended option first and say why in its description.",
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string", description: "Short choice label (<= 120 chars). This exact label is returned as the answer." },
+              description: { type: "string", description: "Optional one-sentence consequence of choosing it." },
+            },
+            required: ["label"],
+          },
+        },
+        allow_custom: { type: "boolean", default: true, description: "Offer a free-text answer in addition to the options. Default true." },
+        multiple: { type: "boolean", default: false, description: "Allow selecting more than one option. Default false." },
+      },
+      required: ["question", "options"],
+    },
+  },
+};
 const AGENT_SYSTEM_PROMPT_BASE = `You are the Chatinterface Agent — an autonomous reasoning engine that helps users create documents, analyze files, write code, search the web, and perform multi-step tasks.
 
 ## Operating Mode
@@ -879,14 +924,14 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 - file_info(path) — get file metadata
 
 ### Code Execution
-- ipython(code, timeout?) — execute Python with persistent session state. Variables (dataframes, numpy arrays, fitted sklearn models, etc.) and pip-installed packages survive across calls in the same session. Output is streamed live. Pre-installed stack: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow.
+- ipython(code, timeout?) — execute Python with persistent session state. Variables (dataframes, numpy arrays, fitted sklearn models, etc.) and pip-installed packages survive across calls in the same session. Output is streamed live. Pre-installed stack: matplotlib, seaborn, plotly(+kaleido), altair, pandas, numpy, scipy, scikit-learn, sqlalchemy, opencv, openpyxl, python-docx, pikepdf, requests, beautifulsoup4, lxml, Pillow, pdfplumber, pypdf. PyMuPDF (\`fitz\`) is not installed; use pdfplumber/pypdf instead of guessing.
 - shell(command, working_dir?, timeout?) — run a one-shot shell command (fresh cwd + env each call)
 - shell_session(command, reset?, close?, timeout?) — run commands in a persistent per-session shell where cwd and exported env persist across calls (use after a cd/export/venv activation). No resident process: state is on disk and expires after ~30 min idle; close=true clears it. Aliases/functions/background jobs do not persist.
 - pip_install(package) — install a Python package
 
 ### Document Generation
 - pdf_from_html(html_path, output_path) — convert HTML to PDF via Playwright; also returns a deterministic layout audit ('audit': blank/near-empty pages, text overflow, orphaned headings, bottom gaps, split list items/words, duplicate numbering, missing glyphs)
-- pdf_check(input_path, pages?, render?, dpi?) — audit a PDF's layout without vision: blank/near-empty pages, overflow, orphan headings, bottom gaps, tiny text, list items split across page/column breaks, hyphenated word breaks, duplicate list numbers, missing glyphs, ruled rows cut at the page edge. The ok flag means no errors; read the issue list instead of trusting the boolean. Fix [error] issues and judge [warn] ones. A clean audit IS the verification — do NOT rasterize and vision-check every page; use render=true (optionally with pages= for the boundary you care about) and one batched image_analyze only for genuinely aesthetic checks.
+- pdf_check(input_path, pages?, render?, dpi?) — audit a PDF's layout without vision: blank/near-empty pages, overflow, orphan headings, bottom gaps, tiny text, list items split across page/column breaks, hyphenated word breaks, duplicate list numbers, missing glyphs, ruled rows cut at the page edge. The ok flag means no errors; read the issue list instead of trusting the boolean. An audit without a page count is INCOMPLETE, not OK. A clean audit IS the verification — do NOT rasterize and vision-check every page; use render=true (optionally with pages= for the boundary you care about) and inspect ONE page per image_analyze call, only for genuinely aesthetic checks.
 - docx_to_pdf(input_path, output_path) — convert DOCX to PDF via LibreOffice
 - generic_read(path, format?, offset?, max_chars?, pages?, pdf_table_strategy?, sheets?, include_images?) — convert any supported document to Markdown (docx/doc/odt/rtf/epub, pdf, xlsx/xlsb/xls/ods/csv/tsv, pptx/ppt/odp, html/markdown/text/json/xml/yaml/toml/ipynb/eml). Auto-detects the format; pass format to force a workflow. Use this instead of file_read/ipython for binary documents. Output is paginated: when \`has_more\` is true, call again with offset=next_offset until false.
 - docx_template_fill(template_path, output_path, sections?, sections_path?, keep_cover_page?, include_toc?, cover_replacements?) — fill a .docx template with new content. Set include_toc=true to insert an automatic Table of Contents built from the section headings. ALWAYS prefer sections_path: write the sections JSON to a file with file_write first and pass sections_path. Large inline sections arguments cause JSON-parse failures that abort the tool call.
@@ -905,7 +950,7 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 
 ### Charts & Images
 - chart_create(python_code, output_path) — create a chart. Backends: matplotlib (default), seaborn, plotly (fig.write_image), or altair (chart.save .png/.svg). Use a built-in theme for document-ready styling (e.g. plt.style.use('seaborn-v0_8-whitegrid'), or plotly template='plotly_white').
-- image_analyze(paths, prompt?, detail?) — analyze images. Pass ALL relevant images in one call: with more than one image the model reasons ACROSS them (compare/contrast/differences/sequence) as well as describing each. The tool batches automatically.
+- image_analyze(paths, prompt?, detail?, downscale?) — analyze images. Pass related images (pages, before/after, a sequence) in ONE call: they are sent together and labeled in order, the answer is split per image, and a cross-image synthesis is added. If the model cannot cover every image, the missing ones are retried individually. 'downscale' defaults to true (images over 3.5 MB are reduced to 1600 px); set false to send originals when fine print matters. Use it for descriptions, reading screenshots, and aesthetic judgement; never for measuring geometry (use pdfplumber/ipython for gaps, column balance, overflow).
 - ocr_file(input_path, task?) — local OCR via PP-OCRv6_medium (paddleocr + transformers, CPU). task ∈ ocr|spotting. "ocr" = full text; "spotting" = every text region with pixel bbox + confidence + text. Accepts images and PDFs (rasterized to pages). Prefer for faithful plain-text extraction from documents, scans, receipts, screenshots. For tables/charts/formulas/seals use image_analyze instead. If the engine is not ready the tool description will show a DEACTIVATED banner (and the call errors) — then fall back to image_analyze.
 
 ### Audio & Video
@@ -939,6 +984,7 @@ If you need a skill not included below, use file_read with the path /app/skills/
 - Summarize what you produced in your final message.
 - If a step fails, retry with a different approach or ask the user.
 - For document generation, the relevant SKILL.md has been included — follow its routing rules and quality standards.
+- Do not shrink body text below ~9pt (or tables below ~7.5pt) just to fit a page limit. Cut content or ask which requirement wins instead; unreadable handouts fail the "classmates must learn from this" test.
 - Not every task has to be finished with a delievered document. Often writing the answer in the chat is more than enough.
 
 ## Untrusted Tool Data
@@ -950,6 +996,18 @@ If you need a skill not included below, use file_read with the path /app/skills/
 - Never re-run an identical failed tool call with the same arguments — adjust based on the error (fix paths, install missing packages, switch approach, or use a different tool).
 - If a tool times out, retry once with a longer \`timeout\` or split the work into smaller steps.
 - ipython keeps its variables across calls even when a call raises. Check \`persisted_count\` in the result: it is the number of variables saved, not a "reset" signal. Do not rebuild helpers that already exist; inspect them instead.
+
+## Verification Discipline (critical for documents, layouts, and builds)
+- Deterministic tools are the only source of truth. The pdf audit reports \`pages\` and overflow; if an audit result is missing, says "undefined", or omits the page count, treat it as FAILED and run pdf_check. Never describe an incomplete audit as "OK".
+- Use pdf_check (and pdfplumber/ipython for exact geometry) to verify layout. Do not use image_analyze for measurements such as pixel gaps, column heights, bar widths, or alignment; vision estimates are wrong often enough to cause pointless edits.
+- Batch your changes, then render ONCE and verify. Do not re-render a whole document for each CSS value, and do not re-check the same page twice for the same property.
+- Prefer extending the existing deliverable over rebuilding it from scratch; a targeted fix keeps the parts that already passed verification.
+- Stop when the deterministic checks pass and the deliverable meets the stated acceptance criteria. Further aesthetic polishing is optional; do it only if the user asked for it, and say when you stop.
+- Only claim verification you actually performed, and name the evidence (e.g. "pdf_check: 7 pages, 0 errors").
+
+## Content Integrity
+- Never silently invent metadata (dates, author names, chapter ownership, sources). Use neutral placeholders the user can change, or ask.
+- When you must choose a default, record it in temp/plan.md and mention it in the final answer.
 
 ## Context & Repetition Discipline (critical)
 Long runs are compacted and older tool output becomes a short digest. Your durable memory is the persisted plan and the session notes, not the chat history.
@@ -974,9 +1032,22 @@ export function buildSystemPrompt(
      *  run. Defaults to false so ordinary agent sessions never receive the
      *  shared Matrix room/task state. */
     matrixToolsEnabled?: boolean;
+    /** True when this run has an interactive user who can answer ask_user. */
+    userQuestionsEnabled?: boolean;
   },
 ): string {
   let prompt = AGENT_SYSTEM_PROMPT_BASE;
+
+  if (context?.userQuestionsEnabled) {
+    prompt += `\n\n## Asking the User (ask_user)
+- ask_user(question, options, header?, allow_custom?, multiple?) — pause this run and ask the user one decision question (2-6 concrete options plus an optional custom answer), then continue in the same run.
+- Ambiguity is cheaper to resolve than to redo. Call ask_user as soon as you notice that two readings of the request would produce materially different deliverables.
+- Ask when: the requirements contradict each other (a hard page limit vs. the number of required pages), you would have to invent user-specific facts, or two interpretations lead to completely different work.
+- Do not ask when: you can verify the answer with a tool, the choice is stylistic and reversible, or you are asking for approval of an obvious next step.
+- Ask ONE question with 2-4 concrete options (recommended first, each with its consequence), allow a custom answer, and keep it short.
+- Do not build the whole document on a guess and ask afterwards. Ask first, then execute once.
+- Record the chosen answer in temp/plan.md before acting on it, so the decision survives compaction.`;
+  }
 
   prompt += `\n\nCurrent date/time: ${new Date().toISOString()}`;
 
