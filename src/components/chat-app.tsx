@@ -3208,7 +3208,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                     Grow
                   </button>
                   <span className="hidden sm:inline">
-                    {agent.isAgentMode ? "agent mode" : "tools enabled"} · 30-day encrypted files
+                    {agent.isAgentMode ? "agent mode" : "tools deactivated"} · 30-day encrypted files
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">

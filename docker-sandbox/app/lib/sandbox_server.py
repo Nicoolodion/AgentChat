@@ -25,9 +25,10 @@ import time
 import traceback
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from flask import Flask, request, jsonify, Response
 
@@ -1958,29 +1959,66 @@ def _pandoc_to_file(
         raise RuntimeError(f"pandoc conversion failed: {detail[:800] or 'unknown error'}")
 
 
+def _new_libreoffice_profile(session_id: str) -> Path:
+    """Create a private, throwaway LibreOffice user profile for one invocation.
+
+    LibreOffice keeps exactly one user installation per ``HOME`` and locks it
+    while it runs. Independent agent tool calls execute concurrently (the
+    orchestrator runs a bounded worker pool), so two PPTX actions in the same
+    turn — e.g. ``pptx_render`` then ``pptx_screenshot``, or several decks —
+    start two ``soffice`` processes on the SAME default profile. The loser
+    aborts with::
+
+        LibreOffice 7.4 - Fatal Error: The application cannot be started.
+        User installation could not be completed.
+
+    A profile left half-created (or owned by another uid) on the shared
+    workspace bind-mount breaks every later run the same way. A fresh profile
+    per invocation, on the container-local ``/tmp`` tmpfs, makes profile
+    creation race-free and independent of the workspace filesystem. It is
+    alloc-owned so the dropped child can write to it; ``/tmp`` is wiped on
+    container restart, so a hard-killed worker cannot leak one forever.
+    """
+    profile = Path("/tmp") / f"lo-profile-{uuid.uuid4().hex}"
+    with as_session_uid(session_id):
+        profile.mkdir(mode=0o700, parents=True, exist_ok=False)
+    return profile
+
+
+@contextmanager
+def _libreoffice_profile(session_id: str) -> Iterator[Path]:
+    """Yield a private LibreOffice profile dir and remove it afterwards."""
+    profile = _new_libreoffice_profile(session_id)
+    try:
+        yield profile
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
 def _libreoffice_convert(
     session_id: str, source: Path, target_ext: str, out_dir: Path
 ) -> Path:
     """Normalize a legacy/ODF document via headless LibreOffice."""
-    home_uri = "file://" + str(_session_home(session_id))
-    cmd = [
-        "libreoffice",
-        "--headless",
-        "--nologo",
-        "-env:UserInstallation=" + home_uri,
-        "--convert-to",
-        target_ext,
-        "--outdir",
-        str(out_dir),
-        str(source),
-    ]
-    jr = _run_as_alloc(
-        session_id,
-        cmd,
-        _alloc_run_env(session_id),
-        str(source.parent),
-        120,
-    )
+    with _libreoffice_profile(session_id) as profile:
+        home_uri = "file://" + str(profile)
+        cmd = [
+            "libreoffice",
+            "--headless",
+            "--nologo",
+            "-env:UserInstallation=" + home_uri,
+            "--convert-to",
+            target_ext,
+            "--outdir",
+            str(out_dir),
+            str(source),
+        ]
+        jr = _run_as_alloc(
+            session_id,
+            cmd,
+            _alloc_run_env(session_id),
+            str(source.parent),
+            120,
+        )
     if jr.get("timed_out"):
         raise RuntimeError(f"LibreOffice conversion to .{target_ext} timed out")
     if jr.get("exit_code") != 0:
@@ -4183,7 +4221,7 @@ def _pptx_argv(
     return [str(binary), action, str(in_file)] + argv_tail
 
 
-def _ensure_renderer_fonts(session_id: str) -> None:
+def _ensure_renderer_fonts(session_id: str, home: Optional[Path] = None) -> None:
     """Make the PPTD runtime fonts visible to LibreOffice/fontconfig.
 
     The checker measures with the bundled TTFs, but ``convert``/``screenshot``
@@ -4192,12 +4230,17 @@ def _ensure_renderer_fonts(session_id: str) -> None:
     the visual QA and the final PPTX disagree with the checker. The session
     HOME is alloc-owned and fontconfig scans ``$XDG_DATA_HOME/fonts``, so
     per-file symlinks are cheap, per-session, and leave system fonts intact.
+
+    ``home`` overrides the target home; the PPTX run points HOME at a throwaway
+    LibreOffice profile (see :func:`_new_libreoffice_profile`), so the same
+    links must be recreated under that profile for the renderer to see them.
     """
     source = PPTX_RUNTIME_FONTS
     try:
         if not source.is_dir():
             return
-        target = _session_home(session_id) / ".local" / "share" / "fonts" / "pptd"
+        home_root = home if home is not None else _session_home(session_id)
+        target = home_root / ".local" / "share" / "fonts" / "pptd"
         with as_session_uid(session_id):
             target.mkdir(parents=True, exist_ok=True)
             for font in source.iterdir():
@@ -4220,13 +4263,16 @@ def _prepare_pptx_run(
     input_path: str,
     output_path: str,
     pages: str,
-) -> tuple[Path, Optional[Path], Path, Path, list[str], str, bool]:
+) -> tuple[Path, Optional[Path], Path, Path, list[str], str, bool, Optional[Path]]:
     """Validate + resolve paths and build the argv/env for a kimi_pptd run.
 
-    Returns ``(in_file, out_file, binary, runtime_dir, argv_tail, env, py_module)``.
-    Raises ``ValueError`` for client-side input errors (bad paths), and bubbles
-    up ``FileNotFoundError`` if the kimi_pptd binary is unavailable. Split out so
-    both the JSON and streaming routes share identical preparation."""
+    Returns ``(in_file, out_file, binary, runtime_dir, argv_tail, env,
+    py_module, lo_profile)``. ``lo_profile`` is the throwaway LibreOffice
+    profile dir the caller must delete after the run (``None`` for ``check``,
+    which never touches LibreOffice). Raises ``ValueError`` for client-side
+    input errors (bad paths), and bubbles up ``FileNotFoundError`` if the
+    kimi_pptd binary is unavailable. Split out so both the JSON and streaming
+    routes share identical preparation."""
     if action not in ("check", "convert", "screenshot"):
         raise ValueError("Invalid 'action'; must be one of check, convert, screenshot")
     if not input_path:
@@ -4284,7 +4330,31 @@ def _prepare_pptx_run(
         str(runtime_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     )
 
-    return in_file, out_file, binary, runtime_dir, argv_tail, env, py_module
+    # `convert`/`screenshot` spawn LibreOffice, which resolves its user
+    # installation from HOME. Give each invocation a private profile so
+    # concurrent renders cannot race on the same locked default profile (the
+    # "User installation could not be completed" fatal error). The fonts must
+    # be linked into that profile too, since fontconfig scans $XDG_DATA_HOME.
+    lo_profile: Optional[Path] = None
+    if action in ("convert", "screenshot"):
+        try:
+            lo_profile = _new_libreoffice_profile(session_id)
+            _ensure_renderer_fonts(session_id, home=lo_profile)
+        except Exception as exc:  # e.g. tmpfs full — keep the old behavior
+            logger.warning(
+                "[pptx] private LibreOffice profile unavailable (%s); "
+                "falling back to the session home", exc,
+            )
+            if lo_profile is not None:
+                shutil.rmtree(lo_profile, ignore_errors=True)
+            lo_profile = None
+        else:
+            env["HOME"] = str(lo_profile)
+            env["XDG_CONFIG_HOME"] = str(lo_profile / ".config")
+            env["XDG_CACHE_HOME"] = str(lo_profile / ".cache")
+            env["XDG_DATA_HOME"] = str(lo_profile / ".local" / "share")
+
+    return in_file, out_file, binary, runtime_dir, argv_tail, env, py_module, lo_profile
 
 
 @app.route("/pptx/run", methods=["POST"])
@@ -4299,7 +4369,7 @@ def pptx_run() -> Response:
     pages = data.get("pages", "")
 
     try:
-        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module = _prepare_pptx_run(
+        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module, lo_profile = _prepare_pptx_run(
             session_id, action, input_path, output_path, pages
         )
     except ValueError as e:
@@ -4328,6 +4398,9 @@ def pptx_run() -> Response:
     except Exception as e:  # pragma: no cover
         logger.exception("pptx_run error")
         return make_error(f"kimi_pptd {action} error: {e}", 500)
+    finally:
+        if lo_profile is not None:
+            shutil.rmtree(lo_profile, ignore_errors=True)
 
 
 @app.route("/pptx/run/stream", methods=["POST"])
@@ -4350,7 +4423,7 @@ def pptx_run_stream():
     pages = data.get("pages", "")
 
     try:
-        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module = _prepare_pptx_run(
+        in_file, _out_file, binary, _runtime_dir, argv_tail, env, py_module, lo_profile = _prepare_pptx_run(
             session_id, action, input_path, output_path, pages
         )
     except ValueError as e:
@@ -4389,6 +4462,9 @@ def pptx_run_stream():
                     "duration_ms": int((time.time() - start) * 1000),
                     "error": f"kimi_pptd {action} error: {e}",
                 }})
+            finally:
+                if lo_profile is not None:
+                    shutil.rmtree(lo_profile, ignore_errors=True)
 
         th = _t.Thread(target=worker, daemon=True)
         th.start()
@@ -4624,25 +4700,27 @@ def convert_docx_to_pdf() -> Response:
     # Use LibreOffice headless conversion. HOME points at a per-session
     # alloc-owned .home so LibreOffice/dconf can write their profile caches
     # (shared /tmp was the cause of the dconf "Permission denied" fatal error).
-    # -env:UserInstallation forces LO's own user profile into that home too, so
-    # "User installation could not be completed" cannot recur even if some
-    # downstream tool resets HOME.
+    # -env:UserInstallation points LO at a throwaway profile on the container
+    # tmpfs instead of the default per-HOME one: a single shared installation is
+    # locked per run, so concurrent conversions race and die with "User
+    # installation could not be completed" (the same failure a half-created or
+    # root-owned default profile causes on the workspace bind-mount).
     out_dir = out_file.parent
-    home_uri = "file://" + str(_session_home(session_id))
-    cmd = [
-        "libreoffice",
-        "--headless",
-        "--nologo",
-        "-env:UserInstallation=" + home_uri,
-        "--convert-to", "pdf",
-        "--outdir", str(out_dir),
-        str(in_file),
-    ]
     env = _alloc_run_env(session_id)
 
     start = time.time()
     try:
-        jr = _run_as_alloc(session_id, cmd, env, str(in_file.parent), 120)
+        with _libreoffice_profile(session_id) as profile:
+            cmd = [
+                "libreoffice",
+                "--headless",
+                "--nologo",
+                "-env:UserInstallation=file://" + str(profile),
+                "--convert-to", "pdf",
+                "--outdir", str(out_dir),
+                str(in_file),
+            ]
+            jr = _run_as_alloc(session_id, cmd, env, str(in_file.parent), 120)
         duration_ms = int((time.time() - start) * 1000)
 
         with as_session_uid(session_id):

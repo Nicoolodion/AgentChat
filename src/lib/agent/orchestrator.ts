@@ -3078,7 +3078,17 @@ async function executeSandboxTool(
       // probes created root-owned /tmp/.cache (mode 0700), which is exactly
       // what made LibreOffice fail with "User installation could not be
       // completed" / dconf "Permission denied".
-      const cmd = `libreoffice --headless --nologo --convert-to ${outputFormat} --outdir ${shellEscape(outDir)} ${shellEscape(inputPath)}`;
+      //
+      // Still give each run its OWN throwaway user installation: LibreOffice
+      // locks its profile, and independent tool calls execute concurrently, so
+      // two conversions sharing the default profile make one abort with
+      // "The application cannot be started. User installation could not be
+      // completed."
+      const cmd =
+        `lo_profile=$(mktemp -d /tmp/lo-profile-XXXXXXXXXX) && ` +
+        `trap 'rm -rf "$lo_profile"' EXIT; ` +
+        `libreoffice --headless --nologo -env:UserInstallation=file://$lo_profile ` +
+        `--convert-to ${outputFormat} --outdir ${shellEscape(outDir)} ${shellEscape(inputPath)}`;
       const res = await sandboxExecShell(sessionId, cmd, "/", 120, signal);
       let sizeBytes: number | undefined;
       try { sizeBytes = (await sandboxFileInfo(sessionId, outputPath)).size; } catch { /* may not exist */ }
