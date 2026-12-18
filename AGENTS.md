@@ -168,8 +168,10 @@ in the environment).
 - **Surfaces:** `/settings` manages providers (`data/providers.json`), models
   (DEFAULT_MODEL, TITLE_MODEL, TASK_TITLE_MODEL, AGENT_VISION_MODEL,
   AGENT_VISION_FALLBACK_MODEL, MATRIX_MODEL → `data/settings.json`,
-  hot-reloadable), the registration toggle, and user accounts (paged list +
-  full cascade delete incl. on-disk workspaces/uploads). `/admin` (Matrix
+  hot-reloadable), the registration toggle, the attachment text budget
+  (`attachments.maxTotalChars`, legacy env `ATTACHMENT_MAX_TOTAL_TEXT_CHARS`;
+  0 = auto, 80% of the selected model's context window), and user accounts
+  (paged list + full cascade delete incl. on-disk workspaces/uploads). `/admin` (Matrix
   personas/tasks/logs) is admin-identity-gated; all `/api/matrix/*` routes and
   `/api/admin/*` require the admin account (mutations also require the CSRF
   header). Non-admins get 404, never a redirect hint.

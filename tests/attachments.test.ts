@@ -104,3 +104,75 @@ describe("cleanupExpiredAttachmentsForUser", () => {
     expect(await exists(binPath("orphan"))).toBe(true);
   });
 });
+
+describe("resolveAttachmentTextBudget", () => {
+  it("uses 80% of the model context window (4 chars per token) on auto", () => {
+    expect(
+      attachments.resolveAttachmentTextBudget({
+        configuredMaxChars: 0,
+        modelContextLength: 128_000,
+      }),
+    ).toBe(409_600);
+  });
+
+  it("falls back to the default context window when the model is unknown", () => {
+    expect(
+      attachments.resolveAttachmentTextBudget({ configuredMaxChars: 0 }),
+    ).toBe(819_200);
+  });
+
+  it("prefers an explicit positive character budget", () => {
+    expect(
+      attachments.resolveAttachmentTextBudget({
+        configuredMaxChars: 250_000,
+        modelContextLength: 1_000_000,
+      }),
+    ).toBe(250_000);
+  });
+});
+
+describe("buildMultimodalUserContent attachment text budget", () => {
+  it("includes the full attachment text when it fits", async () => {
+    const result = await attachments.buildMultimodalUserContent({
+      prompt: "Summarize this.",
+      attachments: [
+        {
+          id: "a1",
+          fileName: "notes.md",
+          mimeType: "text/markdown",
+          size: 10,
+          kind: "text",
+          extractedText: "abcdefghij",
+          images: [],
+        },
+      ],
+      compressed: false,
+      maxTotalTextChars: 100,
+    });
+    const text = Array.isArray(result) ? String(result[0].text ?? "") : String(result);
+    expect(text).toContain("File notes.md\nabcdefghij");
+    expect(text).not.toContain("truncated");
+  });
+
+  it("truncates only at the configured total budget with a visible marker", async () => {
+    const result = await attachments.buildMultimodalUserContent({
+      prompt: "Summarize this.",
+      attachments: [
+        {
+          id: "a1",
+          fileName: "notes.md",
+          mimeType: "text/markdown",
+          size: 10,
+          kind: "text",
+          extractedText: "abcdefghij",
+          images: [],
+        },
+      ],
+      compressed: false,
+      maxTotalTextChars: 5,
+    });
+    const text = Array.isArray(result) ? String(result[0].text ?? "") : String(result);
+    expect(text).toContain("File notes.md\nabcde\n...[truncated:");
+    expect(text).toContain("showing 5 of 10 characters");
+  });
+});

@@ -41,9 +41,20 @@ export type AppModelSettings = {
   matrix: string;
 };
 
+export type AppAttachmentSettings = {
+  /**
+   * Maximum total characters of extracted attachment text inlined into one
+   * model request. 0 = auto: 80% of the selected model's context window
+   * (4 characters ≈ 1 token). Legacy env fallback:
+   * ATTACHMENT_MAX_TOTAL_TEXT_CHARS.
+   */
+  maxTotalChars: number;
+};
+
 export type AppSettings = {
   registrationEnabled: boolean;
   models: AppModelSettings;
+  attachments: AppAttachmentSettings;
 };
 
 export const BUILTIN_APP_SETTINGS: AppSettings = {
@@ -59,6 +70,9 @@ export const BUILTIN_APP_SETTINGS: AppSettings = {
     agentVisionFallback: "",
     matrix: "",
   },
+  attachments: {
+    maxTotalChars: 0,
+  },
 };
 
 const settingsFileSchema = z.object({
@@ -71,6 +85,11 @@ const settingsFileSchema = z.object({
       agentVision: z.string().optional(),
       agentVisionFallback: z.string().optional(),
       matrix: z.string().optional(),
+    })
+    .optional(),
+  attachments: z
+    .object({
+      maxTotalChars: z.number().int().nonnegative().optional(),
     })
     .optional(),
 });
@@ -87,8 +106,21 @@ function envBool(name: string): boolean | undefined {
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
 }
 
+function envNonNegativeInt(name: string): number | undefined {
+  const raw = (process.env[name] ?? "").trim();
+  if (!raw) return undefined;
+  if (raw.toLowerCase() === "auto") return 0;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
+}
+
 /** Legacy env values, still honored when the JSON file has no opinion. */
-function legacyEnvSettings(): { registrationEnabled?: boolean; models: Partial<AppModelSettings> } {
+function legacyEnvSettings(): {
+  registrationEnabled?: boolean;
+  models: Partial<AppModelSettings>;
+  attachments: Partial<AppAttachmentSettings>;
+} {
   return {
     registrationEnabled: envBool("REGISTRATION_ENABLED"),
     models: {
@@ -98,6 +130,9 @@ function legacyEnvSettings(): { registrationEnabled?: boolean; models: Partial<A
       agentVision: envString("AGENT_VISION_MODEL"),
       agentVisionFallback: envString("AGENT_VISION_FALLBACK_MODEL"),
       matrix: envString("MATRIX_MODEL"),
+    },
+    attachments: {
+      maxTotalChars: envNonNegativeInt("ATTACHMENT_MAX_TOTAL_TEXT_CHARS"),
     },
   };
 }
@@ -132,6 +167,12 @@ export function resolveAppSettings(file: SettingsFileShape | null | undefined): 
         BUILTIN_APP_SETTINGS.models.agentVisionFallback,
       ),
       matrix: pick(models?.matrix, legacy.models.matrix, BUILTIN_APP_SETTINGS.models.matrix),
+    },
+    attachments: {
+      maxTotalChars:
+        typeof file?.attachments?.maxTotalChars === "number"
+          ? file.attachments.maxTotalChars
+          : legacy.attachments.maxTotalChars ?? BUILTIN_APP_SETTINGS.attachments.maxTotalChars,
     },
   };
 }
@@ -213,6 +254,9 @@ export async function saveAppSettings(next: AppSettings): Promise<AppSettings> {
       agentVision: next.models.agentVision,
       agentVisionFallback: next.models.agentVisionFallback,
       matrix: next.models.matrix,
+    },
+    attachments: {
+      maxTotalChars: next.attachments.maxTotalChars,
     },
   } satisfies SettingsFileShape;
 

@@ -12,12 +12,14 @@ import type {
 import {
   buildMultimodalUserContent,
   isOversizeModelError,
+  resolveAttachmentTextBudget,
   type PreparedAttachment,
 } from "@/lib/attachments";
 import type { ReasoningEffort } from "@/lib/chat-types";
 import { getAppSettings, reloadAppSettings } from "@/lib/app-settings";
 
 import {
+  resolveModelContextLength,
   resolveReasoningEffort,
   resolveWireFormatForModel,
 } from "./catalog";
@@ -192,6 +194,7 @@ async function buildConversationMessages(input: {
   attachments: PreparedAttachment[];
   latestUserPrompt?: string;
   compressedAttachments: boolean;
+  maxAttachmentTextChars?: number;
 }): Promise<ChatCompletionMessageParam[]> {
   const baseConversation: ChatCompletionMessageParam[] = input.messages.map((msg) => ({
     role: msg.role,
@@ -217,6 +220,7 @@ async function buildConversationMessages(input: {
     prompt,
     attachments: input.attachments,
     compressed: input.compressedAttachments,
+    maxTotalTextChars: input.maxAttachmentTextChars,
   });
 
   baseConversation[absoluteUserIndex] = {
@@ -303,6 +307,19 @@ export async function streamCompletionWithCallbacks(
   const model = route.apiModelId;
   const wireFormat = await resolveWireFormatForModel(resolvedModel);
   const attachments = input.attachments ?? [];
+  let maxAttachmentTextChars: number | undefined;
+  if (attachments.length > 0) {
+    await reloadAppSettings();
+    const configured = getAppSettings().attachments.maxTotalChars;
+    const contextLength =
+      configured > 0
+        ? undefined
+        : await resolveModelContextLength(resolvedModel).catch(() => undefined);
+    maxAttachmentTextChars = resolveAttachmentTextBudget({
+      configuredMaxChars: configured,
+      modelContextLength: contextLength,
+    });
+  }
 
   const effectiveReasoningEffort = await resolveReasoningEffort(resolvedModel, input.reasoningEffort);
   const createOptions: Record<string, unknown> = {
@@ -323,6 +340,7 @@ export async function streamCompletionWithCallbacks(
     attachments,
     latestUserPrompt: input.latestUserPrompt,
     compressedAttachments: false,
+    maxAttachmentTextChars,
   });
 
   let finalContent = "";
@@ -439,6 +457,7 @@ export async function streamCompletionWithCallbacks(
         attachments,
         latestUserPrompt: input.latestUserPrompt,
         compressedAttachments: true,
+        maxAttachmentTextChars,
       });
 
       createOptions.messages = conversation;

@@ -13,6 +13,7 @@ import {
   Globe,
   KeyRound,
   Lock,
+  Save,
   Server,
   ShieldCheck,
   SlidersHorizontal,
@@ -21,7 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 
-import type { AppModelSettings } from "@/lib/app-settings";
+import type { AppAttachmentSettings, AppModelSettings } from "@/lib/app-settings";
 import { cn } from "@/lib/ui";
 
 import {
@@ -58,6 +59,7 @@ type AdminProviderView = {
 type SettingsResponse = {
   registrationEnabled: boolean;
   models: AppModelSettings;
+  attachments: AppAttachmentSettings;
   providers: AdminProviderView[];
   system: {
     version: string;
@@ -95,6 +97,130 @@ function SystemFlag({ label, ok, hint }: { label: string; ok: boolean; hint?: st
         <CircleX className="h-4 w-4 shrink-0 text-slate-600" />
       )}
     </div>
+  );
+}
+
+function AttachmentBudgetCard({
+  attachments,
+  registrationEnabled,
+  models,
+  onSaved,
+}: {
+  attachments: AppAttachmentSettings;
+  registrationEnabled: boolean;
+  models: AppModelSettings;
+  onSaved: (attachments: AppAttachmentSettings) => void;
+}) {
+  const [draft, setDraft] = useState(String(attachments.maxTotalChars));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const parsed = Number(draft);
+  const valid =
+    draft.trim() !== "" &&
+    Number.isInteger(parsed) &&
+    parsed >= 0 &&
+    parsed <= 20_000_000;
+  const dirty = valid && parsed !== attachments.maxTotalChars;
+
+  const save = async () => {
+    if (!valid) {
+      setError("Enter a whole number of characters (0 or greater).");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await adminFetch<SettingsResponse>("/api/admin/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          registrationEnabled,
+          models,
+          attachments: { maxTotalChars: parsed },
+        }),
+      });
+      onSaved(result.attachments);
+      setDraft(String(result.attachments.maxTotalChars));
+      setNotice(
+        result.attachments.maxTotalChars === 0
+          ? "Saved. Using auto (80% of model context)."
+          : "Saved and applied immediately.",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save attachment budget.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <AdminCard
+      title="Attachments"
+      description="Controls how much extracted text from attached files is sent to the model."
+      actions={
+        <>
+          <AdminButton
+            onClick={() => {
+              setDraft(String(attachments.maxTotalChars));
+              setError(null);
+              setNotice(null);
+            }}
+            disabled={!dirty || saving}
+          >
+            Reset
+          </AdminButton>
+          <AdminButton variant="primary" onClick={() => void save()} disabled={!dirty || saving}>
+            <Save className="h-3.5 w-3.5" /> {saving ? "Saving…" : "Save budget"}
+          </AdminButton>
+        </>
+      }
+    >
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-1">
+          <label
+            htmlFor="attachment-max-total-chars"
+            className="font-display text-xs font-semibold text-slate-200"
+          >
+            Total attachment text budget (characters)
+          </label>
+          <code className="font-mono text-[9px] uppercase tracking-wide text-slate-600">
+            ATTACHMENT_MAX_TOTAL_TEXT_CHARS
+          </code>
+        </div>
+        <p className="text-[11px] text-slate-500">
+          Maximum total characters of extracted attachment text inlined into a single chat message.
+          <span className="text-slate-400"> 0 = auto</span>: 80% of the selected model&apos;s
+          context window (about 4 characters per token). No per-file text cap applies.
+        </p>
+        <input
+          id="attachment-max-total-chars"
+          type="number"
+          min={0}
+          step={1000}
+          value={draft}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setError(null);
+            setNotice(null);
+          }}
+          className={cn(adminInputClass, "max-w-xs font-mono")}
+        />
+        {attachments.maxTotalChars === 0 && (
+          <p className="font-mono text-[10px] text-slate-600">
+            currently auto (80% of model context)
+          </p>
+        )}
+        {error && <StatusLine tone="error">{error}</StatusLine>}
+        {notice && <StatusLine tone="ok">{notice}</StatusLine>}
+        {!valid && draft.trim() !== "" && (
+          <p className="font-mono text-[10px] text-warn">
+            Enter a whole number between 0 and 20,000,000.
+          </p>
+        )}
+      </div>
+    </AdminCard>
   );
 }
 
@@ -249,7 +375,11 @@ export function AdminSettingsPanel({
     try {
       const result = await adminFetch<SettingsResponse>("/api/admin/settings", {
         method: "PUT",
-        body: JSON.stringify({ registrationEnabled: next, models: data.models }),
+        body: JSON.stringify({
+          registrationEnabled: next,
+          models: data.models,
+          attachments: data.attachments,
+        }),
       });
       setData((current) => (current ? { ...current, ...result } : current));
     } catch (err) {
@@ -384,6 +514,15 @@ export function AdminSettingsPanel({
               />
             </div>
           </AdminCard>
+
+          <AttachmentBudgetCard
+            attachments={data.attachments}
+            registrationEnabled={data.registrationEnabled}
+            models={data.models}
+            onSaved={(attachments) =>
+              setData((current) => (current ? { ...current, attachments } : current))
+            }
+          />
 
           <AdminCard title="System status" description="Read-only environment overview.">
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

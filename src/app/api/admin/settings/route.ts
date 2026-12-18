@@ -19,9 +19,19 @@ const modelSchema = z.object({
   matrix: z.string().max(200),
 });
 
+const attachmentsSchema = z.object({
+  maxTotalChars: z
+    .number()
+    .int()
+    .min(0, "Attachment text budget cannot be negative.")
+    .max(20_000_000, "Attachment text budget is too large.")
+    .optional(),
+});
+
 const putSchema = z.object({
   registrationEnabled: z.boolean(),
   models: modelSchema,
+  attachments: attachmentsSchema.optional(),
 });
 
 async function buildPayload() {
@@ -30,6 +40,7 @@ async function buildPayload() {
   return {
     registrationEnabled: settings.registrationEnabled,
     models: settings.models,
+    attachments: settings.attachments,
     system: {
       version: APP_VERSION,
       authRequired: env.AUTH_REQUIRED,
@@ -67,6 +78,8 @@ export async function PUT(request: Request) {
     return jsonError(issue?.message ?? "Invalid settings payload.", 400);
   }
 
+  await reloadAppSettings();
+  const current = getAppSettings();
   const next = {
     registrationEnabled: parsed.data.registrationEnabled,
     models: {
@@ -77,6 +90,10 @@ export async function PUT(request: Request) {
       agentVisionFallback: parsed.data.models.agentVisionFallback.trim(),
       matrix: parsed.data.models.matrix.trim(),
     },
+    attachments: {
+      maxTotalChars:
+        parsed.data.attachments?.maxTotalChars ?? current.attachments.maxTotalChars,
+    },
   };
 
   await saveAppSettings(next);
@@ -84,6 +101,7 @@ export async function PUT(request: Request) {
     username: guard.auth.username,
     registrationEnabled: next.registrationEnabled,
     defaultModel: next.models.default,
+    attachmentMaxTotalChars: next.attachments.maxTotalChars,
   });
 
   return NextResponse.json(await buildPayload());

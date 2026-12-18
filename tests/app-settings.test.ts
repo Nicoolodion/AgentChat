@@ -16,6 +16,7 @@ const LEGACY_ENV_KEYS = [
   "AGENT_VISION_FALLBACK_MODEL",
   "MATRIX_MODEL",
   "REGISTRATION_ENABLED",
+  "ATTACHMENT_MAX_TOTAL_TEXT_CHARS",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -47,6 +48,7 @@ describe("resolveAppSettings", () => {
     expect(settings.models.title).toBe(BUILTIN_APP_SETTINGS.models.title);
     expect(settings.models.agentVision).toBe("");
     expect(settings.models.matrix).toBe("");
+    expect(settings.attachments.maxTotalChars).toBe(0);
   });
 
   it("honors legacy env vars when the file has no opinion", () => {
@@ -65,15 +67,36 @@ describe("resolveAppSettings", () => {
     expect(settings.registrationEnabled).toBe(false);
   });
 
+  it("honors the legacy attachment budget env var and auto alias", () => {
+    setLegacyEnv({ ATTACHMENT_MAX_TOTAL_TEXT_CHARS: "120000" });
+    expect(resolveAppSettings(null).attachments.maxTotalChars).toBe(120000);
+    setLegacyEnv({ ATTACHMENT_MAX_TOTAL_TEXT_CHARS: "auto" });
+    expect(resolveAppSettings(null).attachments.maxTotalChars).toBe(0);
+    setLegacyEnv({ ATTACHMENT_MAX_TOTAL_TEXT_CHARS: "not-a-number" });
+    expect(resolveAppSettings(null).attachments.maxTotalChars).toBe(0);
+  });
+
   it("lets explicit file values win over env vars", () => {
-    setLegacyEnv({ DEFAULT_MODEL: "legacy-default", REGISTRATION_ENABLED: "false" });
+    setLegacyEnv({
+      DEFAULT_MODEL: "legacy-default",
+      REGISTRATION_ENABLED: "false",
+      ATTACHMENT_MAX_TOTAL_TEXT_CHARS: "120000",
+    });
     const settings = resolveAppSettings({
       registrationEnabled: true,
       models: { default: "file-default" },
+      attachments: { maxTotalChars: 200000 },
     });
     expect(settings.models.default).toBe("file-default");
     expect(settings.models.title).toBe(BUILTIN_APP_SETTINGS.models.title);
     expect(settings.registrationEnabled).toBe(true);
+    expect(settings.attachments.maxTotalChars).toBe(200000);
+  });
+
+  it("treats an explicit file 0 attachment budget as auto (no env fallback)", () => {
+    setLegacyEnv({ ATTACHMENT_MAX_TOTAL_TEXT_CHARS: "120000" });
+    const settings = resolveAppSettings({ attachments: { maxTotalChars: 0 } });
+    expect(settings.attachments.maxTotalChars).toBe(0);
   });
 
   it("treats an explicit empty file value as intentionally unset (no env fallback)", () => {
@@ -102,6 +125,7 @@ describe("effective model helpers", () => {
         agentVisionFallback: "",
         matrix: "",
       },
+      attachments: { maxTotalChars: 0 },
     });
     expect(effectiveTaskTitleModel()).toBe("t");
     expect(effectiveMatrixModel()).toBe("d");
@@ -118,6 +142,7 @@ describe("effective model helpers", () => {
         agentVisionFallback: "vf",
         matrix: "m",
       },
+      attachments: { maxTotalChars: 0 },
     });
     expect(effectiveTaskTitleModel()).toBe("tt");
     expect(effectiveMatrixModel()).toBe("m");

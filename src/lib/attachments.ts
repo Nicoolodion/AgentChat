@@ -10,8 +10,13 @@ const FILE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 50;
 const MAX_TOTAL_UPLOAD_BYTES = MAX_FILE_SIZE_BYTES * 4;
-const MAX_TEXT_PER_ATTACHMENT = 128_000;
-const MAX_TOTAL_EXTRACTED_TEXT = 56_000;
+// Auto attachment budget: leave ~20% of the model's context window for the
+// system prompt, conversation history, and the response. ~4 chars ≈ 1 token.
+const ATTACHMENT_CONTEXT_FRACTION = 0.8;
+const CHARS_PER_TOKEN = 4;
+// Used when the provider catalog does not report a model's context window —
+// matches the agent orchestrator's fallback window.
+const DEFAULT_MODEL_CONTEXT_TOKENS = 256_000;
 const MAX_PDF_IMAGE_PAGES = 100;
 const IMAGE_RENDER_SCALE = 1.35;
 
@@ -180,11 +185,6 @@ function extractTextFromXml(xml: string): string {
 
   const withoutTags = withNewlines.replace(/<[^>]+>/g, " ");
   return cleanupPlainText(decodeXmlEntities(withoutTags));
-}
-
-function shrinkText(value: string, maxChars: number): string {
-  if (value.length <= maxChars) return value;
-  return `${value.slice(0, maxChars)}\n...[truncated]`;
 }
 
 async function extractOfficeZipText(buffer: Buffer, fileName: string): Promise<string | undefined> {
@@ -519,7 +519,7 @@ async function prepareSingleAttachment(input: {
       mimeType: meta.mimeType,
       size: meta.size,
       kind: meta.kind,
-      extractedText: shrinkText(pdf.text, MAX_TEXT_PER_ATTACHMENT),
+      extractedText: pdf.text || undefined,
       images: pdf.images,
     };
   }
@@ -531,7 +531,7 @@ async function prepareSingleAttachment(input: {
     mimeType: meta.mimeType,
     size: meta.size,
     kind: meta.kind,
-    extractedText: extractedText ? shrinkText(extractedText, MAX_TEXT_PER_ATTACHMENT) : undefined,
+    extractedText: extractedText || undefined,
     images: [],
   };
 }
@@ -600,23 +600,65 @@ export async function prepareAttachmentsTolerant(input: {
   return prepared;
 }
 
+/**
+ * Resolve the total extracted-attachment text budget (in characters) for one
+ * model request. An explicit positive setting wins; 0/undefined means auto:
+ * 80% of the model's context window converted at ~4 chars per token.
+ */
+export function resolveAttachmentTextBudget(input: {
+  configuredMaxChars?: number | null;
+  modelContextLength?: number | null;
+}): number {
+  const configured = input.configuredMaxChars ?? 0;
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.floor(configured);
+  }
+  const contextTokens =
+    typeof input.modelContextLength === "number" &&
+    Number.isFinite(input.modelContextLength) &&
+    input.modelContextLength > 0
+      ? input.modelContextLength
+      : DEFAULT_MODEL_CONTEXT_TOKENS;
+  return Math.max(
+    1,
+    Math.floor(contextTokens * ATTACHMENT_CONTEXT_FRACTION * CHARS_PER_TOKEN),
+  );
+}
+
 function formatAttachmentSummary(attachments: PreparedAttachment[]): string {
   const names = attachments.map((file) => file.fileName).join(", ");
   return `Attached files: ${names}`;
 }
 
-function buildAttachmentTextContext(attachments: PreparedAttachment[]): string {
-  let budget = MAX_TOTAL_EXTRACTED_TEXT;
+function buildAttachmentTextContext(
+  attachments: PreparedAttachment[],
+  maxTotalChars: number,
+): string {
+  let budget = Math.max(1, Math.floor(maxTotalChars));
   const blocks: string[] = [];
 
   for (const attachment of attachments) {
-    if (!attachment.extractedText) continue;
-    if (budget <= 0) break;
+    const text = attachment.extractedText;
+    if (!text) continue;
 
-    const content = attachment.extractedText.slice(0, budget);
-    budget -= content.length;
+    if (budget <= 0) {
+      blocks.push(
+        `File ${attachment.fileName}\n...[omitted: attachment text budget exhausted]`,
+      );
+      continue;
+    }
 
-    blocks.push(`File ${attachment.fileName}\n${content}`);
+    if (text.length > budget) {
+      const shown = text.slice(0, budget);
+      budget = 0;
+      blocks.push(
+        `File ${attachment.fileName}\n${shown}\n...[truncated: showing ${shown.length.toLocaleString("en-US")} of ${text.length.toLocaleString("en-US")} characters to fit the attachment text budget]`,
+      );
+      continue;
+    }
+
+    budget -= text.length;
+    blocks.push(`File ${attachment.fileName}\n${text}`);
   }
 
   return blocks.join("\n\n");
@@ -626,13 +668,16 @@ export async function buildMultimodalUserContent(input: {
   prompt: string;
   attachments: PreparedAttachment[];
   compressed: boolean;
+  maxTotalTextChars?: number;
 }): Promise<string | Array<{ type: "text" | "image_url"; text?: string; image_url?: { url: string; detail?: "high" | "low" } }>> {
   if (input.attachments.length === 0) {
     return input.prompt;
   }
 
   const summary = formatAttachmentSummary(input.attachments);
-  const extractedText = buildAttachmentTextContext(input.attachments);
+  const maxTotalChars =
+    input.maxTotalTextChars ?? resolveAttachmentTextBudget({});
+  const extractedText = buildAttachmentTextContext(input.attachments, maxTotalChars);
 
   const textBlock = [
     input.prompt,
