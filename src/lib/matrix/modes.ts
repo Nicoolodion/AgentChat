@@ -213,6 +213,8 @@ async function runChatMode(input: InboundMessage, out: MatrixOutput): Promise<Ro
     // The configured Matrix owner is not necessarily an admin; admin-only
     // providers must not be reachable through the transport for a plain user.
     viewerIsAdmin: isAdminUsername(owner.username),
+    // One Matrix room is one conversation for provider session affinity.
+    providerSessionId: input.roomId,
   });
 
   await out.send(input.roomId, result.content || "(no response)");
@@ -332,6 +334,7 @@ async function runAgentMode(
   try {
     const completion = await runAgentExecution({
       sessionId: agentSessionId,
+      providerSessionId: chatId,
       userMessage: input.body,
       priorConversation,
       model: await matrixModel(),

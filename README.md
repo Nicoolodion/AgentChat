@@ -16,6 +16,9 @@ multi-step tasks.
 - Tool-capable agent with a Docker sandbox (Python/Node/.NET, Playwright)
 - **Live streaming timeline UI** — see reasoning, tool calls, tool output and
   the final answer in the exact order the agent produced them
+- **Response swipes** — rerolling creates a new variant instead of overwriting;
+  `‹ n/total ›` arrows switch between variants, and branching a past turn
+  hides (but never deletes) the later messages so they come back on swipe-back
 - **Page refresh resumes live sessions** — refresh while the agent is running
   and the UI re-attaches to the in-flight execution
 - Prisma ORM (SQLite by default, PostgreSQL-ready)

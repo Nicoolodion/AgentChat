@@ -154,6 +154,7 @@ export async function POST(
               ],
               reasoningEffort: undefined,
               viewerIsAdmin: isAdmin,
+              providerSessionId: chat.id,
             },
             {
               onTTFT: (ttftMs: number) => sendSseEvent(controller, "ttft", { ttftMs }),

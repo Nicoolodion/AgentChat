@@ -196,15 +196,39 @@ function StepDot({ step }: { step: TimelineStep }) {
   );
 }
 
-function StepBody({ step, isStreaming }: { step: TimelineStep; isStreaming: boolean }) {
-  if (step.kind === "reasoning") {
-    return <ReasoningStep text={step.text} />;
-  }
-  if (step.kind === "tool") {
-    return <ToolStep call={step.call} args={step.arguments} outputs={step.outputs} isStreaming={isStreaming} />;
-  }
-  return <TextStep text={step.text} isStreaming={isStreaming} />;
-}
+/**
+ * Memoized step body. `buildSteps` rebuilds the step array on every streamed
+ * token, but completed tool steps keep the same `call` object (and stable live
+ * outputs) while only the trailing text grows. Skipping those re-renders is the
+ * difference between a smooth stream and a frozen tab on long agent runs.
+ */
+const StepBody = memo(
+  function StepBody({ step, isStreaming }: { step: TimelineStep; isStreaming: boolean }) {
+    if (step.kind === "reasoning") {
+      return <ReasoningStep text={step.text} />;
+    }
+    if (step.kind === "tool") {
+      return <ToolStep call={step.call} args={step.arguments} outputs={step.outputs} isStreaming={isStreaming} />;
+    }
+    return <TextStep text={step.text} isStreaming={isStreaming} />;
+  },
+  (prev, next) => {
+    if (prev.isStreaming !== next.isStreaming) return false;
+    const a = prev.step;
+    const b = next.step;
+    if (a.kind !== b.kind || a.id !== b.id) return false;
+    if (a.kind === "reasoning" && b.kind === "reasoning") return a.text === b.text;
+    if (a.kind === "text" && b.kind === "text") return a.text === b.text;
+    if (a.kind === "tool" && b.kind === "tool") {
+      return (
+        a.call === b.call &&
+        a.arguments === b.arguments &&
+        sameOutputs(a.outputs, b.outputs)
+      );
+    }
+    return false;
+  },
+);
 
 /**
  * Renders markdown images without auto-loading remote URLs. A model-emitted
@@ -301,7 +325,11 @@ function ToolStep({
   outputs: ToolOutputEntry[];
   isStreaming: boolean;
 }) {
-  const [open, setOpen] = useState(call.status !== "success" || outputs.length > 0);
+  // Collapsed by default: long agent runs can contain hundreds of tool calls,
+  // each with up to 50k chars of output. Auto-opening them built an enormous
+  // DOM and froze the tab; the header still shows the call, status and timing,
+  // and the body renders on demand.
+  const [open, setOpen] = useState(false);
   const [showFull, setShowFull] = useState(false);
   const status = call.status;
   const label = toolCallLabel(call.toolName, args);
@@ -595,18 +623,28 @@ export function buildSteps(
   const hasReasoningSegments = message.reasoningSegments && message.reasoningSegments.length > 0;
   const hasContentSegments = message.contentSegments && message.contentSegments.length > 0;
 
+  // Group live outputs by tool call once instead of scanning the whole list
+  // per call — with hundreds of calls and output chunks the previous
+  // `.filter()` inside the loop was quadratic.
+  const liveOutputsByCall = new Map<string, ToolOutputEntry[]>();
+  for (const output of toolOutputs) {
+    const list = liveOutputsByCall.get(output.toolCallId);
+    if (list) list.push(output);
+    else liveOutputsByCall.set(output.toolCallId, [output]);
+  }
+
   // Resolve the args/output for a tool call. Prefer the values persisted on the
   // message (survive refresh / export); fall back to the live in-memory maps
   // passed in from useChatStream during streaming.
   const resolveCall = (call: ChatToolCall) => {
     const args = call.arguments ?? toolArguments?.[call.toolCallId];
-    const liveOutputs = toolOutputs.filter((o) => o.toolCallId === call.toolCallId);
+    const liveOutputs = liveOutputsByCall.get(call.toolCallId) ?? EMPTY_OUTPUTS;
     const outputs =
       liveOutputs.length > 0
         ? liveOutputs
         : call.output
           ? [{ toolCallId: call.toolCallId, output: call.output }]
-          : [];
+          : EMPTY_OUTPUTS;
     return { arguments: args, outputs };
   };
 

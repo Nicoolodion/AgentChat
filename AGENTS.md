@@ -50,6 +50,32 @@ keys). When changing container-related files, keep this in sync:
 Workflow: `.github/workflows/build-and-deploy.yml` (change detection -> build +
 push what changed -> POST to webhook on push to `master` or manual dispatch).
 
+## Message branching / swipes
+
+Messages are a **tree**, not a flat list. `Message.parentId` links each message
+to the turn it follows, and `Chat.activeLeafId` names the tip of the branch the
+user is viewing; the visible transcript is that leaf's ancestor chain.
+Messages sharing `(parentId, role)` are sibling variants:
+
+- **Reroll** (`POST /api/chats/:chatId/messages` with `rerollMessageId`) streams
+  a new assistant variant under the *same* parent user message. It never
+  overwrites/deletes the old answer, so nothing after it is lost — the branch's
+  follow-up messages are simply not on the active path.
+- **Edit** (`branchFromUserMessageId`) writes a new user sibling under the edited
+  message's parent and answers it. The old wording + answer stay reachable.
+- **Swipe** (`POST /api/chats/:chatId/messages/:messageId/swipe`) switches to a
+  sibling and sets `activeLeafId` to the sibling's newest descendant
+  (`deepestLeafId`), which is what makes a previous branch's later messages
+  reappear. The UI renders `‹ n/total ›` at the bottom of any message with
+  siblings.
+- Pure helpers live in `src/lib/chat-tree.ts` (`buildActivePath`,
+  `variantInfoByMessageId`, `findSibling`, `deepestLeafId`). `chat-store.ts`
+  decrypts only the active path and builds model context by walking the active
+  chain, not by decrypting every stored message.
+- The migration `20261219160000_message_branching` backfills a linear parent
+  chain for existing chats and points `activeLeafId` at their newest message, so
+  old chats behave exactly as before (single variant).
+
 ## Mobile Task Launcher / Email-reply (new)
 
 A "Task" is a headless `AgentSession` run launched from the mobile app, the
@@ -119,6 +145,12 @@ in the environment).
   `nanogpt` → `:online` web-search suffix + `?detailed=true` catalog;
   `neuralwatt` → energy metrics (`chunk.energy`), sentinel reasoning splitter,
   `metadata.pricing` catalog.
+- **Session affinity (`x-session-id`).** Every completion/title/vision request
+  carries `x-session-id: <conversation id>` (`src/lib/providers/session.ts`).
+  CommandCode's Provider API requires a session ID from 2026-12-23; the chat id
+  is reused for every turn/reroll/continuation in a conversation (agent runs
+  fall back to the AgentSession id, Matrix non-agent uses the room id). The
+  header is set per request, so the cached SDK clients are unaffected.
 - **`headers`** are sent with every request. The seeded `commandcode` provider
   enables **`x-cmd-zdr: 1` (zero data retention) by default**; when a model has
   no ZDR-capable upstream the provider answers 422 `cmd_zdr_no_providers` and

@@ -1,7 +1,21 @@
 import type { Chat, Message } from "@prisma/client";
 
 import { decryptString, encryptString } from "@/lib/crypto";
-import type { ChatDetail, ChatListItem, ChatMessage, ChatToolCall, MessageSegment } from "@/lib/chat-types";
+import {
+  decodeUserAttachmentsPayload,
+  type ChatDetail,
+  type ChatListItem,
+  type ChatMessage,
+  type ChatToolCall,
+  type MessageAttachmentRef,
+  type MessageSegment,
+} from "@/lib/chat-types";
+import {
+  buildActivePath,
+  collectSubtreeIds,
+  variantInfoByMessageId,
+  type VariantInfo,
+} from "@/lib/chat-tree";
 import { prisma } from "@/lib/prisma";
 import { deleteHostWorkspace } from "@/lib/agent/workspace";
 
@@ -50,7 +64,11 @@ export function normalizeSegments(raw: unknown): MessageSegment[] | undefined {
   return out.length ? out : undefined;
 }
 
-function decryptMessage(row: Message, userKey: Buffer): ChatMessage {
+function decryptMessage(
+  row: Message,
+  userKey: Buffer,
+  variant?: VariantInfo,
+): ChatMessage {
   const rawToolCalls = row.encryptedToolCalls
     ? decryptString(row.encryptedToolCalls, userKey)
     : undefined;
@@ -63,6 +81,8 @@ function decryptMessage(row: Message, userKey: Buffer): ChatMessage {
   return {
     id: row.id,
     role: row.role as ChatMessage["role"],
+    parentId: row.parentId ?? null,
+    ...(variant ? { variantIndex: variant.index, variantCount: variant.count } : {}),
     content: decryptString(row.encryptedContent, userKey),
     reasoning: row.encryptedReasoning
       ? decryptString(row.encryptedReasoning, userKey)
@@ -245,6 +265,12 @@ export async function getChatDetailForUser(
 
   if (!chat) return null;
 
+  // Only the active branch is part of the visible transcript. Sibling
+  // variants (rerolls/edits) stay in the DB, and each visible message carries
+  // its position/count so the UI can render the swipe arrows.
+  const activePath = buildActivePath(chat.messages, chat.activeLeafId);
+  const variants = variantInfoByMessageId(chat.messages);
+
   return {
     id: chat.id,
     title: decryptString(chat.encryptedTitle, userKey),
@@ -254,10 +280,10 @@ export async function getChatDetailForUser(
     customAgentId: chat.customAgentId ?? null,
     createdAt: chat.createdAt.toISOString(),
     updatedAt: chat.updatedAt.toISOString(),
-    messages: chat.messages
+    messages: activePath
       .map((msg) => {
         try {
-          return decryptMessage(msg, userKey);
+          return decryptMessage(msg, userKey, variants.get(msg.id));
         } catch {
           return null;
         }
@@ -306,6 +332,9 @@ export async function updateChatSettingsForUser(input: {
     include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } } },
   });
 
+  const activePath = buildActivePath(updated.messages, updated.activeLeafId);
+  const variants = variantInfoByMessageId(updated.messages);
+
   return {
     id: updated.id,
     title: decryptString(updated.encryptedTitle, input.userKey),
@@ -318,13 +347,14 @@ export async function updateChatSettingsForUser(input: {
     // Some legacy rows may not decrypt (e.g. a key migration in progress or a
     // pre-production row). Rather than failing the whole PATCH, return those
     // messages as empty placeholders so the chat remains usable.
-    messages: updated.messages.map((msg) => {
+    messages: activePath.map((msg) => {
       try {
-        return decryptMessage(msg, input.userKey);
+        return decryptMessage(msg, input.userKey, variants.get(msg.id));
       } catch {
         return {
           id: msg.id,
           role: msg.role as ChatMessage["role"],
+          parentId: msg.parentId ?? null,
           content: "",
           createdAt: msg.createdAt.toISOString(),
         } as ChatMessage;
@@ -368,6 +398,12 @@ const PRUNE_INTERVAL = 50;
 export async function appendMessageToChat(input: {
   chatId: string;
   role: "system" | "user" | "assistant" | "tool";
+  /**
+   * Explicit parent override for branched writes (reroll / edit). When omitted,
+   * the message is appended to the chat's current active leaf — the normal
+   * linear case.
+   */
+  parentId?: string | null;
   content: string;
   userKey: Buffer;
   reasoning?: string;
@@ -386,37 +422,61 @@ export async function appendMessageToChat(input: {
   ttftMs?: number;
   avgTokensPerSecond?: number;
 }): Promise<ChatMessage> {
-  const message = await prisma.message.create({
-    data: {
-      chatId: input.chatId,
-      role: input.role,
-      encryptedContent: encryptString(input.content, input.userKey),
-      encryptedReasoning: input.reasoning
-        ? encryptString(input.reasoning, input.userKey)
-        : null,
-      encryptedReasoningSegments: input.reasoningSegments?.length
-        ? encryptString(JSON.stringify(input.reasoningSegments), input.userKey)
-        : null,
-      encryptedContentSegments: input.contentSegments?.length
-        ? encryptString(JSON.stringify(input.contentSegments), input.userKey)
-        : null,
-      encryptedToolPayload: input.toolPayload
-        ? encryptString(input.toolPayload, input.userKey)
-        : null,
-      encryptedToolCalls: input.toolCalls?.length
-        ? encryptString(JSON.stringify(input.toolCalls), input.userKey)
-        : null,
-      usagePromptTokens: input.usagePromptTokens,
-      usageCompletionTokens: input.usageCompletionTokens,
-      usageTotalTokens: input.usageTotalTokens,
-      usageCachedTokens: input.usageCachedTokens,
-      energyJoules: input.energyJoules,
-      energyKwh: input.energyKwh,
-      energyDurationSeconds: input.energyDurationSeconds,
-      providerModel: input.providerModel,
-      ttftMs: input.ttftMs,
-      avgTokensPerSecond: input.avgTokensPerSecond,
-    },
+  const message = await prisma.$transaction(async (tx) => {
+    let parentId: string | null;
+    if (input.parentId !== undefined) {
+      parentId = input.parentId;
+    } else {
+      const chat = await tx.chat.findUnique({
+        where: { id: input.chatId },
+        select: { activeLeafId: true },
+      });
+      parentId = chat?.activeLeafId ?? null;
+    }
+
+    const created = await tx.message.create({
+      data: {
+        chatId: input.chatId,
+        parentId,
+        role: input.role,
+        encryptedContent: encryptString(input.content, input.userKey),
+        encryptedReasoning: input.reasoning
+          ? encryptString(input.reasoning, input.userKey)
+          : null,
+        encryptedReasoningSegments: input.reasoningSegments?.length
+          ? encryptString(JSON.stringify(input.reasoningSegments), input.userKey)
+          : null,
+        encryptedContentSegments: input.contentSegments?.length
+          ? encryptString(JSON.stringify(input.contentSegments), input.userKey)
+          : null,
+        encryptedToolPayload: input.toolPayload
+          ? encryptString(input.toolPayload, input.userKey)
+          : null,
+        encryptedToolCalls: input.toolCalls?.length
+          ? encryptString(JSON.stringify(input.toolCalls), input.userKey)
+          : null,
+        usagePromptTokens: input.usagePromptTokens,
+        usageCompletionTokens: input.usageCompletionTokens,
+        usageTotalTokens: input.usageTotalTokens,
+        usageCachedTokens: input.usageCachedTokens,
+        energyJoules: input.energyJoules,
+        energyKwh: input.energyKwh,
+        energyDurationSeconds: input.energyDurationSeconds,
+        providerModel: input.providerModel,
+        ttftMs: input.ttftMs,
+        avgTokensPerSecond: input.avgTokensPerSecond,
+      },
+    });
+
+    // The new message becomes the tip of the active branch. In a linear chat
+    // this is just the append; after a reroll/edit it re-points the chat at the
+    // freshly created variant.
+    await tx.chat.update({
+      where: { id: input.chatId },
+      data: { activeLeafId: created.id },
+    });
+
+    return created;
   });
 
   const chatMessageCount = await prisma.message.count({ where: { chatId: input.chatId } });
@@ -432,7 +492,17 @@ export async function appendMessageToChat(input: {
     });
   }
 
-  return decryptMessage(message, input.userKey);
+  // Attach swipe position/count so a freshly appended variant immediately
+  // renders "2/2" (and the previous sibling can be reached with the arrows).
+  let variant: VariantInfo | undefined;
+  if (input.role !== "system" && input.role !== "tool") {
+    const siblingCount = await prisma.message.count({
+      where: { chatId: input.chatId, role: input.role, parentId: message.parentId },
+    });
+    if (siblingCount > 1) variant = { index: siblingCount, count: siblingCount };
+  }
+
+  return decryptMessage(message, input.userKey, variant);
 }
 
 export async function getChatByIdForUser(userId: string, chatId: string): Promise<Chat | null> {
@@ -447,12 +517,34 @@ export async function getChatWithAgentSessionByIdForUser(userId: string, chatId:
 }
 
 export async function deleteMessageForUser(userId: string, chatId: string, messageId: string): Promise<boolean> {
-  const message = await prisma.message.findFirst({
-    where: { id: messageId, chatId, chat: { userId } },
+  const chat = await prisma.chat.findFirst({
+    where: { id: chatId, userId },
+    select: { activeLeafId: true },
   });
+  if (!chat) return false;
+
+  const rows = await prisma.message.findMany({
+    where: { chatId },
+    select: { id: true, parentId: true, role: true, createdAt: true },
+  });
+  const message = rows.find((r) => r.id === messageId);
   if (!message) return false;
 
-  await prisma.message.delete({ where: { id: messageId } });
+  // Deleting a message deletes the branch it heads, otherwise its children
+  // would be orphaned by a dangling parentId.
+  const subtree = collectSubtreeIds(rows, messageId);
+  const ids = [messageId, ...subtree];
+  const deletingActiveLeaf = Boolean(chat.activeLeafId && ids.includes(chat.activeLeafId));
+
+  await prisma.$transaction(async (tx) => {
+    await tx.message.deleteMany({ where: { id: { in: ids } } });
+    if (deletingActiveLeaf) {
+      await tx.chat.update({
+        where: { id: chatId },
+        data: { activeLeafId: message.parentId ?? null },
+      });
+    }
+  });
   return true;
 }
 
@@ -532,27 +624,122 @@ export async function appendTailSegmentToMessageForUser(input: {
   return decryptMessage(updated, input.userKey);
 }
 
+type ConversationMessage = { role: "system" | "user" | "assistant"; content: string };
+type MinimalMessageRow = { id: string; parentId: string | null; role: string; createdAt: Date };
+const CONVERSATION_ROLES = new Set(["system", "user", "assistant"]);
+const DEFAULT_CONTEXT_MESSAGES = 30;
+
+/**
+ * Load the cheap structural columns for a chat's whole message tree. Ciphertext
+ * is deliberately excluded so a long chat's context build does not decrypt
+ * hundreds of (possibly huge) tool outputs just to walk the ancestor chain.
+ */
+async function loadChatTree(userId: string, chatId: string): Promise<{
+  activeLeafId: string | null;
+  rows: MinimalMessageRow[];
+} | null> {
+  const chat = await prisma.chat.findFirst({
+    where: { id: chatId, userId },
+    select: { activeLeafId: true },
+  });
+  if (!chat) return null;
+
+  const rows = await prisma.message.findMany({
+    where: { chatId },
+    select: { id: true, parentId: true, role: true, createdAt: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  return { activeLeafId: chat.activeLeafId, rows };
+}
+
+/**
+ * Materialize (decrypt) only the selected path rows that will be sent to the
+ * model, preserving chronological order.
+ */
+async function materializeConversation(
+  path: MinimalMessageRow[],
+  userKey: Buffer,
+  maxMessages: number,
+): Promise<ConversationMessage[]> {
+  const selected = path
+    .filter((row) => CONVERSATION_ROLES.has(row.role))
+    .slice(-Math.max(1, maxMessages));
+  if (selected.length === 0) return [];
+
+  const full = await prisma.message.findMany({
+    where: { id: { in: selected.map((row) => row.id) } },
+    select: { id: true, role: true, encryptedContent: true },
+  });
+  const byId = new Map(full.map((row) => [row.id, row] as const));
+
+  const out: ConversationMessage[] = [];
+  for (const row of selected) {
+    const found = byId.get(row.id);
+    if (!found) continue;
+    out.push({
+      role: found.role as ConversationMessage["role"],
+      content: decryptString(found.encryptedContent, userKey),
+    });
+  }
+  return out;
+}
+
 export async function getConversationForModel(input: {
   userId: string;
   chatId: string;
   userKey: Buffer;
   maxMessages?: number;
-}): Promise<Array<{ role: "system" | "user" | "assistant"; content: string }>> {
-  // Fetch the NEWEST N rows (desc) then reverse to chronological order. Ordering
-  // ascending with `take` returned the OLDEST N, so a long chat lost all recent
-  // context. `id` is the tiebreaker so same-millisecond rows stay deterministic.
-  const rows = await prisma.message.findMany({
-    where: {
-      chatId: input.chatId,
-      chat: { userId: input.userId },
-      role: { in: ["system", "user", "assistant"] },
-    },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: input.maxMessages ?? 30,
-  });
+}): Promise<ConversationMessage[]> {
+  const tree = await loadChatTree(input.userId, input.chatId);
+  if (!tree) return [];
+  const path = buildActivePath(tree.rows, tree.activeLeafId);
+  return materializeConversation(path, input.userKey, input.maxMessages ?? DEFAULT_CONTEXT_MESSAGES);
+}
 
-  return rows.reverse().map((row) => ({
-    role: row.role as "system" | "user" | "assistant",
-    content: decryptString(row.encryptedContent, input.userKey),
-  }));
+/**
+ * Build model context from an explicit message (treated as the leaf) instead of
+ * the chat's active leaf. Used by reroll: the conversation must end at the user
+ * message whose assistant reply is being regenerated, NOT at the (possibly
+ * later) active branch tip.
+ *
+ * `includeLeaf: false` returns only the ancestors — the shape the agent
+ * orchestrator expects (it appends the user message itself).
+ */
+export async function getConversationForModelFromLeaf(input: {
+  userId: string;
+  chatId: string;
+  userKey: Buffer;
+  leafId: string;
+  includeLeaf?: boolean;
+  maxMessages?: number;
+}): Promise<ConversationMessage[]> {
+  const tree = await loadChatTree(input.userId, input.chatId);
+  if (!tree) return [];
+  const path = buildActivePath(tree.rows, input.leafId);
+  if (input.includeLeaf === false) path.pop();
+  return materializeConversation(path, input.userKey, input.maxMessages ?? DEFAULT_CONTEXT_MESSAGES);
+}
+
+/**
+ * Decrypt the attachment references stored on a user message. Used when a
+ * reroll re-runs the original turn and needs the same attachments in context.
+ */
+export async function getMessageAttachmentRefsForUser(input: {
+  userId: string;
+  chatId: string;
+  messageId: string;
+  userKey: Buffer;
+}): Promise<MessageAttachmentRef[]> {
+  const row = await prisma.message.findFirst({
+    where: { id: input.messageId, chatId: input.chatId, chat: { userId: input.userId } },
+    select: { encryptedToolPayload: true },
+  });
+  if (!row?.encryptedToolPayload) return [];
+  try {
+    return decodeUserAttachmentsPayload(
+      decryptString(row.encryptedToolPayload, input.userKey),
+    );
+  } catch {
+    return [];
+  }
 }

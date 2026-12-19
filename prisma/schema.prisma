@@ -54,6 +54,11 @@ model Chat {
   // When set, this chat runs under a user-defined Custom Agent (its model +
   // system instructions + default files apply). null = plain model mode.
   customAgentId     String?
+  // Message-branching: the id of the message at the tip of the branch the user
+  // is currently viewing. Messages form a tree via Message.parentId; the active
+  // transcript is the ancestor chain of this leaf. null = empty chat (or a
+  // legacy chat whose leaf is derived from the newest message).
+  activeLeafId      String?
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
   user              User            @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -67,6 +72,12 @@ model Chat {
 model Message {
   id                    String   @id @default(cuid())
   chatId                String
+  // Parent message in the conversation tree. Messages with the same parentId +
+  // role are sibling variants (swipes): rerolling an assistant response adds a
+  // new sibling instead of overwriting history; editing a user message adds a
+  // new user sibling. The rendered transcript is the ancestor chain of
+  // Chat.activeLeafId.
+  parentId              String?
   role                  String
   encryptedContent      String
   encryptedReasoning    String?
@@ -88,6 +99,7 @@ model Message {
   chat                  Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
 
   @@index([chatId, createdAt])
+  @@index([chatId, parentId])
 }
 
 model AgentSession {

@@ -11,6 +11,7 @@ import {
 import { resolveAuthContext } from "@/lib/auth";
 import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { decryptString } from "@/lib/crypto";
 import { log } from "@/lib/logger";
 import {
   type ChatToolCall,
@@ -21,6 +22,8 @@ import {
   appendMessageToChat,
   getChatByIdForUser,
   getConversationForModel,
+  getConversationForModelFromLeaf,
+  getMessageAttachmentRefsForUser,
   updateChatSettingsForUser,
 } from "@/lib/chat-store";
 import { getCustomAgentForUser } from "@/lib/custom-agents";
@@ -38,11 +41,23 @@ import { activeAgents, agentSignals, claimAgentSessionForRun, clearGracefulStop 
 import { endLiveRun } from "@/lib/agent/live-state";
 
 const schema = z.object({
-  content: z.string().min(1).max(20_000),
+  // Optional because a reroll re-runs the original user turn (its content is
+  // read from the stored parent message).
+  content: z.string().min(1).max(20_000).optional(),
   attachments: z.array(z.string().min(16).max(64)).max(40).optional(),
   agentEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "max"]).optional(),
   characterPath: z.string().max(400).optional(),
+  /**
+   * Swipe/reroll: regenerate this assistant message as a new sibling variant
+   * under its original parent user message. No new user message is created.
+   */
+  rerollMessageId: z.string().min(1).max(64).optional(),
+  /**
+   * Edit branch: create a NEW user sibling under this user message's parent
+   * (instead of deleting/overwriting the old branch) and answer it.
+   */
+  branchFromUserMessageId: z.string().min(1).max(64).optional(),
 });
 
 const encoder = new TextEncoder();
@@ -101,6 +116,7 @@ async function generateTitleWithTimeout(input: {
   assistantMessage: string;
   fallbackModel?: string;
   viewerIsAdmin?: boolean;
+  providerSessionId?: string;
 }): Promise<string | undefined> {
   return Promise.race([
     generateChatTitle(input).catch(() => undefined),
@@ -135,6 +151,84 @@ export async function POST(
     const chat = await getChatByIdForUser(auth.userId, chatId);
     if (!chat) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+    }
+
+    // ── Branching (reroll / edit) ───────────────────────────────────────────
+    // A reroll regenerates an assistant message as a sibling variant; the
+    // parent user message (and its attachments) is reused, so no new user row
+    // is written. An edit branch writes a new user sibling under the edited
+    // message's parent. Both keep the old branch intact — switching swipes
+    // brings its follow-up messages back.
+    let rerollParentId: string | null = null;
+    let isReroll = false;
+    let branchParentId: string | null | undefined;
+    let branchAttachmentIds: string[] | null = null;
+    if (parsed.data.rerollMessageId) {
+      const target = await prisma.message.findFirst({
+        where: { id: parsed.data.rerollMessageId, chatId, chat: { userId: auth.userId } },
+        select: { id: true, role: true, parentId: true },
+      });
+      if (!target) {
+        return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      }
+      if (target.role !== "assistant") {
+        return NextResponse.json({ error: "Only assistant messages can be rerolled." }, { status: 400 });
+      }
+      if (!target.parentId) {
+        return NextResponse.json({ error: "Message has no parent turn to reroll." }, { status: 400 });
+      }
+      const parent = await prisma.message.findFirst({
+        where: { id: target.parentId, chatId },
+        select: { id: true, role: true },
+      });
+      if (!parent || parent.role !== "user") {
+        return NextResponse.json({ error: "Message has no parent turn to reroll." }, { status: 400 });
+      }
+      rerollParentId = parent.id;
+      isReroll = true;
+    }
+    if (parsed.data.branchFromUserMessageId) {
+      const target = await prisma.message.findFirst({
+        where: { id: parsed.data.branchFromUserMessageId, chatId, chat: { userId: auth.userId } },
+        select: { id: true, role: true, parentId: true },
+      });
+      if (!target) {
+        return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      }
+      if (target.role !== "user") {
+        return NextResponse.json({ error: "Only user messages can be edited into a new branch." }, { status: 400 });
+      }
+      branchParentId = target.parentId ?? null;
+      // An edit re-uses the edited turn's attachments (the client does not
+      // re-upload them). New attachments on an edit are not supported.
+      branchAttachmentIds = (
+        await getMessageAttachmentRefsForUser({
+          userId: auth.userId,
+          chatId: chat.id,
+          messageId: target.id,
+          userKey: auth.userKey,
+        })
+      ).map((a) => a.id);
+    }
+
+    // Resolve the text sent to the model. A reroll reuses the original user
+    // turn verbatim (minus the persisted "Attached files" summary, which is
+    // re-derived from the attachment refs below).
+    let messageContent = parsed.data.content?.trim() ?? "";
+    if (isReroll && rerollParentId) {
+      const parent = await prisma.message.findUnique({
+        where: { id: rerollParentId },
+        select: { encryptedContent: true },
+      });
+      if (!parent) {
+        return NextResponse.json({ error: "Message has no parent turn to reroll." }, { status: 400 });
+      }
+      messageContent = decryptString(parent.encryptedContent, auth.userKey)
+        .replace(/\n\nAttached files:[\s\S]*$/, "")
+        .trimEnd();
+    }
+    if (!messageContent) {
+      return NextResponse.json({ error: "Message content is required." }, { status: 400 });
     }
 
     // ── Mode Locking ────────────────────────────────────────────────────────
@@ -219,11 +313,23 @@ export async function POST(
       if (!isModelAllowedForViewer(normalizeDefaultModel(effectiveModel), isAdmin)) {
         return NextResponse.json({ error: "This model is not available to your account." }, { status: 403 });
       }
+      // A reroll reuses the original turn's attachments; the client does not
+      // re-upload anything.
+      const rerollAttachmentIds = isReroll && rerollParentId
+        ? (await getMessageAttachmentRefsForUser({
+            userId: auth.userId,
+            chatId: chat.id,
+            messageId: rerollParentId,
+            userKey: auth.userKey,
+          })).map((a) => a.id)
+        : [];
       // Stage the custom agent's default files into the workspace + include in
       // the message's attachments so the orchestrator copies them into upload/.
       const mergedAttachments = [
         ...defaultAttachmentIds,
-        ...(parsed.data.attachments ?? []),
+        ...(isReroll
+          ? rerollAttachmentIds
+          : branchAttachmentIds ?? parsed.data.attachments ?? []),
       ];
       return handleAgentMessage({
         request,
@@ -231,22 +337,42 @@ export async function POST(
         viewerIsAdmin: isAdmin,
         chat: { ...chat, model: effectiveModel },
         chatId,
-        content: parsed.data.content,
+        content: messageContent,
         attachments: mergedAttachments,
         reasoningEffort: parsed.data.reasoningEffort,
         customAgentSystemPrompt,
         characterMode,
         characterPath: parsed.data.characterPath,
+        isReroll,
+        rerollParentId: rerollParentId ?? undefined,
+        branchParentId,
       });
     }
 
     let preparedAttachments = [];
     try {
-      preparedAttachments = await prepareAttachmentsForModel({
-        userId: auth.userId,
-        userKey: auth.userKey,
-        attachmentIds: parsed.data.attachments ?? [],
-      });
+      const attachmentIds = isReroll && rerollParentId
+        ? (await getMessageAttachmentRefsForUser({
+            userId: auth.userId,
+            chatId: chat.id,
+            messageId: rerollParentId,
+            userKey: auth.userKey,
+          })).map((a) => a.id)
+        : branchAttachmentIds ?? parsed.data.attachments ?? [];
+      // Rerolls / edits are tolerant: an attachment uploaded >30 days ago may
+      // have expired, and that must not prevent regenerating the answer.
+      const tolerant = isReroll || branchAttachmentIds !== null;
+      preparedAttachments = tolerant
+        ? await prepareAttachmentsTolerant({
+            userId: auth.userId,
+            userKey: auth.userKey,
+            attachmentIds,
+          })
+        : await prepareAttachmentsForModel({
+            userId: auth.userId,
+            userKey: auth.userKey,
+            attachmentIds,
+          });
     } catch (error) {
       if (error instanceof AttachmentError) {
         return NextResponse.json({ error: error.message }, { status: error.statusCode });
@@ -292,7 +418,7 @@ export async function POST(
     }
 
     const persistedUserContent = appendAttachmentSummaryToMessage(
-      parsed.data.content,
+      messageContent,
       preparedAttachments,
     );
     const attachmentRefs: MessageAttachmentRef[] = preparedAttachments.map((attachment) => ({
@@ -303,20 +429,33 @@ export async function POST(
       kind: attachment.kind,
     }));
 
-    const userMessage = await appendMessageToChat({
-      chatId: chat.id,
-      role: "user",
-      content: persistedUserContent,
-      toolPayload: attachmentRefs.length ? encodeUserAttachmentsPayload(attachmentRefs) : undefined,
-      userKey: auth.userKey,
-    });
+    // A reroll has no new user turn — the stored parent message is reused.
+    const userMessage = isReroll
+      ? undefined
+      : await appendMessageToChat({
+          chatId: chat.id,
+          role: "user",
+          parentId: branchParentId,
+          content: persistedUserContent,
+          toolPayload: attachmentRefs.length ? encodeUserAttachmentsPayload(attachmentRefs) : undefined,
+          userKey: auth.userKey,
+        });
 
-    const priorConversation = await getConversationForModel({
-      userId: auth.userId,
-      chatId: chat.id,
-      userKey: auth.userKey,
-      maxMessages: 30,
-    });
+    const priorConversation = isReroll && rerollParentId
+      ? await getConversationForModelFromLeaf({
+          userId: auth.userId,
+          chatId: chat.id,
+          userKey: auth.userKey,
+          leafId: rerollParentId,
+          includeLeaf: true,
+          maxMessages: 30,
+        })
+      : await getConversationForModel({
+          userId: auth.userId,
+          chatId: chat.id,
+          userKey: auth.userKey,
+          maxMessages: 30,
+        });
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -335,9 +474,10 @@ export async function POST(
                 ...priorConversation,
               ],
               attachments: preparedAttachments,
-              latestUserPrompt: parsed.data.content,
+              latestUserPrompt: messageContent,
               reasoningEffort: parsed.data.reasoningEffort,
               viewerIsAdmin: isAdmin,
+              providerSessionId: chat.id,
             },
             {
               onTTFT: (ttftMs: number) => sendSseEvent(controller, "ttft", { ttftMs }),
@@ -374,6 +514,9 @@ export async function POST(
           assistantMessage = await appendMessageToChat({
             chatId: chat.id,
             role: "assistant",
+            // Rerolls attach the new variant to the SAME parent user message,
+            // creating a sibling instead of replacing history.
+            parentId: isReroll ? rerollParentId : undefined,
             content: completion.content,
             reasoning: completion.reasoning,
             userKey: auth.userKey,
@@ -399,7 +542,7 @@ export async function POST(
         // first exchange has a single user turn). Never overwrite a chat the
         // user already renamed.
         const userTurns = priorConversation.filter((m) => m.role === "user").length;
-        const shouldSetTitle = userTurns <= 1;
+        const shouldSetTitle = !isReroll && userTurns <= 1;
 
         // Send `done` before title generation so the stream finishes promptly.
         // The title arrives as a separate `title` event (and is persisted) —
@@ -428,10 +571,11 @@ export async function POST(
 
         if (shouldSetTitle) {
           const generatedTitle = await generateTitleWithTimeout({
-            userMessage: parsed.data.content,
+            userMessage: messageContent,
             assistantMessage: completion.content,
             fallbackModel: effectiveModel,
             viewerIsAdmin: isAdmin,
+            providerSessionId: chat.id,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({
@@ -482,8 +626,24 @@ async function handleAgentMessage(input: {
   characterMode?: boolean;
   /** Preferred card path from the client (workspace-relative output/*.json). */
   characterPath?: string;
+  /** Reroll: regenerate the assistant reply under an existing user message. */
+  isReroll?: boolean;
+  rerollParentId?: string;
+  /** Edit branch: parent to attach the new user sibling under. */
+  branchParentId?: string | null;
 }) {
-  const { auth, chat, chatId, content, attachments, reasoningEffort, customAgentSystemPrompt } = input;
+  const {
+    auth,
+    chat,
+    chatId,
+    content,
+    attachments,
+    reasoningEffort,
+    customAgentSystemPrompt,
+    isReroll = false,
+    rerollParentId,
+    branchParentId,
+  } = input;
 
   if (agentLaunchLock.has(chatId)) {
     return NextResponse.json({ error: "Agent is already running for this chat." }, { status: 409 });
@@ -588,29 +748,56 @@ async function handleAgentMessage(input: {
     // and the orchestrator would append it again (duplication the model saw as a
     // repeated user turn).
     let priorConversation: Awaited<ReturnType<typeof getConversationForModel>>;
-    let userMessage: Awaited<ReturnType<typeof appendMessageToChat>>;
+    let userMessage: Awaited<ReturnType<typeof appendMessageToChat>> | undefined;
     let isFirstExchange: boolean;
     try {
-      priorConversation = await getConversationForModel({
-        userId: auth.userId,
-        chatId: chat.id,
-        userKey: auth.userKey,
-        maxMessages: 30,
-      });
-      // Fetched before the new user message is persisted, so an empty user
-      // history means this is the first exchange and the chat needs a title.
-      isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
+      if (isReroll && rerollParentId) {
+        // Reroll: the original user turn is reused. The orchestrator appends
+        // `content` itself, so history must be the ancestors EXCLUDING it.
+        priorConversation = await getConversationForModelFromLeaf({
+          userId: auth.userId,
+          chatId: chat.id,
+          userKey: auth.userKey,
+          leafId: rerollParentId,
+          includeLeaf: false,
+          maxMessages: 30,
+        });
+        isFirstExchange = false;
+      } else {
+        priorConversation =
+          branchParentId === undefined
+            ? await getConversationForModel({
+                userId: auth.userId,
+                chatId: chat.id,
+                userKey: auth.userKey,
+                maxMessages: 30,
+              })
+            : branchParentId
+              ? await getConversationForModelFromLeaf({
+                  userId: auth.userId,
+                  chatId: chat.id,
+                  userKey: auth.userKey,
+                  leafId: branchParentId,
+                  includeLeaf: true,
+                  maxMessages: 30,
+                })
+              : [];
+        // Fetched before the new user message is persisted, so an empty user
+        // history means this is the first exchange and the chat needs a title.
+        isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
 
-      // Persist user message (with attachment refs so the UI can render them)
-      userMessage = await appendMessageToChat({
-        chatId: chat.id,
-        role: "user",
-        content,
-        toolPayload: attachmentRefs.length
-          ? encodeUserAttachmentsPayload(attachmentRefs)
-          : undefined,
-        userKey: auth.userKey,
-      });
+        // Persist user message (with attachment refs so the UI can render them)
+        userMessage = await appendMessageToChat({
+          chatId: chat.id,
+          role: "user",
+          parentId: branchParentId,
+          content,
+          toolPayload: attachmentRefs.length
+            ? encodeUserAttachmentsPayload(attachmentRefs)
+            : undefined,
+          userKey: auth.userKey,
+        });
+      }
     } catch (setupErr) {
       // Never leave the session claimed (thinking) with no orchestrator.
       console.error("[Agent Setup Error]", setupErr);
@@ -724,6 +911,7 @@ async function handleAgentMessage(input: {
         const modelContextLength = await resolveModelContextLength(chat.model).catch(() => undefined);
         completionResult = await runAgentExecution({
           sessionId,
+          providerSessionId: chat.id,
           userMessage: content,
           priorConversation,
           model: chat.model,
@@ -748,6 +936,7 @@ async function handleAgentMessage(input: {
           assistantMessage = await appendMessageToChat({
             chatId: chat.id,
             role: "assistant",
+            parentId: isReroll ? rerollParentId : undefined,
             content: completionResult.content,
             reasoning: completionResult.reasoning,
             reasoningSegments: completionResult.reasoningSegments,
@@ -819,6 +1008,7 @@ async function handleAgentMessage(input: {
             assistantMessage: completionResult.content,
             fallbackModel: chat.model,
             viewerIsAdmin: input.viewerIsAdmin,
+            providerSessionId: chat.id,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({
@@ -889,6 +1079,7 @@ async function handleAgentMessage(input: {
             assistantMessage: completionResult?.content ?? "",
             fallbackModel: chat.model,
             viewerIsAdmin: input.viewerIsAdmin,
+            providerSessionId: chat.id,
           });
           if (generatedTitle && !isPlaceholderChatTitle(generatedTitle)) {
             await updateChatSettingsForUser({

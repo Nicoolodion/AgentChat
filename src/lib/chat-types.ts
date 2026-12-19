@@ -46,6 +46,15 @@ export type ChatToolCall = {
 export type ChatMessage = {
   id: string;
   role: "system" | "user" | "assistant" | "tool";
+  /** Parent message in the conversation tree (null = conversation root). */
+  parentId?: string | null;
+  /**
+   * 1-based position among sibling variants (rerolls / edits) and the total
+   * number of siblings. Omitted when there is only one variant, so the UI can
+   * simply check `variantCount > 1`.
+   */
+  variantIndex?: number;
+  variantCount?: number;
   content: string;
   reasoning?: string;
   reasoningSegments?: MessageSegment[];

@@ -27,6 +27,7 @@ import {
   resolveReasoningEffort,
   resolveWireFormatForModel,
 } from "@/lib/providers";
+import { providerSessionHeaders } from "@/lib/providers/session";
 import { prisma } from "@/lib/prisma";
 import { consumeGracefulStop } from "./runner-store";
 import {
@@ -1064,6 +1065,12 @@ export async function runAgentExecution(input: {
    *  the interactive web chat routes opt in, so headless mobile/email/Matrix
    *  runs can never block forever on a question. */
   allowUserQuestions?: boolean;
+  /**
+   * Conversation id sent to the provider as `x-session-id` (CommandCode
+   * requires session affinity). Callers pass the chat id; when omitted the
+   * agent session id is used, which is also stable per conversation.
+   */
+  providerSessionId?: string;
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -1086,6 +1093,10 @@ export async function runAgentExecution(input: {
   runDurationMs?: number;
 }> {
   const { sessionId, userMessage, priorConversation, model: inputModel, sendEvent, signal, reasoningEffort, modelContextLength } = input;
+  // Provider session affinity: reuse one id for every request in this
+  // conversation. The chat id is preferred; the agent session id is a stable
+  // fallback (one AgentSession per chat).
+  const sessionHeaders = providerSessionHeaders(input.providerSessionId ?? sessionId);
   // Per-run opt-in for the Matrix transport tools. Default false: only the
   // Matrix agent/persona pipeline turns it on, so no ordinary agent session can
   // see the shared Matrix rooms/history or the scheduled-task store.
@@ -1496,7 +1507,7 @@ export async function runAgentExecution(input: {
           return (await client.chat.completions.create(
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             createOptions as any,
-            { signal },
+            { signal, ...(sessionHeaders ? { headers: sessionHeaders } : {}) },
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
           )) as any;
         } catch (error) {
@@ -1508,7 +1519,7 @@ export async function runAgentExecution(input: {
           return (await client.chat.completions.create(
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             createOptions as any,
-            { signal },
+            { signal, ...(sessionHeaders ? { headers: sessionHeaders } : {}) },
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
           )) as any;
         }
@@ -1858,7 +1869,7 @@ export async function runAgentExecution(input: {
           const execResult = await executeSandboxTool(sessionId, toolName, toolArgs, model, {
             sendEvent,
             toolCallId,
-          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath, input.viewerIsAdmin, allowUserQuestions);
+          }, signal, matrixToolsEnabled, characterToolsEnabled, characterPath, input.viewerIsAdmin, allowUserQuestions, input.providerSessionId ?? sessionId);
           result = { ok: execResult.ok, result: execResult.result, error: execResult.error };
           output = execResult.stdout ?? "";
           streamed = !!execResult.streamed;
@@ -2397,7 +2408,10 @@ async function executeSandboxTool(
   viewerIsAdmin?: boolean,
   /** Interactive run: ask_user may block on a real answer. */
   allowUserQuestions = false,
+  /** Conversation id for provider session affinity (vision/synthesis calls). */
+  providerSessionId?: string,
 ): Promise<{ ok: boolean; result?: unknown; error?: string; stdout?: string; streamed?: boolean }> {
+  const sessionHeaders = providerSessionHeaders(providerSessionId ?? sessionId);
   // Defense in depth: character schemas are only advertised to Character runs,
   // but never execute a character_* tool for a run that did not opt in.
   if (toolName.startsWith("character_") && !characterToolsEnabled) {
@@ -3894,7 +3908,7 @@ print(json.dumps(out))
               // effort when the model supports it leaves room for the answer
               // and cuts latency.
               ...(caps?.supportsReasoningEffort ? { reasoning_effort: "low" as const } : {}),
-            }),
+            }, sessionHeaders ? { headers: sessionHeaders } : undefined),
           { wireFormat }).then(({ result }) => result);
         } catch (err) {
           // Some models advertise a lower output ceiling than 16k. Do not lose
@@ -4245,7 +4259,7 @@ print(json.dumps(out))
                   { role: "user", content: synthesisPrompt },
                 ],
                 max_tokens: 16_384,
-              }),
+              }, sessionHeaders ? { headers: sessionHeaders } : undefined),
             { wireFormat }).then(({ result }) => result);
             const content = response.choices[0]?.message?.content ?? "";
             if (content.trim().length > 0) {
@@ -4479,7 +4493,7 @@ print(json.dumps(out))
                     ] },
                   ],
                   max_tokens: 16_384,
-                }),
+                }, sessionHeaders ? { headers: sessionHeaders } : undefined),
               { wireFormat }).then(({ result }) => result);
               const content = response.choices[0]?.message?.content ?? "";
               const st = classifyImageResponse(content);
@@ -4531,7 +4545,7 @@ print(json.dumps(out))
                   { role: "user", content: prompt },
                 ],
                 max_tokens: 16_384,
-              }),
+              }, sessionHeaders ? { headers: sessionHeaders } : undefined),
             { wireFormat }).then(({ result }) => result);
             const content = response.choices[0]?.message?.content ?? "";
             const st = classifyImageResponse(content);

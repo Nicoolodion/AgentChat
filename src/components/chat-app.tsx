@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
@@ -30,6 +30,7 @@ import {
   UnfoldVertical,
   X,
   ChevronRight,
+  ChevronLeft,
   ChevronDown,
   Zap,
   Activity,
@@ -144,6 +145,11 @@ const AGENT_SIDEBAR_MAX_WIDTH = 560;
 const AGENT_SIDEBAR_DEFAULT_WIDTH = 360;
 
 // Reasoning-effort selector options ("none" = let the provider decide).
+// Stable identities for completed bubbles (no live tool state). Passing the
+// same empty values every render keeps React.memo's shallow comparison happy.
+const EMPTY_TOOL_OUTPUTS: { toolCallId: string; output: string; timestamp?: number }[] = [];
+const EMPTY_TOOL_ARGUMENTS: Record<string, Record<string, unknown>> = {};
+
 const REASONING_EFFORT_OPTIONS: { value: "none" | ReasoningEffort; label: string }[] = [
   { value: "none", label: "Auto" },
   { value: "low", label: "low" },
@@ -363,16 +369,65 @@ const REMARK_PLUGINS_USER: Pluggable[] = [remarkGfm, remarkBreaks, remarkMath];
 // bad formula in model output can never break the whole message render.
 const REHYPE_PLUGINS_MATH: Pluggable[] = [[rehypeKatex, { throwOnError: false, errorColor: "#fb7185" }]];
 
-function UserBubble({
+/**
+ * Swipe controls for sibling variants (rerolls / edited messages): "‹ 2/3 ›".
+ * Both arrows and the counter live at the bottom of the message, mirroring the
+ * familiar ChatGPT/Claude interaction.
+ */
+function VariantSwitcher({
+  index,
+  count,
+  disabled,
+  onSwipe,
+}: {
+  index?: number;
+  count?: number;
+  disabled?: boolean;
+  onSwipe?: (direction: -1 | 1) => void;
+}) {
+  if (!count || count < 2) return null;
+  const current = index ?? count;
+  return (
+    <div className="flex items-center gap-0.5 font-mono text-[10px] text-slate-500">
+      <button
+        type="button"
+        onClick={() => onSwipe?.(-1)}
+        disabled={disabled || current <= 1}
+        aria-label="Previous response"
+        title="Previous variant"
+        className="p-0.5 transition hover:text-white disabled:cursor-default disabled:opacity-30 disabled:hover:text-slate-500"
+      >
+        <ChevronLeft className="h-3.5 w-3.5" />
+      </button>
+      <span className="min-w-[34px] text-center tabular-nums" aria-live="polite">
+        {current}/{count}
+      </span>
+      <button
+        type="button"
+        onClick={() => onSwipe?.(1)}
+        disabled={disabled || current >= count}
+        aria-label="Next response"
+        title="Next variant"
+        className="p-0.5 transition hover:text-white disabled:cursor-default disabled:opacity-30 disabled:hover:text-slate-500"
+      >
+        <ChevronRight className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+}
+
+const UserBubble = memo(function UserBubble({
   message,
   onAttachmentPreview,
   prettyDate,
   onEdit,
+  onSwipe,
 }: {
   message: ChatMessage;
   onAttachmentPreview: (a: MessageAttachmentRef) => void;
   prettyDate: (iso: string) => string;
-  onEdit: () => void;
+  onEdit: (messageId: string) => void;
+  onSwipe: (messageId: string, direction: -1 | 1) => void;
 }) {
   const attachments = decodeUserAttachmentsPayload(message.toolPayload);
   const displayContent =
@@ -393,7 +448,7 @@ function UserBubble({
         />
         <button
           type="button"
-          onClick={onEdit}
+          onClick={() => onEdit(message.id)}
           className="px-1 py-0.5 text-[10px] text-slate-500 transition hover:bg-surface-soft hover:text-white"
         >
           Edit
@@ -463,9 +518,18 @@ function UserBubble({
           </ReactMarkdown>
         </div>
       )}
+      {message.variantCount && message.variantCount > 1 ? (
+        <div className="mt-1 flex justify-end">
+          <VariantSwitcher
+            index={message.variantIndex}
+            count={message.variantCount}
+            onSwipe={(direction) => onSwipe(message.id, direction)}
+          />
+        </div>
+      ) : null}
     </div>
   );
-}
+});
 
 // ── Sidebar chat preview (compact markdown) ──────────────────────────────────
 
@@ -521,7 +585,7 @@ function ChatPreview({ text }: { text: string }) {
 
 // ── Assistant message bubble with timeline ───────────────────────────────────
 
-function AssistantBubble({
+const AssistantBubble = memo(function AssistantBubble({
   message,
   toolOutputs,
   toolArguments,
@@ -529,6 +593,7 @@ function AssistantBubble({
   isNewest,
   onReroll,
   onContinue,
+  onSwipe,
   activeModelContextLength,
 }: {
   message: ChatMessage;
@@ -536,8 +601,9 @@ function AssistantBubble({
   toolArguments: Record<string, Record<string, unknown>>;
   prettyDate: (iso: string) => string;
   isNewest: boolean;
-  onReroll?: () => void;
-  onContinue?: () => void;
+  onReroll: (messageId: string) => void;
+  onContinue: (messageId: string) => void;
+  onSwipe: (messageId: string, direction: -1 | 1) => void;
   activeModelContextLength?: number;
 }) {
   const isStreaming = !!message._isStreaming;
@@ -628,35 +694,40 @@ function AssistantBubble({
         );
       })()}
 
-      {!isStreaming && (onReroll || (message._truncated && onContinue)) && (
-        <div className="mt-2 flex items-center justify-end gap-1.5">
-          {message._truncated && onContinue && (
+      {!isStreaming && (
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <VariantSwitcher
+            index={message.variantIndex}
+            count={message.variantCount}
+            onSwipe={(direction) => onSwipe(message.id, direction)}
+          />
+          <div className="flex items-center justify-end gap-1.5">
+            {message._truncated && (
+              <button
+                type="button"
+                onClick={() => onContinue(message.id)}
+                className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-dim/25 px-2 py-1 font-mono text-[10px] text-accent transition hover:bg-accent-dim/40 hover:text-accent"
+                title="Continue generating (output was truncated)"
+              >
+                <RefreshCw className="mt-px h-3 w-3" />
+                Continue
+              </button>
+            )}
             <button
               type="button"
-              onClick={onContinue}
-              className="inline-flex items-center gap-1.5 border border-accent/40 bg-accent-dim/25 px-2 py-1 font-mono text-[10px] text-accent transition hover:bg-accent-dim/40 hover:text-accent"
-              title="Continue generating (output was truncated)"
-            >
-              <RefreshCw className="mt-px h-3 w-3" />
-              Continue
-            </button>
-          )}
-          {onReroll && (
-            <button
-              type="button"
-              onClick={onReroll}
+              onClick={() => onReroll(message.id)}
               className="inline-flex items-center gap-1.5 border border-line bg-surface-soft px-2 py-1 font-mono text-[10px] text-slate-400 transition hover:border-line-strong hover:text-white"
-              title="Regenerate response"
+              title="Regenerate response (creates a new swipe)"
             >
               <RefreshCw className="mt-px h-3 w-3" />
               Reroll
             </button>
-          )}
+          </div>
         </div>
       )}
     </div>
   );
-}
+});
 
 // ── Main app shell ───────────────────────────────────────────────────────────
 
@@ -818,6 +889,9 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const [loadingMoreChats, setLoadingMoreChats] = useState(false);
   const [activeChat, setActiveChat] = useState<ChatDetail | null>(null);
   const [messageInput, setMessageInput] = useState("");
+  // Editing a user message does not delete the old branch: the next send
+  // creates a new user sibling under the edited message's parent.
+  const [editingUserMessageId, setEditingUserMessageId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<UploadedAttachment[]>([]);
   const [uploadingAttachments, setUploadingAttachments] = useState(false);
@@ -1259,6 +1333,31 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     },
   });
 
+  // Stable callbacks for the memoized message bubbles. Rebinding through a ref
+  // keeps the closures fresh without changing prop identity, so completed
+  // bubbles do not re-render on every streamed token in a long chat.
+  const chatActionRef = useRef<{
+    reroll: (messageId: string) => void;
+    edit: (messageId: string) => void;
+    continue: (messageId: string) => void;
+    swipe: (messageId: string, direction: -1 | 1) => void;
+  } | null>(null);
+  useEffect(() => {
+    chatActionRef.current = {
+      reroll: (messageId) => void reroll(messageId),
+      edit: (messageId) => handleEditMessage(messageId),
+      continue: (messageId) => void continueMessage(messageId),
+      swipe: (messageId, direction) => void swipeMessage(messageId, direction),
+    };
+  });
+  const stableReroll = useCallback((messageId: string) => chatActionRef.current?.reroll(messageId), []);
+  const stableEdit = useCallback((messageId: string) => chatActionRef.current?.edit(messageId), []);
+  const stableContinue = useCallback((messageId: string) => chatActionRef.current?.continue(messageId), []);
+  const stableSwipe = useCallback(
+    (messageId: string, direction: -1 | 1) => chatActionRef.current?.swipe(messageId, direction),
+    [],
+  );
+
   // Swap a freshly-created chat into the active slot. Called from the first
   // SSE event of the first message (and as a post-send fallback). Marking the
   // id as synced first keeps useChatStream's chat-switch effect from wiping the
@@ -1509,12 +1608,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       ? `${last.content?.length ?? 0}|${last.reasoning?.length ?? 0}|${last.toolCalls?.length ?? 0}|${last.contentSegments?.length ?? 0}|${last.reasoningSegments?.length ?? 0}`
       : "";
     let toolOutLen = 0;
-    let toolOutChars = 0;
+    let lastOutChars = 0;
     for (const list of Object.values(stream.toolOutputs)) {
       toolOutLen += list.length;
-      for (const o of list) toolOutChars += o.output?.length ?? 0;
+      const lastOutput = list[list.length - 1];
+      if (lastOutput) lastOutChars += lastOutput.output?.length ?? 0;
     }
-    return `${stream.messages.length}|${toolOutLen}|${toolOutChars}|${lastSig}`;
+    return `${stream.messages.length}|${toolOutLen}|${lastOutChars}|${lastSig}`;
   }, [stream.messages, stream.toolOutputs]);
 
   useEffect(() => {
@@ -2084,10 +2184,13 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
       return;
     }
 
+    const branchFrom = editingUserMessageId;
+    setEditingUserMessageId(null);
     await stream.send({
       text,
       attachments: atts,
       reasoningEffort: effort,
+      branchFromUserMessageId: branchFrom ?? undefined,
       characterPath: isCharacterMode
         ? characterSheet.selectedPath ?? undefined
         : undefined,
@@ -2097,64 +2200,52 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // Continue a truncated assistant message. Streams the model's continuation
   // against the existing conversation and appends to the same persisted
   // message, so the full response stays coherent across both modes.
-  async function continueLatest(index: number) {
+  async function continueMessage(messageId: string) {
     if (!activeChat || stream.sending) return;
-    const target = stream.messages[index];
+    if (agent.isAgentMode && (agent.isExecuting || agent.stopping)) return;
+    const target = stream.messages.find((m) => m.id === messageId);
     if (!target || target.role !== "assistant") return;
     if (activeChat.id === NEW_CHAT_ID) return;
     agent.clearStopping();
     await stream.continueGeneration({
-      messageId: target.id,
+      messageId,
       characterPath: isCharacterMode
         ? characterSheet.selectedPath ?? undefined
         : undefined,
     });
   }
 
-  async function reroll(index: number) {
+  /**
+   * Reroll = "swipe right": create a NEW sibling assistant variant under the
+   * same user turn. The old answer and everything after it stay in the DB, so
+   * the left arrow can bring them back.
+   */
+  async function reroll(messageId: string) {
     if (!activeChat || stream.sending) return;
-    const target = stream.messages[index];
+    if (agent.isAgentMode && (agent.isExecuting || agent.stopping)) return;
+    const target = stream.messages.find((m) => m.id === messageId);
     if (!target || target.role !== "assistant") return;
+    if (activeChat.id === NEW_CHAT_ID) return;
     agent.clearStopping();
-    let userIdx = -1;
-    for (let i = index - 1; i >= 0; i--) {
-      if (stream.messages[i]!.role === "user") {
-        userIdx = i;
-        break;
-      }
-    }
-    if (userIdx === -1) return;
-    const userMsg = stream.messages[userIdx]!;
-    const userAtts = decodeUserAttachmentsPayload(userMsg.toolPayload);
-
-    // Remove BOTH the assistant message AND its preceding user message from local
-    // state and the server. stream.send() below appends a fresh optimistic user
-    // message (and the server persists a fresh one), so keeping the old user
-    // message here would show the user's text twice.
-    const newMsgs = stream.messages.filter((_, i) => i !== index && i !== userIdx);
-    stream.reset(newMsgs);
-    try {
-      await apiFetch(`/api/chats/${activeChat.id}/messages/${target.id}`, { method: "DELETE" });
-      await apiFetch(`/api/chats/${activeChat.id}/messages/${userMsg.id}`, { method: "DELETE" });
-    } catch {
-      // ignore
-    }
+    // The server reads the original user turn (and its attachments) from the
+    // message tree; no composer content is needed here.
     await stream.send({
-      text: userMsg.content.replace(/\n\nAttached files:[\s\S]*$/, "").trimEnd(),
+      text: "",
+      attachments: [],
       reasoningEffort: reasoningEffort === "none" ? undefined : reasoningEffort,
-      attachments: userAtts.map((a) => ({
-        id: a.id,
-        fileName: a.fileName,
-        mimeType: a.mimeType,
-        size: a.size,
-        kind: a.kind,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      })),
+      rerollTargetId: messageId,
       characterPath: isCharacterMode
         ? characterSheet.selectedPath ?? undefined
         : undefined,
     });
+    await reloadChats().catch(() => undefined);
+  }
+
+  /** Switch to the previous/next sibling variant. */
+  async function swipeMessage(messageId: string, direction: -1 | 1) {
+    if (!activeChat || stream.sending) return;
+    if (agent.isAgentMode && (agent.isExecuting || agent.stopping)) return;
+    await stream.swipe({ messageId, direction });
   }
 
   async function logout() {
@@ -2218,44 +2309,30 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
     URL.revokeObjectURL(url);
   }
 
-  // Tool outputs (flat list for timeline)
-  async function handleEditMessage(msg: ChatMessage) {
+  // Start editing a user message. The old branch (this message + everything
+  // after it) is NOT deleted — sending creates a new user sibling instead, so
+  // the previous wording/answer stays reachable via the swipe arrows.
+  function handleEditMessage(messageId: string) {
     if (!activeChat || stream.sending) return;
-    const idx = stream.messages.findIndex((m) => m.id === msg.id);
-    if (idx === -1) return;
-
-    // The assistant reply that directly follows the user message (if any)
-    const following = stream.messages.slice(idx + 1);
-    const assistantReply = following.find((m) => m.role === "assistant");
-    const assistantEndIdx = assistantReply
-      ? idx + 1 + following.indexOf(assistantReply)
-      : -1;
-
-    // Everything from the edited user message up to (and including) its assistant
-    // reply is removed so re-sending produces a clean exchange.
-    const removeEnd = assistantEndIdx === -1 ? idx : assistantEndIdx;
-    const toRemove = stream.messages.slice(idx, removeEnd + 1);
-    const removeIds = new Set(toRemove.map((m) => m.id));
-
-    stream.reset(stream.messages.filter((m) => !removeIds.has(m.id)));
-
-    // Populate the composer with the original text so the user can tweak it.
+    if (agent.isAgentMode && (agent.isExecuting || agent.stopping)) return;
+    const msg = stream.messages.find((m) => m.id === messageId);
+    if (!msg || msg.role !== "user") return;
+    setEditingUserMessageId(messageId);
+    setPendingAttachments([]);
     setMessageInput(msg.content.replace(/\n\nAttached files:[\s\S]*$/, "").trimEnd());
-
-    // Best-effort delete the persisted messages on the server. Optimistic temp
-    // ids (e.g. right after sending) can't be resolved here; the done-event
-    // sync replaces those with real ids so deletion works on later edits.
-    for (const m of toRemove) {
-      if (m.id.startsWith("user-temp-") || m.id.startsWith("temp-")) continue;
-      try {
-        await apiFetch(`/api/chats/${activeChat.id}/messages/${m.id}`, { method: "DELETE" });
-      } catch {
-        // ignore — local state is already correct
-      }
-    }
-
     setTimeout(() => document.querySelector<HTMLTextAreaElement>("textarea")?.focus(), 0);
   }
+
+  function cancelEditingMessage() {
+    setEditingUserMessageId(null);
+    setMessageInput("");
+  }
+
+  // Switching chats cancels any pending edit.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- clear per-chat composer state on switch
+    setEditingUserMessageId(null);
+  }, [activeChat?.id]);
 
   const flatToolOutputs = useMemo(
     () => Object.values(stream.toolOutputs).flat(),
@@ -2987,33 +3064,35 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   </p>
                 </div>
               )}
-              {stream.messages.map((m, i) =>
-                m.role === "user" ? (
+              {stream.messages.map((m, i) => {
+                const isNewest = i === stream.messages.length - 1;
+                return m.role === "user" ? (
                   <UserBubble
                     key={m.id}
                     message={m}
                     onAttachmentPreview={setPreviewAttachment}
                     prettyDate={prettyDate}
-                    onEdit={() => handleEditMessage(m)}
+                    onEdit={stableEdit}
+                    onSwipe={stableSwipe}
                   />
                 ) : m.role === "assistant" ? (
                   <AssistantBubble
                     key={m.id}
                     message={m}
-                    toolOutputs={flatToolOutputs}
-                    toolArguments={stream.toolArguments}
+                    // Only the newest message can receive live stream updates;
+                    // passing stable empty maps to every completed bubble lets
+                    // their memo bail out regardless of the stream's churn.
+                    toolOutputs={isNewest ? flatToolOutputs : EMPTY_TOOL_OUTPUTS}
+                    toolArguments={isNewest ? stream.toolArguments : EMPTY_TOOL_ARGUMENTS}
                     prettyDate={prettyDate}
-                    isNewest={i === stream.messages.length - 1}
-                    onReroll={!m._isStreaming ? () => void reroll(i) : undefined}
-                    onContinue={
-                      !m._isStreaming && m._truncated && activeChat && activeChat.id !== NEW_CHAT_ID
-                        ? () => void continueLatest(i)
-                        : undefined
-                    }
+                    isNewest={isNewest}
+                    onReroll={stableReroll}
+                    onContinue={stableContinue}
+                    onSwipe={stableSwipe}
                     activeModelContextLength={activeModelInfo?.contextLength}
                   />
-                ) : null,
-              )}
+                ) : null;
+              })}
               <div ref={bottomRef} />
             </div>
             {showScrollBtn && !gripHovered && !isResizingComposer && (
@@ -3041,6 +3120,19 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                   if (pending) void agent.answerQuestion(pending.questionId, answers);
                 }}
               />
+            )}
+
+            {editingUserMessageId && (
+              <div className="mb-2 flex items-center justify-between gap-2 border border-accent/30 bg-accent-dim/20 px-2.5 py-1.5 font-mono text-[10px] text-accent">
+                <span>Editing message · sending creates a new branch (old branch stays available via arrows)</span>
+                <button
+                  type="button"
+                  onClick={cancelEditingMessage}
+                  className="inline-flex items-center gap-1 border border-accent/40 px-1.5 py-0.5 text-accent transition hover:bg-accent-dim/40"
+                >
+                  <X className="h-3 w-3" /> Cancel
+                </button>
+              </div>
             )}
 
             {/* Composer — resizable via the drag handle on its top edge; with
@@ -3292,20 +3384,22 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
             {stream.error && (
               <div className="mt-2 flex flex-wrap items-center gap-2 border border-danger/40 bg-danger/10 px-3 py-2">
                 <span className="min-w-0 flex-1 font-mono text-xs text-danger">{stream.error}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    agent.clearStopping();
-                    stream.retry({
-                      characterPath: isCharacterMode
-                        ? characterSheet.selectedPath ?? undefined
-                        : undefined,
-                    });
-                  }}
-                  className="shrink-0 border border-danger/40 bg-danger/10 px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-danger transition hover:bg-danger/20"
-                >
-                  Retry
-                </button>
+                {stream.errorCanRetry && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      agent.clearStopping();
+                      stream.retry({
+                        characterPath: isCharacterMode
+                          ? characterSheet.selectedPath ?? undefined
+                          : undefined,
+                      });
+                    }}
+                    className="shrink-0 border border-danger/40 bg-danger/10 px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-danger transition hover:bg-danger/20"
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -397,6 +397,7 @@ function requestHeaders(
   provider: ResolvedProvider,
   omitHeaders: string[] = [],
   stream = false,
+  extraHeaders?: Record<string, string>,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -407,6 +408,10 @@ function requestHeaders(
   };
   for (const [key, value] of Object.entries(provider.config.headers ?? {})) {
     if (omitHeaders.includes(key)) continue;
+    headers[key] = value;
+  }
+  // Per-request headers (e.g. x-session-id) win over static provider headers.
+  for (const [key, value] of Object.entries(extraHeaders ?? {})) {
     headers[key] = value;
   }
   return headers;
@@ -736,14 +741,14 @@ function mapResponse(
 async function createAnthropicCompletion(
   provider: ResolvedProvider,
   options: Record<string, unknown>,
-  requestOptions?: { signal?: AbortSignal },
+  requestOptions?: { signal?: AbortSignal; headers?: Record<string, string> },
   omitHeaders?: string[],
 ) {
   const model = typeof options.model === "string" ? options.model : "";
   const payload = toAnthropicRequest(options, model);
   const response = await fetch(messagesUrl(provider), {
     method: "POST",
-    headers: requestHeaders(provider, omitHeaders),
+    headers: requestHeaders(provider, omitHeaders, false, requestOptions?.headers),
     body: JSON.stringify(payload),
     cache: "no-store",
     signal: requestOptions?.signal,
@@ -757,7 +762,7 @@ async function createAnthropicCompletion(
 async function createAnthropicStream(
   provider: ResolvedProvider,
   options: Record<string, unknown>,
-  requestOptions?: { signal?: AbortSignal },
+  requestOptions?: { signal?: AbortSignal; headers?: Record<string, string> },
   omitHeaders?: string[],
 ) {
   const model = typeof options.model === "string" ? options.model : "";
@@ -766,7 +771,7 @@ async function createAnthropicStream(
   // what the ZDR fallback and stream_options retry paths expect.
   const response = await fetch(messagesUrl(provider), {
     method: "POST",
-    headers: requestHeaders(provider, omitHeaders, true),
+    headers: requestHeaders(provider, omitHeaders, true, requestOptions?.headers),
     body: JSON.stringify(payload),
     cache: "no-store",
     signal: requestOptions?.signal,
@@ -789,7 +794,7 @@ export function createAnthropicCompatClient(
       completions: {
         create: (
           options: Record<string, unknown>,
-          requestOptions?: { signal?: AbortSignal },
+          requestOptions?: { signal?: AbortSignal; headers?: Record<string, string> },
         ) => {
           const optsRecord = options as Record<string, unknown>;
           if (optsRecord.stream) {

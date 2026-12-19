@@ -27,7 +27,11 @@ import type {
   ReasoningEffort,
   UploadedAttachment,
 } from "@/lib/chat-types";
-import { decodeUserAttachmentsPayload, encodeUserAttachmentsPayload } from "@/lib/chat-types";
+import {
+  NEW_CHAT_ID,
+  decodeUserAttachmentsPayload,
+  encodeUserAttachmentsPayload,
+} from "@/lib/chat-types";
 
 export type ToolOutputEntry = {
   toolCallId: string;
@@ -62,6 +66,8 @@ export type UseChatStream = {
   toolArguments: Record<string, Record<string, unknown>>;
   sending: boolean;
   error: string | null;
+  /** False when the error came from a reroll/edit (Retry would resend a turn). */
+  errorCanRetry: boolean;
   send: (input: {
     text: string;
     attachments: UploadedAttachment[];
@@ -79,6 +85,16 @@ export type UseChatStream = {
      * first) so the agent edits the card the user is looking at.
      */
     characterPath?: string;
+    /**
+     * Swipe/reroll: regenerate this assistant message as a new sibling variant
+     * under its existing parent user turn. No user message is sent/created.
+     */
+    rerollTargetId?: string;
+    /**
+     * Edit branch: send `text` as a NEW user sibling under this user message's
+     * parent, preserving the old branch instead of deleting it.
+     */
+    branchFromUserMessageId?: string;
   }) => Promise<void>;
   cancel: () => void;
   /** Session id of the in-flight (or just-finished) agent run, if known. */
@@ -86,6 +102,11 @@ export type UseChatStream = {
   restore: (sessionIdOverride?: string) => void;
   /** Retry the last failed exchange by re-sending the most recent user message. */
   retry: (input?: { characterPath?: string }) => void;
+  /**
+   * Switch to the previous/next sibling variant of a message (swipe). The
+   * server re-points the active leaf and returns the restored transcript.
+   */
+  swipe: (input: { messageId: string; direction: -1 | 1 }) => Promise<boolean>;
   applyAssistantMessage: (msg: ChatMessage) => void;
   reset: (newMessages: ChatMessage[]) => void;
   /**
@@ -110,6 +131,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
   const [toolArguments, setToolArguments] = useState<Record<string, Record<string, unknown>>>({});
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCanRetry, setErrorCanRetry] = useState(true);
   const sendAbortRef = useRef<AbortController | null>(null);
   const restoreAbortRef = useRef<AbortController | null>(null);
   // `sending` as a ref so `send`'s guard doesn't list it in the useCallback dep
@@ -217,6 +239,48 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     setToolArguments({});
   }, []);
 
+  /**
+   * Switch to a sibling variant. The server re-points Chat.activeLeafId at
+   * that variant's newest descendant and returns the restored transcript, so
+   * follow-up messages that were hidden by branching reappear exactly as they
+   * were.
+   */
+  const swipe = useCallback(
+    async ({ messageId, direction }: { messageId: string; direction: -1 | 1 }): Promise<boolean> => {
+      if (sendingRef.current) return false;
+      const targetChatId = currentChatIdRef.current;
+      if (!targetChatId || targetChatId === NEW_CHAT_ID) return false;
+      try {
+        const res = await fetch(`/api/chats/${targetChatId}/messages/${messageId}/swipe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
+          body: JSON.stringify({ direction }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          chat?: ChatDetail;
+          error?: string;
+        };
+        if (!res.ok) {
+          // Boundaries are disabled in the UI; a 400 here is a no-op, not a
+          // send failure worth surfacing with a "Retry" prompt.
+          if (res.status !== 400) console.error("Swipe failed", json.error);
+          return false;
+        }
+        if (json.chat?.messages) {
+          setMessages(json.chat.messages);
+          setToolOutputs({});
+          setToolArguments({});
+        }
+        if (onChatsRefresh) void onChatsRefresh();
+        return true;
+      } catch (err) {
+        console.error("Swipe failed", err);
+        return false;
+      }
+    },
+    [onChatsRefresh],
+  );
+
   // Retry the last failed exchange: re-send the most recent user message and
   // drop the trailing failed/stub assistant message so the retry starts from
   // the user turn. No-op when there is nothing to retry or a send is running.
@@ -279,7 +343,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
 
   // ── Send a new message ────────────────────────────────────────────────────
   const send = useCallback(
-    async ({ text, attachments, reasoningEffort, chatIdOverride, characterPath }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string; characterPath?: string }) => {
+    async ({ text, attachments, reasoningEffort, chatIdOverride, characterPath, rerollTargetId, branchFromUserMessageId }: { text: string; attachments: UploadedAttachment[]; reasoningEffort?: ReasoningEffort; chatIdOverride?: string; characterPath?: string; rerollTargetId?: string; branchFromUserMessageId?: string }) => {
       if (sendingRef.current) return;
       // Claim the guard synchronously, before any await. `setSending(true)` only
       // updates `sendingRef` after React commits, so without this a second
@@ -290,6 +354,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
       const atts = [...attachments];
 
       setError(null);
+      setErrorCanRetry(true);
       setSending(true);
       setToolOutputs({});
       setToolArguments({});
@@ -323,8 +388,50 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         createdAt: new Date().toISOString(),
         _isStreaming: true,
       };
-      setMessages((m) => [...m, userMsg, tempAsst]);
 
+      // Branch-aware optimistic layout. A reroll truncates the visible
+      // transcript back to its parent user turn and appends only a new
+      // assistant placeholder — everything after it is hidden (but remains in
+      // the DB, so swiping back restores it). An edit branch keeps everything
+      // up to the edited message's parent, then appends the new user turn.
+      const branched = Boolean(rerollTargetId || branchFromUserMessageId);
+      const priorMessages = messagesRef.current.slice();
+      let baseMessages = priorMessages;
+      if (rerollTargetId) {
+        const targetIdx = priorMessages.findIndex((m) => m.id === rerollTargetId);
+        let parentIdx = -1;
+        for (let i = targetIdx - 1; i >= 0; i--) {
+          if (priorMessages[i]!.role === "user") {
+            parentIdx = i;
+            break;
+          }
+        }
+        if (targetIdx === -1 || parentIdx === -1) {
+          sendingRef.current = false;
+          setSending(false);
+          return;
+        }
+        baseMessages = priorMessages.slice(0, parentIdx + 1);
+      } else if (branchFromUserMessageId) {
+        const targetIdx = priorMessages.findIndex((m) => m.id === branchFromUserMessageId);
+        if (targetIdx === -1) {
+          sendingRef.current = false;
+          setSending(false);
+          return;
+        }
+        baseMessages = priorMessages.slice(0, targetIdx);
+      }
+
+      setMessages([
+        ...baseMessages,
+        ...(rerollTargetId ? [] : [userMsg]),
+        tempAsst,
+      ]);
+
+      // Whether the server sent a terminal `done`. A clean close without one
+      // means the run failed before completing (the server sends `error` then
+      // closes on failure), which matters for branch sends.
+      let sawDone = false;
       let totalTokens = 0;
       let streamStart = Date.now();
       let liveTps: number | undefined;
@@ -376,11 +483,34 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         });
       };
 
-      const appendOutput = (entry: ToolOutputEntry) => {
+      // Tool output arrives in many small chunks. Committing each chunk to
+      // React state re-rendered the timeline hundreds of times per tool, which
+      // is a major source of lag on long agent runs. Buffer chunks and flush
+      // them at most once per ~60 ms (plus immediately on tool_done / done).
+      let outputBuffer: ToolOutputEntry[] = [];
+      let outputFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushToolOutputs = () => {
+        if (outputFlushTimer) {
+          clearTimeout(outputFlushTimer);
+          outputFlushTimer = null;
+        }
+        if (outputBuffer.length === 0) return;
+        const batch = outputBuffer;
+        outputBuffer = [];
         setToolOutputs((prev) => {
-          const list = prev[entry.toolCallId] ?? [];
-          return { ...prev, [entry.toolCallId]: [...list, entry] };
+          const next = { ...prev };
+          for (const entry of batch) {
+            const list = next[entry.toolCallId] ?? [];
+            next[entry.toolCallId] = [...list, entry];
+          }
+          return next;
         });
+      };
+      const appendOutput = (entry: ToolOutputEntry) => {
+        outputBuffer.push(entry);
+        if (!outputFlushTimer) {
+          outputFlushTimer = setTimeout(flushToolOutputs, 60);
+        }
       };
 
       try {
@@ -388,11 +518,15 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Requested-With": "ChatInterface" },
           body: JSON.stringify({
-            content,
-            attachments: atts.map((a) => a.id),
+            // Rerolls reuse the stored user turn; the server reads its content.
+            ...(rerollTargetId ? {} : { content }),
+            // Attachments are reused from the parent turn on a reroll.
+            attachments: rerollTargetId ? [] : atts.map((a) => a.id),
             agentEnabled,
             reasoningEffort,
             characterPath: characterPath || undefined,
+            ...(rerollTargetId ? { rerollMessageId: rerollTargetId } : {}),
+            ...(branchFromUserMessageId ? { branchFromUserMessageId } : {}),
           }),
           signal: controller.signal,
         });
@@ -464,6 +598,7 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             return;
           }
           if (event === "tool_done") {
+            flushToolOutputs();
             applyContent((m) => applyToolEventToMessage(m, "tool_done", data) ?? m);
             return;
           }
@@ -486,12 +621,15 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             return;
           }
           if (event === "done") {
+            sawDone = true;
+            flushToolOutputs();
             pushReasoningSegment();
             pushContentSegment();
             // A terminal `done` ends the flow — clear any error banner so a
             // user-initiated stop ("Stopped by user") or a recovered blip
             // doesn't leave a stale Retry prompt after completion.
             setError(null);
+            setErrorCanRetry(true);
             // Release the composer immediately. The server may keep this SSE
             // connection open briefly to deliver the optional `title` event;
             // the user should not see a Stop button / streaming state while
@@ -517,7 +655,10 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
                   copy[userIdx]?.role === "user" &&
                   copy[userIdx]!.id.startsWith("user-temp-")
                 ) {
-                  copy[userIdx] = { ...copy[userIdx]!, id: usr.id };
+                  // Adopt the persisted row wholesale so swipe metadata
+                  // (variantIndex/variantCount) and attachment refs land on the
+                  // bubble immediately, not only after a reload.
+                  copy[userIdx] = { ...copy[userIdx]!, ...usr };
                 }
                 return copy;
               });
@@ -552,9 +693,30 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
             return;
           }
         });
+
+        // The stream closed without a terminal `done`: clear any stuck
+        // streaming indicator, and restore the original branch for a reroll/
+        // edit (the failure path already left the partial placeholder).
+        if (!sawDone) {
+          flushToolOutputs();
+          if (branched) {
+            setMessages(priorMessages);
+            setErrorCanRetry(false);
+          } else {
+            // Drop the empty assistant placeholder but keep the (persisted)
+            // user turn so the transcript still shows what was asked.
+            setMessages((current) =>
+              current
+                .filter((m) => !m.id.startsWith("temp-"))
+                .map((m) => (m._isStreaming ? { ...m, _isStreaming: false } : m)),
+            );
+          }
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") {
-          // User cancelled
+          // User cancelled. A reroll/edit truncates the visible transcript
+          // optimistically, so put the original branch back.
+          if (branched) setMessages(priorMessages);
           return;
         }
         // Network error mid-stream: the server-side agent keeps running
@@ -575,11 +737,19 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
         // event arrived) — there's nothing to re-attach to. Show the error
         // and clean up the optimistic messages.
         setError(err instanceof Error ? err.message : "Stream failed");
-        setMessages((current) =>
-          current.filter((m) => !m.id.startsWith("temp-") && !m.id.startsWith("user-temp-")),
-        );
-        // Restore the composer so the user can retry without retyping.
-        onSendError?.(content, atts);
+        // Reroll/edit errors restore the original branch; "Retry" (which
+        // resends the last user turn) would create a duplicate, so hide it.
+        setErrorCanRetry(!branched);
+        if (branched) {
+          setMessages(priorMessages);
+        } else {
+          setMessages((current) =>
+            current.filter((m) => !m.id.startsWith("temp-") && !m.id.startsWith("user-temp-")),
+          );
+        }
+        // Restore the composer so the user can retry without retyping. A
+        // reroll/edit has no typed content to restore.
+        if (!branched) onSendError?.(content, atts);
       } finally {
         // Only release shared state when this send still owns the controller.
         // After cancel() nulls it (and a possible follow-up send installs a new
@@ -1073,11 +1243,13 @@ export function useChatStream(options: UseChatStreamOptions): UseChatStream {
     toolArguments,
     sending,
     error,
+    errorCanRetry,
     send,
     cancel,
     getActiveSessionId,
     restore,
     retry,
+    swipe,
     applyAssistantMessage,
     reset,
     adoptChatId,

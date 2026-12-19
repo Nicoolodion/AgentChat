@@ -161,6 +161,7 @@ export async function runTask(taskId: string): Promise<void> {
 
     const completion = await runAgentExecution({
       sessionId: session.id,
+      providerSessionId: session.chatId,
       userMessage: prompt,
       priorConversation,
       model: task.model ?? getAppSettings().models.default,
@@ -207,6 +208,7 @@ export async function runTask(taskId: string): Promise<void> {
         assistantMessage: completion.content,
         model: effectiveTaskTitleModel(),
         fallbackModel: task.model ?? getAppSettings().models.default,
+        providerSessionId: session.chatId,
         viewerIsAdmin: isAdminUsername(task.user?.username),
       })
         .then((title) =>

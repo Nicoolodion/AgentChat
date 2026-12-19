@@ -93,6 +93,7 @@ export async function runPersonaMessage(
   try {
     const completion = await runAgentExecution({
       sessionId: persona.agentSessionId,
+      providerSessionId: persona.chatId,
       userMessage: message,
       priorConversation,
       model,

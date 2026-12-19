@@ -30,6 +30,7 @@ import {
   resolveProviderForModel,
   normalizeDefaultModel,
 } from "./registry";
+import { providerSessionHeaders } from "./session";
 import type { ResolvedProvider, WireFormat } from "./types";
 
 /**
@@ -259,6 +260,8 @@ export async function runModelCompletion(input: {
   latestUserPrompt?: string;
   reasoningEffort?: ReasoningEffort;
   viewerIsAdmin?: boolean;
+  /** Conversation id sent to the provider as `x-session-id`. */
+  providerSessionId?: string;
 }): Promise<CompletionResult> {
   const result = await streamCompletionWithCallbacks(input, {
     onTTFT() {},
@@ -285,6 +288,11 @@ export async function streamCompletionWithCallbacks(
     reasoningEffort?: ReasoningEffort;
     /** Viewer role for admin-only provider enforcement. Defaults to admin (system callers). */
     viewerIsAdmin?: boolean;
+    /**
+     * Conversation id sent to providers that require session affinity
+     * (CommandCode: `x-session-id`). Reuse the chat id for every turn.
+     */
+    providerSessionId?: string;
   },
   callbacks: StreamCallbacks,
 ): Promise<StreamCompletionResult> {
@@ -306,6 +314,8 @@ export async function streamCompletionWithCallbacks(
   const startTime = Date.now();
   const model = route.apiModelId;
   const wireFormat = await resolveWireFormatForModel(resolvedModel);
+  // Stable per-conversation id (CommandCode requires it from 2026-12-23).
+  const sessionHeaders = providerSessionHeaders(input.providerSessionId);
   const attachments = input.attachments ?? [];
   let maxAttachmentTextChars: number | undefined;
   if (attachments.length > 0) {
@@ -422,16 +432,26 @@ export async function streamCompletionWithCallbacks(
       route.provider,
       async (client) => {
         try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          return (await client.chat.completions.create(createOptions as any)) as any;
+          return (await client.chat.completions.create(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            createOptions as any,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (sessionHeaders ? { headers: sessionHeaders } : undefined) as any,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          )) as any;
         } catch (error) {
           if (!isStreamOptionsUnsupportedError(error)) throw error;
           console.warn(
             `[Providers] ${route.provider.config.displayName}: stream_options unsupported — retrying without usage reporting.`,
           );
           delete createOptions.stream_options;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          return (await client.chat.completions.create(createOptions as any)) as any;
+          return (await client.chat.completions.create(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            createOptions as any,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (sessionHeaders ? { headers: sessionHeaders } : undefined) as any,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          )) as any;
         }
       },
       { wireFormat },
@@ -547,6 +567,7 @@ export async function generateChatTitle({
   model,
   fallbackModel,
   viewerIsAdmin,
+  providerSessionId,
 }: {
   userMessage: string;
   assistantMessage: string;
@@ -563,9 +584,12 @@ export async function generateChatTitle({
    * provider is skipped (the user's text must not be sent there).
    */
   viewerIsAdmin?: boolean;
+  /** Chat/conversation id sent to providers as `x-session-id`. */
+  providerSessionId?: string;
 }): Promise<string> {
   await reloadProviders();
   await reloadAppSettings();
+  const sessionHeaders = providerSessionHeaders(providerSessionId);
 
   const candidates: string[] = [];
   for (const candidate of [model || getAppSettings().models.title, fallbackModel]) {
@@ -599,7 +623,10 @@ export async function generateChatTitle({
                 max_tokens: 60,
                 temperature: 0.3,
               },
-              { signal: AbortSignal.timeout(15_000) },
+              {
+                signal: AbortSignal.timeout(15_000),
+                ...(sessionHeaders ? { headers: sessionHeaders } : {}),
+              },
             ),
           { wireFormat },
         );

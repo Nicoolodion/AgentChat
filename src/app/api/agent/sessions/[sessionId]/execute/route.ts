@@ -242,6 +242,7 @@ export async function POST(
         try {
           completionResult = await runAgentExecution({
             sessionId,
+            providerSessionId: chat.id,
             userMessage: message,
             priorConversation,
             model: chat.model,
