@@ -1,10 +1,10 @@
 [workspace]
-members = ["core", "bench-cli"]
+members = ["core", "bench-cli", "live-cli"]
 resolver = "2"
 
 [package]
 name = "agentchat-desktop"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "AgentChat native desktop app (Tauri)"
 license = "MIT"

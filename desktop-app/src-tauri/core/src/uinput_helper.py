@@ -48,6 +48,18 @@ try:
 except Exception as exc:  # pragma: no cover - depends on host packages
     fail_startup("python3-evdev missing: %s" % exc)
 
+
+class FastUInput(UInput):
+    """UInput without the 2s device-node lookup.
+
+    python-evdev's constructor polls /dev/input for the new node, which times
+    out after 2s per device when the user cannot read /dev/input (KWin still
+    receives the device via logind). We never use `self.device`, so skip it.
+    """
+
+    def _find_device(self, fd):
+        return None
+
 xdpy = None
 keysyms_available = False
 try:
@@ -346,7 +358,7 @@ SHIFT_CODE = canonical_shift_code()
 
 def make_devices():
     ai = AbsInfo(0, 0, 65535, 0, 0, 0)
-    pointer = UInput(
+    pointer = FastUInput(
         {
             e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
             e.EV_ABS: [(e.ABS_X, ai), (e.ABS_Y, ai)],
@@ -355,13 +367,13 @@ def make_devices():
         vendor=0x1234,
         product=0x5678,
     )
-    keyboard = UInput(
+    keyboard = FastUInput(
         {e.EV_KEY: list(range(1, e.KEY_MAX + 1))},
         name="AgentChat Keyboard",
         vendor=0x1234,
         product=0x5679,
     )
-    wheel = UInput(
+    wheel = FastUInput(
         {
             e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL],
             e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
@@ -527,17 +539,24 @@ def type_text(keyboard, delay_ms, text):
         if not keycode:
             raise ValueError("cannot map character U+%04X" % ord(ch))
         items.append((keycode, needs_shift))
-    delay = max(float(delay_ms) / 1000.0, 0.004)
+    # Give the focused widget a moment after the preceding action and hold each
+    # key long enough for Chromium/Vivaldi to register it (the first character
+    # was being dropped when typing started immediately).
+    time.sleep(0.04)
+    delay = max(float(delay_ms) / 1000.0, 0.005)
     for keycode, needs_shift in items:
         if needs_shift:
             key_event(keyboard, SHIFT_CODE, True)
+            time.sleep(0.008)
         key_event(keyboard, keycode, True)
-        time.sleep(0.006)
+        time.sleep(0.010)
         key_event(keyboard, keycode, False)
         if needs_shift:
+            time.sleep(0.006)
             key_event(keyboard, SHIFT_CODE, False)
         if delay > 0:
             time.sleep(delay)
+    time.sleep(0.03)
     keyboard.syn()
 
 
@@ -586,7 +605,7 @@ def handle(line):
         if mod_codes:
             time.sleep(0.03)
         write_abs(pointer, x, y)
-        time.sleep(0.06)
+        time.sleep(0.08)
         for i in range(count):
             pointer.write(e.EV_KEY, btn, 1)
             pointer.syn()
@@ -689,7 +708,7 @@ def main():
     except Exception as exc:
         fail_startup("uinput setup failed: %s" % exc)
     # Give KWin/libinput time to discover the fresh virtual devices.
-    time.sleep(0.45)
+    time.sleep(0.35)
     print("READY", flush=True)
     try:
         for line in sys.stdin:

@@ -805,6 +805,25 @@ fn canonical_keys(keys: &str) -> Result<String, String> {
             }
             tokens.push(canonical_key_token(raw));
         }
+        // Models commonly write shortcuts as `CTRL+T` or `Control_L+A`.
+        // A bare uppercase letter in a chord means the key, not Shift+key,
+        // unless Shift is explicitly listed. Without this, Ctrl+A became
+        // Ctrl+Shift+A (e.g. Vivaldi's tab search) and Ctrl+T became
+        // Ctrl+Shift+T (reopen closed tab).
+        let explicit_shift = tokens
+            .iter()
+            .any(|token| token == "Shift_L" || token == "Shift_R" || token == "Shift");
+        if !explicit_shift {
+            for token in tokens.iter_mut() {
+                let mut chars = token.chars();
+                let (Some(first), None) = (chars.next(), chars.next()) else {
+                    continue;
+                };
+                if first.is_alphabetic() {
+                    *token = token.to_ascii_lowercase();
+                }
+            }
+        }
         if !tokens.is_empty() {
             chords.push(tokens.join("+"));
         }
@@ -1888,58 +1907,10 @@ struct CaptureAttempt {
     target: CaptureTarget,
 }
 
-fn build_attempts(path: &PathBuf, region: Option<Region>) -> Vec<CaptureAttempt> {
+fn build_attempts(path: &PathBuf) -> Vec<CaptureAttempt> {
     let p = path.to_string_lossy().to_string();
     let wayland = wayland_display();
     let mut attempts = Vec::new();
-
-    if let Some(region) = region {
-        let geometry = format!(
-            "{}x{}+{}+{}",
-            region.width, region.height, region.x, region.y
-        );
-        if wayland {
-            attempts.push(CaptureAttempt {
-                label: "grim-region",
-                program: "grim",
-                args: vec![
-                    "-g".into(),
-                    format!("{},{} {}x{}", region.x, region.y, region.width, region.height),
-                    "-".into(),
-                ],
-                target: CaptureTarget::Stdout,
-            });
-        }
-        attempts.push(CaptureAttempt {
-            label: "import-crop",
-            program: "import",
-            args: vec![
-                "-window".into(),
-                "root".into(),
-                "-crop".into(),
-                geometry.clone(),
-                "png:-".into(),
-            ],
-            target: CaptureTarget::Stdout,
-        });
-        attempts.push(CaptureAttempt {
-            label: "maim-region",
-            program: "maim",
-            args: vec!["-g".into(), geometry, p.clone()],
-            target: CaptureTarget::File,
-        });
-        attempts.push(CaptureAttempt {
-            label: "scrot-region",
-            program: "scrot",
-            args: vec![
-                "-a".into(),
-                format!("{},{},{},{}", region.x, region.y, region.width, region.height),
-                "-o".into(),
-                p.clone(),
-            ],
-            target: CaptureTarget::File,
-        });
-    }
 
     if wayland {
         attempts.push(CaptureAttempt {
@@ -2075,47 +2046,58 @@ pub struct X11CommandBackend;
 impl X11CommandBackend {
     fn capture(&self, region: Option<Region>) -> Result<Screenshot, String> {
         let path = unique_shot_path();
-        let attempts = build_attempts(&path, region);
+        let attempts = build_attempts(&path);
         let mut errors = Vec::new();
         for attempt in &attempts {
             match run_capture_attempt(attempt, &path) {
                 Ok(bytes) => {
                     let _ = std::fs::remove_file(&path);
                     let parsed_dims = parse_png_dimensions(&bytes);
-                    let (mut out_bytes, mut mime) = (bytes, "image/png".to_string());
+                    let screen = self.screen_size().ok().filter(|(w, h)| *w > 0 && *h > 0);
+                    let mut out_bytes = bytes;
+                    let mut mime = "image/png".to_string();
+                    let mut out_dims = parsed_dims;
                     if let Some((width, height)) = parsed_dims {
-                        // Normalize the screenshot to the logical screen coordinate
-                        // space when HiDPI capture (e.g. 3200x2000 on a 2000x1250
-                        // logical screen) returns larger physical pixels. This both
-                        // fixes click coordinates and shrinks the payload.
-                        let mut logical_target: Option<(u32, u32)> = None;
-                        if region.is_none() {
-                            if let Ok((sw, sh)) = self.screen_size() {
-                                if sw > 0 && sh > 0 {
-                                    if width > sw && height > sh {
-                                        logical_target = Some((sw, sh));
-                                    } else {
-                                        set_coord_scale(
-                                            sw as f64 / width.max(1) as f64,
-                                            sh as f64 / height.max(1) as f64,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if let Ok(decoded) =
-                            image::load_from_memory_with_format(&out_bytes, image::ImageFormat::Png)
-                        {
-                            let processed = match logical_target {
-                                Some((sw, sh)) => decoded.resize_exact(
-                                    sw,
-                                    sh,
-                                    image::imageops::FilterType::CatmullRom,
+                        if let Ok(decoded) = image::load_from_memory_with_format(
+                            &out_bytes,
+                            image::ImageFormat::Png,
+                        ) {
+                            // Normalize HiDPI captures (e.g. 3200x2000 on a
+                            // 2000x1250 logical screen) to the logical screen
+                            // coordinate space so clicks map 1:1 and payloads
+                            // stay small.
+                            let (mut image, coord_scale) = match screen {
+                                Some((sw, sh)) if width > sw && height > sh => (
+                                    decoded.resize_exact(
+                                        sw,
+                                        sh,
+                                        image::imageops::FilterType::CatmullRom,
+                                    ),
+                                    (1.0, 1.0),
                                 ),
-                                None => decoded,
+                                Some((sw, sh)) => (
+                                    decoded,
+                                    (
+                                        sw as f64 / width.max(1) as f64,
+                                        sh as f64 / height.max(1) as f64,
+                                    ),
+                                ),
+                                None => (decoded, (1.0, 1.0)),
                             };
-                            let need_compress = logical_target.is_some()
-                                || out_bytes.len() > PNG_COMPRESS_THRESHOLD_BYTES;
+                            if let Some(region) = region {
+                                let full_w = image.width();
+                                let full_h = image.height();
+                                let x = region.x.max(0).min(full_w as i32) as u32;
+                                let y = region.y.max(0).min(full_h as i32) as u32;
+                                let w = region.width.min(full_w.saturating_sub(x)).max(1);
+                                let h = region.height.min(full_h.saturating_sub(y)).max(1);
+                                image = image.crop_imm(x, y, w, h);
+                                out_dims = Some((w, h));
+                            }
+                            set_coord_scale(coord_scale.0, coord_scale.1);
+                            let need_compress = region.is_some()
+                                || out_bytes.len() > PNG_COMPRESS_THRESHOLD_BYTES
+                                || screen.is_some();
                             if need_compress {
                                 let mut cursor = std::io::Cursor::new(Vec::new());
                                 let mut encoder =
@@ -2123,42 +2105,23 @@ impl X11CommandBackend {
                                         &mut cursor,
                                         SCREENSHOT_JPEG_QUALITY,
                                     );
-                                if encoder.encode_image(&processed).is_ok() {
+                                if encoder.encode_image(&image).is_ok() {
                                     let jpeg = cursor.into_inner();
                                     if !jpeg.is_empty() {
                                         out_bytes = jpeg;
                                         mime = "image/jpeg".into();
-                                        if let Some((sw, sh)) = logical_target {
-                                            set_coord_scale(1.0, 1.0);
-                                            return Ok(Screenshot {
-                                                mime_type: mime,
-                                                data_base64: base64::engine::general_purpose::STANDARD
-                                                    .encode(out_bytes),
-                                                width: Some(sw),
-                                                height: Some(sh),
-                                            });
-                                        }
+                                        out_dims = Some((image.width(), image.height()));
                                     }
                                 }
                             }
                         }
-                        if let Some((sw, sh)) = logical_target {
-                            // Decode/re-encode failed: keep full-res bytes but scale
-                            // model coordinates down to the logical input space.
-                            set_coord_scale(
-                                sw as f64 / width.max(1) as f64,
-                                sh as f64 / height.max(1) as f64,
-                            );
-                        }
                     }
-                    let (width, height) = parsed_dims
-                        .map(|(w, h)| (Some(w), Some(h)))
-                        .unwrap_or((None, None));
                     return Ok(Screenshot {
                         mime_type: mime,
-                        data_base64: base64::engine::general_purpose::STANDARD.encode(out_bytes),
-                        width,
-                        height,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(out_bytes),
+                        width: out_dims.map(|(w, _)| w),
+                        height: out_dims.map(|(_, h)| h),
                     });
                 }
                 Err(error) => {
@@ -3147,6 +3110,17 @@ mod tests {
             self.scrolls.lock().unwrap().push((x, y, amount));
             Ok(())
         }
+    }
+
+    #[test]
+    fn key_chords_treat_bare_uppercase_letters_as_keys() {
+        // CTRL+T must be Control+t, not Control+Shift+T; explicit Shift keeps case.
+        assert_eq!(canonical_keys("CTRL+T").unwrap(), "Control_L+t");
+        assert_eq!(canonical_keys("Control_L+A").unwrap(), "Control_L+a");
+        assert_eq!(
+            canonical_keys("Control_L+Shift_L+T").unwrap(),
+            "Control_L+Shift_L+T"
+        );
     }
 
     #[test]

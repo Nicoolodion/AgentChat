@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agentchat-desktop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "agentchat-core",
  "base64 0.22.1",
@@ -52,6 +52,17 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "agentchat-live-cli"
+version = "0.1.0"
+dependencies = [
+ "agentchat-core",
+ "base64 0.22.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

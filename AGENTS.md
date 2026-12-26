@@ -356,3 +356,46 @@ Tauri libs) and `desktop-release.yml` on `desktop-v*` tags.
   Deploy `/api/native/v1` on a subdomain without basic auth:
   `deploy/nginx-chatapi.conf.example`. App image change detection ignores
   `desktop-app/`; root tests require Node 22 (`node:sqlite`).
+
+## Live computer-use testing workflow (mandatory for desktop changes)
+
+Do NOT iterate on computer use by rebuilding the desktop app and asking the user
+to test. Test it live on the host desktop from this workspace:
+
+- Harness: `scripts/computer-live.sh` (builds `desktop-app/src-tauri/live-cli`
+  and runs it on the real host via `flatpak-spawn --host` when called from the
+  Flatpak sandbox). It compiles the real Rust `agentchat-core` engine +
+  `X11CommandBackend` incrementally; no Tauri rebuild/reinstall needed.
+  - `actions`: execute `computer_use` action JSON directly on the desktop.
+    ```
+    scripts/computer-live.sh actions --json '[{"action":"screen_size"},{"action":"windows"},{"action":"screenshot"}]' --shots-dir temp/live-shots
+    ```
+    Saves screenshots to `--shots-dir`; inspect them with the file Read tool.
+  - `agent`: run a full local-engine turn with the real model (uses the desktop
+    app's `~/.local/share/com.agentchat.desktop/auth.json` + native inference
+    API, or `--auth-file`), same prompts/tools/permissions/computer backend as
+    the desktop Local mode. Prints tool timeline/screenshots to stderr and the
+    final answer to stdout; `--max-seconds` bounds runaway turns.
+    ```
+    scripts/computer-live.sh agent --instruction '...' --max-seconds 90 --workspace temp/live-agent-run --transcript temp/live-agent-run.json
+    ```
+- Safe target: `scripts/live-test-window.py` launches a Tk window titled
+  "AgentChat Live Test" (Entry + Submit) and writes JSONL event log so
+  click/typing/key results can be verified without touching the user's apps:
+  `flatpak-spawn --host python3 scripts/live-test-window.py --log /tmp/agentchat-live-test.jsonl --seconds 120`
+- Chat debugging: desktop local DB is `~/.local/share/com.agentchat.desktop/local.db`
+  (`chats`, `messages`, `subagent_runs`); screenshots live under
+  `~/.local/share/com.agentchat.desktop/workspaces/<chatId>/temp/computer-screenshot-*.jpg`.
+  Export via sqlite3/python; `tool_calls` JSON holds arguments/output (images
+  stripped, paths kept).
+- Workflow rule: make the Rust/core change, run the direct `actions` probe, then
+  run `agent` on the safe test window to validate end-to-end before handing off.
+  For Vivaldi-specific behavior, use a fresh window/tab and clean up afterward.
+
+## Versioning and release tags
+
+Web version lives in `src/lib/version.ts` (`vX.Y.Z`); desktop version lives in
+`desktop-app/package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`,
+`src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`X.Y.Z`). When a version is
+bumped, always commit + push and create the matching annotated tag(s) together:
+`vX.Y.Z` for web, `desktop-vX.Y.Z` for desktop.
