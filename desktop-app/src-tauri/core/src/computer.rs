@@ -28,6 +28,41 @@ static SHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SCROLL: i32 = 50;
 const MAX_WAIT_SECONDS: f64 = 30.0;
+/// Screenshots larger than this are re-encoded as JPEG to stay well below the
+/// 5 MiB per-image cap of the native inference gateway.
+const PNG_COMPRESS_THRESHOLD_BYTES: usize = 900 * 1024;
+const SCREENSHOT_JPEG_QUALITY: u8 = 82;
+
+/// Ratio from the coordinate space the model sees (screenshot pixels) to the
+/// logical/input coordinate space the backend uses. Usually 1:1 after the
+/// capture is resized to the screen's logical resolution.
+static SHOT_COORD_SCALE: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+
+fn coord_scale() -> (f64, f64) {
+    *SHOT_COORD_SCALE
+        .get_or_init(|| Mutex::new((1.0, 1.0)))
+        .lock()
+        .unwrap()
+}
+
+fn set_coord_scale(sx: f64, sy: f64) {
+    if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 {
+        *SHOT_COORD_SCALE
+            .get_or_init(|| Mutex::new((1.0, 1.0)))
+            .lock()
+            .unwrap() = (sx, sy);
+    }
+}
+
+fn to_input_point(x: i32, y: i32) -> (i32, i32) {
+    let (sx, sy) = coord_scale();
+    ((x as f64 * sx).round() as i32, (y as f64 * sy).round() as i32)
+}
+
+fn to_model_point(x: i32, y: i32) -> (i32, i32) {
+    let (sx, sy) = coord_scale();
+    ((x as f64 / sx).round() as i32, (y as f64 / sy).round() as i32)
+}
 
 const INPUT_HINT: &str = "install xdotool (recommended), or python3 with libX11/libXtst (libxtst6 / python3-xlib), or xautomation (xte); on Wayland install ydotool and wtype; clipboard operations need xclip, xsel or wl-clipboard";
 const SCREENSHOT_HINT: &str = "install a screenshot utility (grim, spectacle, gnome-screenshot, maim, scrot or ImageMagick import); on Wayland ensure grim works or a screen-portal capable tool is available";
@@ -1741,14 +1776,82 @@ impl X11CommandBackend {
             match run_capture_attempt(attempt, &path) {
                 Ok(bytes) => {
                     let _ = std::fs::remove_file(&path);
-                    let (width, height) = parse_png_dimensions(&bytes)
+                    let parsed_dims = parse_png_dimensions(&bytes);
+                    let (mut out_bytes, mut mime) = (bytes, "image/png".to_string());
+                    if let Some((width, height)) = parsed_dims {
+                        // Normalize the screenshot to the logical screen coordinate
+                        // space when HiDPI capture (e.g. 3200x2000 on a 2000x1250
+                        // logical screen) returns larger physical pixels. This both
+                        // fixes click coordinates and shrinks the payload.
+                        let mut logical_target: Option<(u32, u32)> = None;
+                        if region.is_none() {
+                            if let Ok((sw, sh)) = self.screen_size() {
+                                if sw > 0 && sh > 0 {
+                                    if width > sw && height > sh {
+                                        logical_target = Some((sw, sh));
+                                    } else {
+                                        set_coord_scale(
+                                            sw as f64 / width.max(1) as f64,
+                                            sh as f64 / height.max(1) as f64,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(decoded) =
+                            image::load_from_memory_with_format(&out_bytes, image::ImageFormat::Png)
+                        {
+                            let processed = match logical_target {
+                                Some((sw, sh)) => decoded.resize_exact(
+                                    sw,
+                                    sh,
+                                    image::imageops::FilterType::CatmullRom,
+                                ),
+                                None => decoded,
+                            };
+                            let need_compress = logical_target.is_some()
+                                || out_bytes.len() > PNG_COMPRESS_THRESHOLD_BYTES;
+                            if need_compress {
+                                let mut cursor = std::io::Cursor::new(Vec::new());
+                                let mut encoder =
+                                    image::codecs::jpeg::JpegEncoder::new_with_quality(
+                                        &mut cursor,
+                                        SCREENSHOT_JPEG_QUALITY,
+                                    );
+                                if encoder.encode_image(&processed).is_ok() {
+                                    let jpeg = cursor.into_inner();
+                                    if !jpeg.is_empty() {
+                                        out_bytes = jpeg;
+                                        mime = "image/jpeg".into();
+                                        if let Some((sw, sh)) = logical_target {
+                                            set_coord_scale(1.0, 1.0);
+                                            return Ok(Screenshot {
+                                                mime_type: mime,
+                                                data_base64: base64::engine::general_purpose::STANDARD
+                                                    .encode(out_bytes),
+                                                width: Some(sw),
+                                                height: Some(sh),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((sw, sh)) = logical_target {
+                            // Decode/re-encode failed: keep full-res bytes but scale
+                            // model coordinates down to the logical input space.
+                            set_coord_scale(
+                                sw as f64 / width.max(1) as f64,
+                                sh as f64 / height.max(1) as f64,
+                            );
+                        }
+                    }
+                    let (width, height) = parsed_dims
                         .map(|(w, h)| (Some(w), Some(h)))
                         .unwrap_or((None, None));
-                    // Keep full resolution so click coordinates map 1:1 to the
-                    // screen; downscaling here would skew the model's coordinates.
                     return Ok(Screenshot {
-                        mime_type: "image/png".into(),
-                        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                        mime_type: mime,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(out_bytes),
                         width,
                         height,
                     });
@@ -1792,6 +1895,7 @@ impl ComputerUseBackend for X11CommandBackend {
         count: u32,
         modifiers: &[String],
     ) -> Result<(), String> {
+        let (x, y) = to_input_point(x, y);
         let button = normalize_button(button)?;
         let count = count.clamp(1, 3);
         let modifiers = canonical_modifiers(modifiers);
@@ -1876,6 +1980,7 @@ impl ComputerUseBackend for X11CommandBackend {
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+        let (x, y) = to_input_point(x, y);
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
         let xs = x.to_string();
@@ -1906,6 +2011,9 @@ impl ComputerUseBackend for X11CommandBackend {
     }
 
     fn move_relative(&self, dx: i32, dy: i32) -> Result<(), String> {
+        let (sx, sy) = coord_scale();
+        let dx = (dx as f64 * sx).round() as i32;
+        let dy = (dy as f64 * sy).round() as i32;
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
@@ -1947,6 +2055,8 @@ impl ComputerUseBackend for X11CommandBackend {
         duration_ms: u32,
         steps: u32,
     ) -> Result<(), String> {
+        let (from_x, from_y) = to_input_point(from_x, from_y);
+        let (to_x, to_y) = to_input_point(to_x, to_y);
         let button = normalize_button(button)?;
         let btn = button_number(&button);
         let steps = steps.clamp(1, 100);
@@ -2183,6 +2293,13 @@ impl ComputerUseBackend for X11CommandBackend {
         if vertical == 0 && horizontal == 0 {
             return Ok(());
         }
+        let (x, y) = match (x, y) {
+            (Some(x), Some(y)) => {
+                let (px, py) = to_input_point(x, y);
+                (Some(px), Some(py))
+            }
+            _ => (x, y),
+        };
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
@@ -2241,13 +2358,13 @@ impl ComputerUseBackend for X11CommandBackend {
             &mut errors,
         ) {
             if let Some(pos) = parse_xdotool_location(&out) {
-                return Ok(pos);
+                return Ok(to_model_point(pos.0, pos.1));
             }
             errors.push("xdotool: could not parse cursor location".into());
         }
         if let Some(out) = record(try_xtest("cursor", &[], None, timeout), &mut errors) {
             if let Some(pos) = parse_two_i32(&out) {
-                return Ok(pos);
+                return Ok(to_model_point(pos.0, pos.1));
             }
             errors.push("XTest(python3): could not parse cursor location".into());
         }

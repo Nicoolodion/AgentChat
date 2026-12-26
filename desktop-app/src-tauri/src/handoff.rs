@@ -295,8 +295,10 @@ pub async fn local_handoff_push(
             None,
             None,
             Some("cloud"),
-            Some("on_cloud"),
+            Some("migrating"),
             Some(cloud_chat_id.as_deref()),
+            None,
+            None,
             None,
             None,
         )?;
@@ -439,6 +441,8 @@ pub async fn local_handoff_pull(
                         None,
                         None,
                         Some(Some(&cloud_chat_id)),
+                        None,
+                        None,
                         None,
                         None,
                     )?;
@@ -627,6 +631,8 @@ pub async fn local_handoff_pull(
             Some("local"),
             Some("local"),
             Some(Some(&cloud_chat_id)),
+            None,
+            None,
             None,
             None,
         )?;

@@ -933,6 +933,7 @@ impl EngineHost for LocalEngineHost {
                 reasoning_effort: None,
                 max_iterations: 250,
                 system_prompt: None,
+                custom_agent_instructions: None,
                 workspace_manifest: manifest,
                 attachments: Vec::new(),
             },
@@ -1333,7 +1334,7 @@ fn maybe_generate_title(
         return None;
     }
     store
-        .update_chat(chat_id, Some(&title), None, None, None, None, None, None)
+        .update_chat(chat_id, Some(&title), None, None, None, None, None, None, None, None)
         .ok()
         .flatten()
         .map(|c| c.title)
@@ -1397,6 +1398,9 @@ fn run_local_turn_blocking(
             .get_chat(&chat_id)?
             .ok_or_else(|| "Chat not found".to_string())?
     };
+    if chat.owner_state != "local" {
+        return Err("This chat is currently on the cloud. Pull it back to this desktop to continue locally.".into());
+    }
     let ceiling = state
         .bootstrap
         .lock()
@@ -1543,6 +1547,7 @@ fn run_local_turn_blocking(
             reasoning_effort: Some(reasoning_effort),
             max_iterations: 250,
             system_prompt: None,
+            custom_agent_instructions: chat.custom_agent_prompt.clone(),
             workspace_manifest: manifest,
             attachments: turn_attachments,
         },

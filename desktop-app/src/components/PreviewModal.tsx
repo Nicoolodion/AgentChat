@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
 import { ipc } from "../lib/ipc";
+import { isPreviewableFile } from "../lib/preview";
 import type { PreviewTarget } from "./PreviewContext";
 
 type LoadedFile = {
@@ -77,9 +78,33 @@ export function PreviewModal({
   const objectUrlRef = useRef<string | null>(null);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const effectiveChatId = target.chatId ?? chatId;
+  const fileName = target.name ?? target.path.split("/").pop() ?? "file";
+  const openLocally = Boolean(
+    effectiveChatId &&
+      !target.base64 &&
+      !target.cloudAttachmentId &&
+      !isPreviewableFile(fileName, target.mimeType),
+  );
+  const runFileAction = useCallback(
+    async (action: "open" | "reveal") => {
+      if (!effectiveChatId) return;
+      try {
+        await ipc.localFileAction(effectiveChatId, target.path, action);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [effectiveChatId, target.path],
+  );
 
   useEffect(() => {
-    if (target.base64) return;
+    if (!openLocally) return;
+    void runFileAction("open").finally(() => onClose());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openLocally]);
+
+  useEffect(() => {
+    if (target.base64 || openLocally) return;
     let active = true;
     setLoading(true);
     setError(null);
@@ -113,7 +138,7 @@ export function PreviewModal({
     return () => {
       active = false;
     };
-  }, [effectiveChatId, target.base64, target.mimeType, target.name, target.path, target.size]);
+  }, [effectiveChatId, openLocally, target.base64, target.mimeType, target.name, target.path, target.size]);
 
   const kind = useMemo(
     () => classify(file?.mimeType ?? target.mimeType ?? "", file?.name ?? target.name ?? target.path),
@@ -153,18 +178,6 @@ export function PreviewModal({
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, []);
-
-  const runFileAction = useCallback(
-    async (action: "open" | "reveal") => {
-      if (!effectiveChatId) return;
-      try {
-        await ipc.localFileAction(effectiveChatId, target.path, action);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [effectiveChatId, target.path],
-  );
 
   const copyPath = useCallback(async () => {
     try {

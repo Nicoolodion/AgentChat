@@ -13,6 +13,7 @@ import { Dropdown, type DropdownOption } from "./components/Dropdown";
 import { Markdown } from "./components/Markdown";
 import { PreviewProvider, usePreview, type PreviewTarget } from "./components/PreviewContext";
 import { PreviewModal } from "./components/PreviewModal";
+import { isPreviewableFile } from "./lib/preview";
 import {
   events,
   ipc,
@@ -26,6 +27,7 @@ import {
   type CloudTool,
   type DesktopSettings,
   type EngineEvent,
+  type CustomAgent,
   type LocalChat,
   type LocalChatDetail,
   type LocalMessage,
@@ -33,6 +35,8 @@ import {
   type LocalToolCall,
   type McpServerConfig,
   type MessageAttachment,
+  type ModelInfo,
+  type ProviderMeta,
   type PermissionMode,
   type RuntimeMode,
   type SsePayload,
@@ -133,6 +137,17 @@ function prettyBytes(n: number | undefined): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const PUSH_TO_CLOUD_INSTRUCTION =
+  "The user has pushed this chat to the cloud because they can no longer keep this laptop open, and wants the work to continue there. All workspace files were migrated automatically to the cloud workspace (upload/, output/, temp/). Continue the user's task right now from this exact state: review what is finished and what remains in the imported conversation and workspace, keep working on the next steps, and report a concise progress update. Do not ask the user to repeat context. If any file you still need was not in the workspace, say so clearly.";
+
+function isChatLocked(chat: LocalChat | null | undefined): boolean {
+  if (!chat) return false;
+  return (
+    chat.ownerState === "migrating" ||
+    (chat.mode !== "cloud" && chat.ownerState === "on_cloud")
+  );
 }
 
 function allowedModesFor(status: AuthStatus | null): RuntimeMode[] {
@@ -548,7 +563,9 @@ export default function App() {
   const [detail, setDetail] = useState<LocalChatDetail | null>(null);
   const [cloudMessages, setCloudMessages] = useState<CloudMessage[]>([]);
   const [cloudMessagesChatId, setCloudMessagesChatId] = useState<string | null>(null);
-  const [models, setModels] = useState<Array<{ id: string; displayName?: string }>>([]);
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [providerMeta, setProviderMeta] = useState<ProviderMeta[]>([]);
+  const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
   const [cloudTools, setCloudTools] = useState<CloudTool[]>([]);
   const [liveRuns, setLiveRuns] = useState<Record<string, LiveRun>>({});
   const [optimisticByChat, setOptimisticByChat] = useState<Record<string, OptimisticMessage>>({});
@@ -630,16 +647,33 @@ export default function App() {
   activeChatRef.current = activeChat;
   const liveRun = activeChatId ? liveRuns[activeChatId] : undefined;
 
+  const toast = useCallback((text: string, tone: Toast["tone"] = "ok") => {
+    const id = toastSeq.current++;
+    setToasts((t) => [...t, { id, text, tone }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5500);
+  }, []);
+
   const openPreview = useCallback((target: PreviewTarget) => {
     const normalized = target.path
       .replace(/^workspace[\\/]/i, "")
       .replace(/^\.\//, "");
+    const chatId = target.chatId ?? activeChatIdRef.current;
+    const name = target.name ?? normalized.split("/").pop() ?? normalized;
+    // Files that cannot be previewed inline (docx, xlsx, archives, binaries,
+    // unknown extensions) should open directly in the OS default application
+    // instead of showing raw bytes in a preview modal.
+    if (chatId && !target.base64 && !target.cloudAttachmentId && !isPreviewableFile(name, target.mimeType)) {
+      void ipc.localFileAction(chatId, normalized, "open").catch((err) => {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      });
+      return;
+    }
     setPreviewTarget({
       ...target,
       path: normalized,
-      chatId: target.chatId ?? activeChatIdRef.current,
+      chatId,
     });
-  }, []);
+  }, [toast]);
 
   const resolveLocalFileUrl = useCallback(async (rawPath: string) => {
     const chatId = activeChatIdRef.current;
@@ -755,12 +789,6 @@ export default function App() {
     [subagentRunsByChat],
   );
 
-  const toast = useCallback((text: string, tone: Toast["tone"] = "ok") => {
-    const id = toastSeq.current++;
-    setToasts((t) => [...t, { id, text, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 5500);
-  }, []);
-
   const applyTheme = useCallback((theme: string) => {
     const resolved =
       theme === "system"
@@ -774,8 +802,22 @@ export default function App() {
   const refreshModels = useCallback(async () => {
     const res = await ipc.cloudApi("GET", "/api/native/v1/models");
     if (res.status < 400) {
-      const list = (res.body.models as Array<{ id: string; displayName?: string }>) ?? [];
+      const list = (res.body.models as ModelInfo[]) ?? [];
       setModels(list.filter((m) => m && m.id));
+      const providers = (res.body.providers as ProviderMeta[]) ?? [];
+      setProviderMeta(providers.filter((p) => p && p.id));
+    }
+  }, []);
+
+  const refreshAgents = useCallback(async () => {
+    try {
+      const res = await ipc.cloudApi("GET", "/api/native/v1/custom-agents");
+      if (res.status < 400) {
+        const list = (res.body.agents as CustomAgent[]) ?? [];
+        setCustomAgents(list.filter((a) => a && a.id));
+      }
+    } catch {
+      // Agents are optional; keep the picker usable without them.
     }
   }, []);
 
@@ -1331,6 +1373,8 @@ export default function App() {
       mode?: string;
       permissionMode?: string;
       reasoningEffort?: string;
+      customAgentId?: string | null;
+      customAgentPrompt?: string | null;
     }) => {
       const chatId = activeChatIdRef.current;
       if (!chatId) return;
@@ -1345,6 +1389,64 @@ export default function App() {
       }
     },
     [toast],
+  );
+
+  const selectModelOrAgent = useCallback(
+    async (value: string) => {
+      const chat = activeChatRef.current;
+      if (!chat) return;
+      if (value.startsWith("agent:")) {
+        const agentId = value.slice("agent:".length);
+        const agent = customAgents.find((a) => a.id === agentId);
+        if (!agent) {
+          toast("That agent is no longer available. Refreshing agents…", "warn");
+          void refreshAgents();
+          return;
+        }
+        await updateActiveChat({
+          customAgentId: agent.id,
+          customAgentPrompt: agent.systemPrompt,
+          model: agent.model,
+        });
+        if (chat.mode === "cloud" && chat.cloudChatId) {
+          try {
+            const res = await ipc.cloudApi(
+              "PATCH",
+              `/api/native/v1/chats/${encodeURIComponent(chat.cloudChatId)}`,
+              { customAgentId: agent.id, model: agent.model },
+            );
+            if (res.status >= 400) {
+              const msg =
+                (res.body.error as { message?: string } | undefined)?.message ??
+                "Could not bind the agent on the cloud chat";
+              toast(msg, "warn");
+            }
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), "warn");
+          }
+        }
+        return;
+      }
+      await updateActiveChat({ model: value, customAgentId: null, customAgentPrompt: null });
+      if (chat.mode === "cloud" && chat.cloudChatId) {
+        try {
+          const res = await ipc.cloudApi(
+            "PATCH",
+            `/api/native/v1/chats/${encodeURIComponent(chat.cloudChatId)}`,
+            { model: value, customAgentId: null },
+          );
+          if (res.status >= 400) {
+            const msg =
+              (res.body.error as { message?: string } | undefined)?.message ??
+              "Could not update the cloud chat model";
+            toast(msg, "warn");
+          }
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "warn");
+        }
+      }
+    },
+    [customAgents, refreshAgents, toast, updateActiveChat],
   );
 
   const deleteChatById = useCallback(
@@ -1413,7 +1515,7 @@ export default function App() {
 
   const attachPastedFiles = useCallback(
     async (chat: LocalChat, files: File[]) => {
-      if (chat.mode !== "cloud" && chat.ownerState === "on_cloud") return;
+      if (isChatLocked(chat)) return;
       try {
         const timestamp = Date.now();
         const payload = await Promise.all(
@@ -1492,7 +1594,7 @@ export default function App() {
       const files = clipboardFiles(event.clipboardData);
       if (!files.length) return;
       event.preventDefault();
-      if (chat.mode !== "cloud" && chat.ownerState === "on_cloud") return;
+      if (isChatLocked(chat)) return;
       void attachPastedFiles(chat, files);
     },
     [attachPastedFiles],
@@ -1503,7 +1605,7 @@ export default function App() {
     if (!chat || !input.trim()) return;
     if (sendLockRef.current) return;
     if (liveRunsRef.current[chat.id]) return;
-    if (chat.mode !== "cloud" && chat.ownerState === "on_cloud") return;
+    if (isChatLocked(chat)) return;
     if (!allowedModesFor(authStatusRef.current).includes(chat.mode as RuntimeMode)) {
       toast("This run mode is disabled by the server.", "warn");
       return;
@@ -1549,6 +1651,7 @@ export default function App() {
             model: chat.model || undefined,
             title: chat.title === "New chat" ? undefined : chat.title,
             webSearchEnabled: true,
+            ...(chat.customAgentId ? { customAgentId: chat.customAgentId } : {}),
           });
           if (created.status >= 400) {
             const message =
@@ -1770,27 +1873,70 @@ export default function App() {
     }
   }, [reloadCloudAndFinalize, toast]);
 
+  const stopChatRunAndWait = useCallback(
+    async (chatId: string): Promise<boolean> => {
+      const initial = liveRunsRef.current[chatId];
+      if (!initial) return true;
+      await stop();
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        if (!liveRunsRef.current[chatId]) return true;
+        if (
+          initial.source === "cloud" &&
+          ["stopping", "stopped", "completed", "error"].includes(
+            liveRunsRef.current[chatId]?.status ?? "",
+          )
+        ) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+          break;
+        }
+      }
+      if (liveRunsRef.current[chatId] && initial.source === "cloud") {
+        return true;
+      }
+      return !liveRunsRef.current[chatId];
+    },
+    [stop],
+  );
+
   const pushToCloud = useCallback(async () => {
     const chat = activeChatRef.current;
     if (!chat) return;
+    if (chat.ownerState === "migrating" || chat.ownerState === "on_cloud" || chat.mode === "cloud") {
+      toast("This chat is already on the cloud. Pull it to this desktop to work on it locally.", "warn");
+      return;
+    }
     setHandoffBusy(true);
     try {
-      await ipc.localHandoffPush(chat.id, false, undefined);
+      const stopped = await stopChatRunAndWait(chat.id);
+      if (!stopped) {
+        throw new Error("Could not stop the active local run before pushing. Stop it and try again.");
+      }
+      await ipc.localHandoffPush(chat.id, true, PUSH_TO_CLOUD_INSTRUCTION);
       await loadChats();
       await loadDetail(chat.id);
-      toast("Chat moved to the cloud", "ok");
+      toast(
+        "Chat pushed to the cloud and the agent is continuing there. This chat is locked here until you pull it back.",
+        "ok",
+      );
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setHandoffBusy(false);
     }
-  }, [loadChats, loadDetail, toast]);
+  }, [loadChats, loadDetail, stopChatRunAndWait, toast]);
 
   const pullToDesktop = useCallback(async () => {
     const chat = activeChatRef.current;
-    if (!chat?.cloudChatId) return;
+    if (!chat) return;
+    if (!chat.cloudChatId) {
+      toast("This chat has no cloud copy yet. Push it to the cloud first.", "warn");
+      return;
+    }
     setHandoffBusy(true);
     try {
+      await stopChatRunAndWait(chat.id);
       const res = await ipc.localHandoffPull(chat.cloudChatId, chat.id, false);
       await loadChats();
       await loadDetail(res.localChatId ? String(res.localChatId) : chat.id);
@@ -1800,7 +1946,7 @@ export default function App() {
     } finally {
       setHandoffBusy(false);
     }
-  }, [loadChats, loadDetail, toast]);
+  }, [loadChats, loadDetail, stopChatRunAndWait, toast]);
 
   const openTasks = useCallback(async () => {
     setTasksOpen(true);
@@ -1933,6 +2079,8 @@ export default function App() {
     setCheckpoints([]);
     setLiveCheckpoints({});
     setModels([]);
+    setProviderMeta([]);
+    setCustomAgents([]);
     setCloudTools([]);
     sendLockRef.current = false;
   }, [stopEventsStream]);
@@ -2052,6 +2200,7 @@ export default function App() {
         if (list.length > 0) await openChat(list[0]!.id);
         void refreshModels().catch(() => undefined);
         void refreshCloudTools().catch(() => undefined);
+        void refreshAgents().catch(() => undefined);
         startEventsStream();
         void (async () => {
           try {
@@ -2061,6 +2210,7 @@ export default function App() {
             setAuthStatus(latest);
             void refreshModels().catch(() => undefined);
             void refreshCloudTools().catch(() => undefined);
+            void refreshAgents().catch(() => undefined);
           } catch (err) {
             toast(err instanceof Error ? err.message : String(err), "warn");
           }
@@ -2075,6 +2225,7 @@ export default function App() {
     applyTheme,
     loadChats,
     openChat,
+    refreshAgents,
     refreshCloudTools,
     refreshModels,
     startEventsStream,
@@ -2300,7 +2451,7 @@ export default function App() {
       if (!chat) return;
       if (document.querySelector(".overlay")) return;
       if (liveRunsRef.current[chat.id]) return;
-      if (chat.mode !== "cloud" && chat.ownerState === "on_cloud") return;
+      if (isChatLocked(chat)) return;
       const files = clipboardFiles(event.clipboardData);
       if (!files.length) return;
       event.preventDefault();
@@ -2344,6 +2495,7 @@ export default function App() {
           } catch {
             /* cloud tools are optional */
           }
+          void refreshAgents().catch(() => undefined);
           const list = await loadChats();
           if (list.length) await openChat(list[0]!.id);
           startEventsStream();
@@ -2357,9 +2509,7 @@ export default function App() {
   const messages: Array<LocalMessage | CloudMessage> = cloudForActive
     ? cloudMessages
     : detail?.messages ?? [];
-  const readOnly = Boolean(
-    activeChat && activeChat.mode !== "cloud" && activeChat.ownerState === "on_cloud",
-  );
+  const readOnly = isChatLocked(activeChat);
   const busy = Boolean(liveRun);
   const allowedModes = allowedModesFor(authStatus);
   const modeAllowed = !activeChat || allowedModes.includes(activeChat.mode as RuntimeMode);
@@ -2372,21 +2522,94 @@ export default function App() {
   const liveApproval = liveRun?.pendingApproval
     ? resolveApprovalDetails(liveRun.pendingApproval, liveRun.parts)
     : null;
-  const modelOptions: DropdownOption[] = (() => {
-    const seen = new Set<string>();
+  const pickerValue = activeChat
+    ? activeChat.customAgentId
+      ? `agent:${activeChat.customAgentId}`
+      : activeChat.model
+    : "";
+  const pickerOptions: DropdownOption[] = (() => {
     const options: DropdownOption[] = [];
-    for (const model of models) {
-      if (!model.id || seen.has(model.id)) continue;
-      seen.add(model.id);
+    const seenModels = new Set<string>();
+    const seenAgents = new Set<string>();
+    if (customAgents.length > 0) {
+      const agentGroup = `Agents · ${customAgents.length}`;
+      for (const agent of customAgents) {
+        if (!agent.id || seenAgents.has(agent.id)) continue;
+        seenAgents.add(agent.id);
+        const active = activeChat?.customAgentId === agent.id;
+        options.push({
+          value: `agent:${agent.id}`,
+          label: agent.name,
+          description:
+            agent.description?.trim() ||
+            `${agent.model}${agent.defaultAttachmentIds?.length ? ` · ${agent.defaultAttachmentIds.length} file(s)` : ""}`,
+          meta: agent.model,
+          badge: active ? "ACTIVE" : "AGENT",
+          group: agentGroup,
+          keywords: `${agent.model} ${agent.agentMode ?? ""} ${agent.description ?? ""}`,
+          title: `${agent.name} · ${agent.model}${agent.description ? `\n${agent.description}` : ""}`,
+        });
+      }
+    }
+    if (activeChat?.customAgentId && !seenAgents.has(activeChat.customAgentId)) {
+      const missingId = activeChat.customAgentId;
       options.push({
-        value: model.id,
-        label: model.displayName || model.id,
-        title: model.id,
+        value: `agent:${missingId}`,
+        label: missingId,
+        description: "Agent not found in your saved agents (deleted or not synced)",
+        badge: "ACTIVE",
+        group: `Agents · ${Math.max(customAgents.length, 1)}`,
+        keywords: missingId,
       });
     }
+    const providerLabelFor = (model: ModelInfo): string => {
+      const id = model.provider ?? model.source ?? "";
+      if (!id) return "Models";
+      const meta = providerMeta.find((entry) => entry.id === id);
+      return meta?.displayName ?? id;
+    };
+    const groups = new Map<string, ModelInfo[]>();
+    for (const model of models) {
+      if (!model.id || seenModels.has(model.id)) continue;
+      seenModels.add(model.id);
+      const label = providerLabelFor(model);
+      const list = groups.get(label) ?? [];
+      list.push(model);
+      groups.set(label, list);
+    }
     const current = activeChat?.model?.trim();
-    if (current && !seen.has(current)) {
-      options.unshift({ value: current, label: current, title: current });
+    if (current && !seenModels.has(current)) {
+      const list = groups.get("Current model") ?? [];
+      list.push({ id: current, displayName: current });
+      groups.set("Current model", list);
+      seenModels.add(current);
+    }
+    for (const [label, list] of groups) {
+      const group = `${label} · ${list.length}`;
+      for (const model of list) {
+        const caps = model.capabilities;
+        const badges: string[] = [];
+        if (caps?.vision) badges.push("VIS");
+        if (caps?.tools) badges.push("TOOL");
+        if (caps?.reasoning) badges.push("RSN");
+        if (caps?.reasoningEffort) badges.push("EFF");
+        const contextMeta =
+          typeof model.contextLength === "number" && model.contextLength > 0
+            ? model.contextLength >= 1000
+              ? `${Math.round(model.contextLength / 1000)}k ctx`
+              : `${model.contextLength} ctx`
+            : "";
+        options.push({
+          value: model.id,
+          label: model.displayName || model.name || model.id,
+          description: model.id,
+          meta: contextMeta,
+          badge: model.deprecated ? "OLD" : badges.slice(0, 3).join(" ") || undefined,
+          group,
+          keywords: `${model.id} ${model.provider ?? ""} ${model.source ?? ""} ${model.description ?? ""}`,
+          title: `${model.displayName || model.id} · ${model.id}${model.description ? `\n${model.description}` : ""}`,
+        });
+      }
     }
     return options;
   })();
@@ -2448,7 +2671,9 @@ export default function App() {
                 >
                   <div className="chat-item-title">
                     <span>{chat.title}</span>
-                    {chat.ownerState === "on_cloud" && <span className="badge accent">cloud</span>}
+                    {(chat.ownerState === "on_cloud" || chat.ownerState === "migrating") && (
+                      <span className="badge accent">cloud</span>
+                    )}
                   </div>
                   <div className="chat-item-meta">
                     <span className="badge">{chat.mode}</span>
@@ -2540,16 +2765,20 @@ export default function App() {
               </div>
               <label className="row" style={{ gap: 4 }}>
                 <span className="mono muted" style={{ fontSize: 9 }}>
-                  MODEL
+                  MODEL / AGENT
                 </span>
                 <Dropdown
-                  value={activeChat.model}
-                  options={modelOptions}
-                  onChange={(model) => void updateActiveChat({ model })}
+                  value={pickerValue}
+                  options={pickerOptions}
+                  onChange={(value) => void selectModelOrAgent(value)}
                   disabled={readOnly}
-                  placeholder="default"
-                  ariaLabel="Model"
-                  emptyText="No models available"
+                  placeholder="Select model or agent"
+                  ariaLabel="Select model or agent"
+                  title="Select model or agent"
+                  emptyText="No models or agents found"
+                  searchable
+                  searchPlaceholder="search models and agents…"
+                  maxMenuHeight={380}
                 />
               </label>
               <Dropdown
@@ -2566,33 +2795,42 @@ export default function App() {
                 ariaLabel="Permission mode"
               />
               <div className="topbar-spacer" />
-              {activeChat.ownerState !== "on_cloud" && activeChat.mode !== "cloud" && (
-                <button
-                  className="btn primary"
-                  disabled={handoffBusy || busy || !pushAvailable}
-                  title={
-                    !pushAvailable ? "Handoff to cloud is disabled by the server policy" : undefined
-                  }
-                  onClick={() => void pushToCloud()}
-                >
-                  {handoffBusy ? "Working…" : "Push to cloud"}
-                </button>
-              )}
-              {Boolean(activeChat.cloudChatId) &&
-                (activeChat.ownerState === "on_cloud" || activeChat.mode === "cloud") && (
-                  <button
-                    className="btn"
-                    disabled={handoffBusy || busy || !pullAvailable}
-                    title={
-                      !pullAvailable
-                        ? "Handoff to desktop is disabled by the server policy"
-                        : undefined
-                    }
-                    onClick={() => void pullToDesktop()}
-                  >
-                    {handoffBusy ? "Working…" : "Pull to desktop"}
-                  </button>
-                )}
+              <button
+                className="btn primary"
+                disabled={
+                  handoffBusy ||
+                  !pushAvailable ||
+                  activeChat.ownerState === "migrating" ||
+                  activeChat.ownerState === "on_cloud" ||
+                  activeChat.mode === "cloud"
+                }
+                title={
+                  !pushAvailable
+                    ? "Handoff to cloud is disabled by the server policy"
+                    : activeChat.ownerState === "migrating" ||
+                        activeChat.ownerState === "on_cloud" ||
+                        activeChat.mode === "cloud"
+                      ? "Already on the cloud — pull it to this desktop to continue locally"
+                      : "Push this chat and its workspace files to the cloud and let the agent continue there"
+                }
+                onClick={() => void pushToCloud()}
+              >
+                {handoffBusy ? "Working…" : "Push to cloud"}
+              </button>
+              <button
+                className="btn"
+                disabled={handoffBusy || !pullAvailable || !activeChat.cloudChatId}
+                title={
+                  !pullAvailable
+                    ? "Handoff to desktop is disabled by the server policy"
+                    : !activeChat.cloudChatId
+                      ? "This chat has no cloud copy yet"
+                      : "Pull the cloud chat and its workspace files back to this device"
+                }
+                onClick={() => void pullToDesktop()}
+              >
+                {handoffBusy ? "Working…" : "Pull to desktop"}
+              </button>
               <button
                 className="btn ghost"
                 onClick={() => setInspectorOpen((x) => !x)}
@@ -2613,7 +2851,8 @@ export default function App() {
 
             {readOnly && (
               <div className="banner">
-                This chat is currently on the cloud. Pull it to this desktop to continue locally.
+                This chat was pushed to the cloud and is locked here. Pull it to this desktop to
+                continue working on it locally.
               </div>
             )}
             {activeChat.mode === "mixed" && (
@@ -2761,7 +3000,7 @@ export default function App() {
                       disabled={readOnly || busy || !modeAllowed}
                       placeholder={
                         readOnly
-                          ? "This chat is on the cloud — pull it back to continue on this device."
+                          ? "This chat is locked on the cloud — pull it back to continue on this device."
                           : activeChat.mode === "mixed"
                             ? "Ask anything… cloud_* tools and cloud tasks are available in Mixed mode."
                             : "Ask anything… files live in this chat's workspace."

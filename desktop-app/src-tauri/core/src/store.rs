@@ -75,6 +75,10 @@ pub struct LocalChat {
     pub owner_state: String,
     pub permission_mode: String,
     pub reasoning_effort: Option<String>,
+    /// Custom agent bound to this chat (web UI agents are synced locally).
+    pub custom_agent_id: Option<String>,
+    /// Snapshot of the bound agent's extra system instructions.
+    pub custom_agent_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -246,7 +250,17 @@ impl LocalStore {
                 CREATE INDEX IF NOT EXISTS idx_subagent_runs_chat ON subagent_runs(chat_id, created_at);
                 "#,
             )
-            .map_err(|e| format!("migrate: {e}"))
+            .map_err(|e| format!("migrate: {e}"))?;
+        // Additive migrations for existing local databases.
+        let _ = self.conn.execute(
+            "ALTER TABLE chats ADD COLUMN custom_agent_id TEXT",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE chats ADD COLUMN custom_agent_prompt TEXT",
+            [],
+        );
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
@@ -291,7 +305,8 @@ impl LocalStore {
     pub fn get_chat(&self, id: &str) -> Result<Option<LocalChat>, String> {
         self.conn
             .query_row(
-                "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort
+                "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort,
+                        custom_agent_id, custom_agent_prompt
                  FROM chats WHERE id = ?1",
                 params![id],
                 row_to_chat,
@@ -302,10 +317,12 @@ impl LocalStore {
 
     pub fn list_chats(&self, include_archived: bool) -> Result<Vec<LocalChat>, String> {
         let sql = if include_archived {
-            "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort
+            "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort,
+                    custom_agent_id, custom_agent_prompt
              FROM chats ORDER BY updated_at DESC"
         } else {
-            "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort
+            "SELECT id, title, model, mode, created_at, updated_at, cloud_chat_id, owner_state, permission_mode, reasoning_effort,
+                    custom_agent_id, custom_agent_prompt
              FROM chats WHERE archived = 0 ORDER BY updated_at DESC"
         };
         let mut stmt = self.conn.prepare(sql).map_err(|e| format!("list_chats: {e}"))?;
@@ -329,6 +346,8 @@ impl LocalStore {
         cloud_chat_id: Option<Option<&str>>,
         permission_mode: Option<&str>,
         reasoning_effort: Option<Option<&str>>,
+        custom_agent_id: Option<Option<&str>>,
+        custom_agent_prompt: Option<Option<&str>>,
     ) -> Result<Option<LocalChat>, String> {
         let Some(mut chat) = self.get_chat(id)? else {
             return Ok(None);
@@ -354,11 +373,18 @@ impl LocalStore {
         if let Some(effort) = reasoning_effort {
             chat.reasoning_effort = effort.map(|s| s.to_string());
         }
+        if let Some(agent_id) = custom_agent_id {
+            chat.custom_agent_id = agent_id.map(|s| s.to_string());
+        }
+        if let Some(agent_prompt) = custom_agent_prompt {
+            chat.custom_agent_prompt = agent_prompt.map(|s| s.to_string());
+        }
         chat.updated_at = now_iso();
         self.conn
             .execute(
                 "UPDATE chats SET title=?2, model=?3, mode=?4, owner_state=?5, cloud_chat_id=?6,
-                 permission_mode=?7, reasoning_effort=?8, updated_at=?9 WHERE id=?1",
+                 permission_mode=?7, reasoning_effort=?8, custom_agent_id=?9, custom_agent_prompt=?10,
+                 updated_at=?11 WHERE id=?1",
                 params![
                     id,
                     chat.title,
@@ -368,6 +394,8 @@ impl LocalStore {
                     chat.cloud_chat_id,
                     chat.permission_mode,
                     chat.reasoning_effort,
+                    chat.custom_agent_id,
+                    chat.custom_agent_prompt,
                     chat.updated_at
                 ],
             )
@@ -920,6 +948,8 @@ fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalChat> {
         owner_state: row.get(7)?,
         permission_mode: row.get(8)?,
         reasoning_effort: row.get(9)?,
+        custom_agent_id: row.get(10)?,
+        custom_agent_prompt: row.get(11)?,
     })
 }
 

@@ -311,7 +311,8 @@ pub fn local_tool_specs() -> Vec<ToolSpec> {
         "action": {"type": "string", "enum": [
             "screenshot", "click", "double_click", "right_click", "move", "move_relative",
             "drag", "type", "key", "key_down", "key_up", "scroll", "wait",
-            "clipboard_set", "clipboard_get", "paste", "cursor_position", "screen_size", "launch", "batch"
+            "clipboard_set", "clipboard_get", "paste", "cursor_position", "screen_size", "launch",
+            "windows", "focus"
         ]},
         "actions": {"type": "array", "items": {"type": "object"}, "description": "Batch: array of action objects executed sequentially in one call. The last screenshot (if any) is attached to the conversation."},
         "x": {"type": "integer"},
@@ -340,9 +341,10 @@ pub fn local_tool_specs() -> Vec<ToolSpec> {
         "steps": {"type": "integer"},
         "region": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
         "command": {"type": "string"},
+        "title": {"type": "string"},
         "summary": summary
     });
-    computer_params["required"] = json!(["action"]);
+    computer_params["description"] = json!("Provide either a single `action` (plus its parameters) or an `actions` array for a batch. Use `screenshot` to view the screen; `launch` opens an app via shell command; `windows` lists open windows and `focus` activates one by title.");
 
     vec![
         ToolSpec {
@@ -407,7 +409,7 @@ pub fn local_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "computer_use".into(),
-            description: "Control the user's screen and input. Prefer batch mode (actions array) to perform a sequence of actions in one call; add a final screenshot action when you need to see the result. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch.".into(),
+            description: "Control the user's screen and input. Prefer batch mode (actions array) to perform a sequence of actions in one call; add a final screenshot action when you need to see the result. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch, windows, focus. Screenshot width/height match the coordinate space used for click/move; screenshots are resized to the screen's logical resolution so coordinates map 1:1, and older screenshots are automatically pruned from context.".into(),
             parameters: computer_params,
             category: ToolCategory::ComputerUse,
         },

@@ -151,6 +151,8 @@ pub fn local_chat_update(
     mode: Option<String>,
     permission_mode: Option<String>,
     reasoning_effort: Option<String>,
+    custom_agent_id: Option<String>,
+    custom_agent_prompt: Option<String>,
 ) -> Result<LocalChat, String> {
     let permission = permission_mode.as_deref().map(|p| PermissionMode::parse(p).as_str());
     let mode = match mode {
@@ -167,6 +169,12 @@ pub fn local_chat_update(
         },
         None => None,
     };
+    let agent_id = custom_agent_id
+        .as_deref()
+        .map(|v| if v.trim().is_empty() { None } else { Some(v) });
+    let agent_prompt = custom_agent_prompt
+        .as_deref()
+        .map(|v| if v.trim().is_empty() { None } else { Some(v) });
     let store = state.store.lock().unwrap();
     store
         .update_chat(
@@ -178,6 +186,8 @@ pub fn local_chat_update(
             None,
             permission,
             effort.as_deref().map(Some),
+            agent_id,
+            agent_prompt,
         )?
         .ok_or_else(|| "Chat not found".to_string())
 }
@@ -198,6 +208,8 @@ pub fn local_chat_link_cloud(
             None,
             owner_state.as_deref(),
             Some(cloud_chat_id.as_deref()),
+            None,
+            None,
             None,
             None,
         )?

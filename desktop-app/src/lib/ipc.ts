@@ -81,6 +81,49 @@ export type LocalChat = {
   ownerState: "local" | "on_cloud" | "migrating" | string;
   permissionMode: PermissionMode | string;
   reasoningEffort: string | null;
+  customAgentId: string | null;
+  customAgentPrompt: string | null;
+};
+
+export type ModelInfo = {
+  id: string;
+  displayName?: string;
+  name?: string;
+  provider?: string;
+  source?: string;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  maxImages?: number;
+  wireFormat?: string;
+  deprecated?: boolean;
+  description?: string;
+  capabilities?: {
+    vision?: boolean;
+    tools?: boolean;
+    jsonMode?: boolean;
+    reasoning?: boolean;
+    reasoningEffort?: boolean;
+    streaming?: boolean;
+    parallelTools?: boolean;
+  };
+};
+
+export type ProviderMeta = {
+  id: string;
+  displayName: string;
+  isDefault: boolean;
+};
+
+export type CustomAgent = {
+  id: string;
+  name: string;
+  description: string | null;
+  systemPrompt: string;
+  model: string;
+  agentMode: string;
+  defaultAttachmentIds: string[];
+  createdAt: string;
+  updatedAt: string;
 };
 
 export type LocalToolCall = {
@@ -298,6 +341,8 @@ export const ipc = {
     mode?: string | null;
     permissionMode?: string | null;
     reasoningEffort?: string | null;
+    customAgentId?: string | null;
+    customAgentPrompt?: string | null;
   }) =>
     invoke<LocalChat>("local_chat_update", {
       chatId: input.chatId,
@@ -306,6 +351,10 @@ export const ipc = {
       mode: input.mode ?? null,
       permissionMode: input.permissionMode ?? null,
       reasoningEffort: input.reasoningEffort ?? null,
+      customAgentId:
+        input.customAgentId === undefined ? null : (input.customAgentId ?? ""),
+      customAgentPrompt:
+        input.customAgentPrompt === undefined ? null : (input.customAgentPrompt ?? ""),
     }),
   localChatLinkCloud: (chatId: string, cloudChatId: string | null, ownerState?: string | null) =>
     invoke<LocalChat>("local_chat_link_cloud", {
