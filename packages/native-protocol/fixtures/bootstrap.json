@@ -1,0 +1,73 @@
+{
+  "protocolVersion": 1,
+  "serverVersion": "0.1.0",
+  "minAppVersion": "0.1.0",
+  "updateEndpoint": "",
+  "user": {
+    "id": "usr_fixture",
+    "username": "operator",
+    "isAdmin": true
+  },
+  "native": {
+    "enabled": true,
+    "allowedModes": ["local", "mixed", "cloud"],
+    "limits": {
+      "inference": {
+        "maxInputCharacters": 2000000,
+        "maxMessages": 200,
+        "maxOutputTokens": 32768,
+        "requestsPerMinutePerDevice": 60,
+        "dailyTokenBudgetPerUser": 0,
+        "maxConcurrentRequests": 3
+      },
+      "cloudTools": {
+        "enabled": true,
+        "maxStagedFileBytes": 104857600,
+        "maxStagedFiles": 500,
+        "maxWorkspaceBytes": 1073741824
+      },
+      "cloudTasks": {
+        "enabled": true,
+        "maxConcurrentPerUser": 2,
+        "maxRunSeconds": 1800,
+        "maxAttachments": 40,
+        "maxAttachmentBytes": 104857600,
+        "allowModelOverride": true
+      },
+      "handoff": {
+        "enabled": true,
+        "bidirectional": true,
+        "maxFiles": 500,
+        "maxTotalBytes": 2147483648,
+        "transferTtlSeconds": 3600,
+        "allowAutomaticContinuation": true
+      }
+    }
+  },
+  "policy": {
+    "allowFullAccess": true,
+    "allowMcp": true,
+    "allowSubagents": true,
+    "requireComputerUseGrant": true,
+    "allowCloudTasks": true,
+    "allowAgentInitiatedMigration": true,
+    "allowComputerUse": true,
+    "allowAutomaticContinuation": true,
+    "maxSubagentParallelism": 3
+  },
+  "capabilities": {
+    "localMode": true,
+    "mixedMode": true,
+    "cloudMode": true,
+    "cloudTools": true,
+    "cloudTasks": true,
+    "handoffToCloud": true,
+    "handoffToDesktop": true,
+    "inference": true,
+    "customAgents": true,
+    "attachments": true
+  },
+  "defaultModel": "cmd:deepseek/deepseek-v4.1-flash",
+  "titleModel": "cmd:qwen/qwen3.5-9b",
+  "defaultCloudTaskModel": "cmd:deepseek/deepseek-v4.1-flash"
+}

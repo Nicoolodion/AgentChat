@@ -18,6 +18,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "@native-protocol": path.resolve(__dirname, "./packages/native-protocol/src/index.ts"),
     },
   },
 });

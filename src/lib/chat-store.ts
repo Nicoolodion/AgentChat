@@ -19,7 +19,10 @@ import {
 import { prisma } from "@/lib/prisma";
 import { deleteHostWorkspace } from "@/lib/agent/workspace";
 
-type ChatWithLatestMessage = Chat & { messages: Message[] };
+type ChatWithLatestMessage = Chat & {
+  messages: Message[];
+  ownerDevice?: { name: string } | null;
+};
 
 /**
  * Validate + normalize a persisted ChatToolCall JSON array. Older rows only
@@ -119,8 +122,12 @@ function safeJson(s: string): unknown {
   }
 }
 
-function chatToListItem(chat: ChatWithLatestMessage, userKey: Buffer): ChatListItem {
-  const latest = chat.messages[0];
+function chatToListItem(
+  chat: ChatWithLatestMessage,
+  userKey: Buffer,
+  previewMessage?: { encryptedContent: string } | null,
+): ChatListItem {
+  const latest = previewMessage ?? chat.messages[0];
   const preview = latest
     ? decryptString(latest.encryptedContent, userKey).slice(0, 120)
     : "No messages yet";
@@ -135,6 +142,11 @@ function chatToListItem(chat: ChatWithLatestMessage, userKey: Buffer): ChatListI
     createdAt: chat.createdAt.toISOString(),
     updatedAt: chat.updatedAt.toISOString(),
     lastMessagePreview: preview,
+    ownerKind: chat.ownerKind === "desktop" ? "desktop" : "cloud",
+    ownerDeviceId: chat.ownerDeviceId ?? null,
+    ownerDeviceName: chat.ownerDevice?.name ?? null,
+    detachedAt: chat.detachedAt ? chat.detachedAt.toISOString() : null,
+    clientOrigin: chat.clientOrigin ?? null,
   };
 }
 
@@ -206,6 +218,7 @@ export async function listChatsForUser(
   const chats = await prisma.chat.findMany({
     where: {
       userId,
+      nativeStaging: false,
       ...(cursor
         ? {
             OR: [
@@ -222,16 +235,35 @@ export async function listChatsForUser(
         orderBy: { createdAt: "desc" },
         take: 1,
       },
+      ownerDevice: { select: { name: true } },
     },
   });
   // Drop the extra row used only to detect "has more".
   const hasMore = chats.length > limit;
   if (hasMore) chats.pop();
 
+  // Preview the active branch leaf rather than whichever sibling row was
+  // written last (rerolls/edits leave hidden siblings with newer timestamps).
+  const activeLeafIds = chats
+    .map((chat) => chat.activeLeafId)
+    .filter((id): id is string => Boolean(id));
+  const previewById = new Map<string, { id: string; encryptedContent: string }>();
+  if (activeLeafIds.length > 0) {
+    const previewRows = await prisma.message.findMany({
+      where: { id: { in: activeLeafIds } },
+      select: { id: true, encryptedContent: true },
+    });
+    for (const row of previewRows) previewById.set(row.id, row);
+  }
+
   const items = chats
     .map((chat) => {
       try {
-        return chatToListItem(chat, userKey);
+        return chatToListItem(
+          chat,
+          userKey,
+          chat.activeLeafId ? previewById.get(chat.activeLeafId) ?? chat.messages[0] : chat.messages[0],
+        );
       } catch {
         return null;
       }
@@ -252,7 +284,7 @@ export async function getChatDetailForUser(
   userKey: Buffer,
 ): Promise<ChatDetail | null> {
   const chat = await prisma.chat.findFirst({
-    where: { id: chatId, userId },
+    where: { id: chatId, userId, nativeStaging: false },
     include: {
       messages: {
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -260,6 +292,7 @@ export async function getChatDetailForUser(
       agentSession: {
         select: { id: true, status: true },
       },
+      ownerDevice: { select: { name: true } },
     },
   });
 
@@ -292,6 +325,11 @@ export async function getChatDetailForUser(
     agentSession: chat.agentSession
       ? { id: chat.agentSession.id, status: chat.agentSession.status }
       : null,
+    ownerKind: chat.ownerKind === "desktop" ? "desktop" : "cloud",
+    ownerDeviceId: chat.ownerDeviceId ?? null,
+    ownerDeviceName: chat.ownerDevice?.name ?? null,
+    detachedAt: chat.detachedAt ? chat.detachedAt.toISOString() : null,
+    clientOrigin: chat.clientOrigin ?? null,
   };
 }
 
@@ -305,8 +343,8 @@ export async function updateChatSettingsForUser(input: {
   customAgentId?: string | null;
 }): Promise<ChatDetail | null> {
   const existing = await prisma.chat.findFirst({
-    where: { id: input.chatId, userId: input.userId },
-    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } } },
+    where: { id: input.chatId, userId: input.userId, nativeStaging: false },
+    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } }, ownerDevice: { select: { name: true } } },
   });
 
   if (!existing) return null;
@@ -329,7 +367,7 @@ export async function updateChatSettingsForUser(input: {
           ? existing.customAgentId
           : input.customAgentId,
     },
-    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } } },
+    include: { messages: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] }, agentSession: { select: { id: true, status: true } }, ownerDevice: { select: { name: true } } },
   });
 
   const activePath = buildActivePath(updated.messages, updated.activeLeafId);
@@ -363,12 +401,17 @@ export async function updateChatSettingsForUser(input: {
     agentSession: updated.agentSession
       ? { id: updated.agentSession.id, status: updated.agentSession.status }
       : null,
+    ownerKind: updated.ownerKind === "desktop" ? "desktop" : "cloud",
+    ownerDeviceId: updated.ownerDeviceId ?? null,
+    ownerDeviceName: updated.ownerDevice?.name ?? null,
+    detachedAt: updated.detachedAt ? updated.detachedAt.toISOString() : null,
+    clientOrigin: updated.clientOrigin ?? null,
   };
 }
 
 export async function deleteChatForUser(userId: string, chatId: string): Promise<boolean> {
   const chat = await prisma.chat.findFirst({
-    where: { id: chatId, userId },
+    where: { id: chatId, userId, nativeStaging: false },
     include: { agentSession: { select: { id: true } } },
   });
   if (!chat) return false;
@@ -506,12 +549,12 @@ export async function appendMessageToChat(input: {
 }
 
 export async function getChatByIdForUser(userId: string, chatId: string): Promise<Chat | null> {
-  return prisma.chat.findFirst({ where: { id: chatId, userId } });
+  return prisma.chat.findFirst({ where: { id: chatId, userId, nativeStaging: false } });
 }
 
 export async function getChatWithAgentSessionByIdForUser(userId: string, chatId: string): Promise<(Chat & { agentSession: { id: string; status: string } | null }) | null> {
   return prisma.chat.findFirst({
-    where: { id: chatId, userId },
+    where: { id: chatId, userId, nativeStaging: false },
     include: { agentSession: { select: { id: true, status: true } } },
   });
 }

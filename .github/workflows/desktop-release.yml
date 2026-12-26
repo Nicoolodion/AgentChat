@@ -1,0 +1,95 @@
+name: desktop-release
+
+# Signed release builds of the native Tauri desktop app, triggered by
+# `desktop-v*` tags (e.g. desktop-v0.1.0). Separate from the app/sandbox/webhook
+# container matrix in build-and-deploy.yml.
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. desktop-v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-24.04
+            args: ""
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop-app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-app/src-tauri -> target
+
+      - name: Install desktop renderer dependencies
+        working-directory: desktop-app
+        run: npm ci
+
+      - name: Renderer typecheck
+        working-directory: desktop-app
+        run: npm run typecheck
+
+      - name: Validate protocol fixtures (Rust core)
+        working-directory: desktop-app/src-tauri
+        run: cargo test -p agentchat-core
+
+      - name: Build and publish Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop-app
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "AgentChat Desktop ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: |
+            AgentChat desktop release (${{ github.event.inputs.tag || github.ref_name }}).
+            Local engine, mixed-mode cloud tools, cloud tasks and bidirectional handoff.
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

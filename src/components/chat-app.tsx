@@ -35,6 +35,7 @@ import {
   Zap,
   Activity,
   Menu,
+  MonitorSmartphone,
   PanelLeftClose,
   PanelLeftOpen,
   Square,
@@ -59,6 +60,7 @@ import { AgentFileExplorer } from "@/components/agent/AgentFileExplorer";
 import type { CharacterChangeReport, CharacterSection } from "@/lib/character/card";
 import { useCharacterSheet } from "@/lib/character/use-character-sheet";
 import { useFocusTrap } from "@/components/admin/admin-ui";
+import { ConnectedDevicesModal } from "@/components/connected-devices-modal";
 
 import type {
   AgentMode,
@@ -888,6 +890,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   const [chatsNextCursor, setChatsNextCursor] = useState<string | null>(null);
   const [loadingMoreChats, setLoadingMoreChats] = useState(false);
   const [activeChat, setActiveChat] = useState<ChatDetail | null>(null);
+  const desktopOwned = activeChat?.ownerKind === "desktop";
   const [messageInput, setMessageInput] = useState("");
   // Editing a user message does not delete the old branch: the next send
   // creates a new user sibling under the edited message's parent.
@@ -929,6 +932,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
   // Custom Agents: user-defined presets selectable instead of a bare model.
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
   const [agentsModalOpen, setAgentsModalOpen] = useState(false);
+  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   // Character experience state: the bottom-right section list re-reads when
   // `characterRefreshKey` bumps (agent wrote a file / user saved), the editor
   // overlay tracks the selected section, and the left rail defaults to Chat.
@@ -2101,6 +2105,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
 
   // ── Send message ─────────────────────────────────────────────────────────
   async function sendMessage() {
+    if (desktopOwned) return;
     if (
       !activeChat ||
       stream.sending ||
@@ -2442,6 +2447,15 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               >
                 <FolderLock className="mt-px h-4 w-4" />
               </a>
+              <button
+                type="button"
+                onClick={() => setDevicesModalOpen(true)}
+                aria-label="Connected devices"
+                title="Connected devices"
+                className="rounded-sm p-2 text-slate-500 transition hover:bg-surface-soft hover:text-accent"
+              >
+                <MonitorSmartphone className="mt-px h-4 w-4" />
+              </button>
             </div>
           ) : (
             <>
@@ -2498,6 +2512,20 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               E2EE
             </span>
           </a>
+
+          <button
+            type="button"
+            onClick={() => setDevicesModalOpen(true)}
+            className="mx-4 mb-3 flex w-[calc(100%-2rem)] items-center justify-between border border-line bg-surface px-3 py-2 text-left text-xs text-slate-300 transition hover:border-accent/40 hover:text-white"
+          >
+            <span className="flex items-center gap-2">
+              <MonitorSmartphone className="h-3.5 w-3.5 text-slate-500" />
+              Connected devices
+            </span>
+            <span className="font-mono text-[8px] uppercase tracking-[0.16em] text-slate-600">
+              native
+            </span>
+          </button>
 
           {/* Character mode: navbar switching the left rail between the character
               chat list (default) and the list of Character agents. */}
@@ -2664,6 +2692,23 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 </div>
                 <div className="mt-1 flex items-center gap-2 font-mono text-[10px] text-slate-500">
                   <span>{prettyDate(c.updatedAt)}</span>
+                  {c.ownerKind === "desktop" && (
+                    <span
+                      className="inline-flex items-center gap-1 border border-warn/30 bg-warn/10 px-1 py-px text-[9px] font-medium text-warn"
+                      title="This chat is on your desktop device"
+                    >
+                      <MonitorSmartphone className="h-2.5 w-2.5" />
+                      desktop
+                    </span>
+                  )}
+                  {c.clientOrigin === "native_task" && (
+                    <span
+                      className="inline-flex items-center gap-1 border border-accent/30 bg-accent/10 px-1 py-px text-[9px] font-medium text-accent"
+                      title="Cloud task started from the desktop app"
+                    >
+                      cloud task
+                    </span>
+                  )}
                   {activeRunChats[c.id] && activeChat?.id !== c.id && (
                     <span className="inline-flex items-center gap-1 border border-agent/30 bg-agent-dim/20 px-1 py-px font-mono text-[9px] font-medium text-agent" title={`Agent ${activeRunChats[c.id]!.status} in background`}>
                       <span className="relative flex h-1 w-1">
@@ -3135,6 +3180,20 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               </div>
             )}
 
+            {desktopOwned && (
+              <div className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn">
+                <span className="flex items-center gap-2">
+                  <MonitorSmartphone className="h-3.5 w-3.5" />
+                  This chat is currently on your desktop device
+                  {activeChat?.ownerDeviceName ? ` (${activeChat.ownerDeviceName})` : ""}. History is
+                  read-only here until it is returned to the cloud.
+                </span>
+                <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-warn/70">
+                  read-only
+                </span>
+              </div>
+            )}
+
             {/* Composer — resizable via the drag handle on its top edge; with
                 auto-grow on it follows the typed content up to the same max,
                 then the textarea scrolls internally. */}
@@ -3215,6 +3274,7 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
               <textarea
                 value={messageInput}
                 onChange={(e) => setMessageInput(e.target.value)}
+                disabled={desktopOwned}
                 aria-label="Message composer"
                 onPaste={(e) => {
                   // Allow pasting images directly into the composer (mirrors the
@@ -3253,9 +3313,11 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
                 }}
                 ref={composerTextareaRef}
                 placeholder={
-                  agent.isAgentMode
-                    ? "Ask the agent to create documents, analyze files, write code, search the web..."
-                    : "Ask anything, or drop/paste images/docs/PDFs here. Enter sends, Shift+Enter newline."
+                  desktopOwned
+                    ? "Read-only: return this chat from your desktop app to continue on the web."
+                    : agent.isAgentMode
+                      ? "Ask the agent to create documents, analyze files, write code, search the web..."
+                      : "Ask anything, or drop/paste images/docs/PDFs here. Enter sends, Shift+Enter newline."
                 }
                 className={cn(
                   "min-h-0 w-full flex-1 resize-none bg-transparent px-3 pb-2 pt-3.5 text-sm leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 sm:text-base",
@@ -3584,6 +3646,12 @@ export function ChatApp({ initialChatId }: { initialChatId: string }) {
           </div>
         </div>
       )}
+
+      {/* Connected devices (native apps + browser sessions) */}
+      <ConnectedDevicesModal
+        open={devicesModalOpen}
+        onClose={() => setDevicesModalOpen(false)}
+      />
 
       {/* Attachment preview (user uploads) */}
       {previewAttachment && (

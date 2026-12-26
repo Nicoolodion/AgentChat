@@ -36,9 +36,9 @@ async function authorize(
   const { sessionId } = await context.params;
   const session = await prisma.agentSession.findUnique({
     where: { id: sessionId },
-    select: { id: true, userId: true, chatId: true },
+    select: { id: true, userId: true, chatId: true, chat: { select: { nativeStaging: true } } },
   });
-  if (!session) {
+  if (!session || !session.chat || session.chat.nativeStaging) {
     return {
       ok: false,
       response: NextResponse.json(

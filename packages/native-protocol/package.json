@@ -1,0 +1,13 @@
+{
+  "name": "@agentchat/native-protocol",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Dependency-free shared protocol types and fixtures for the AgentChat native desktop app.",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./fixtures/*": "./fixtures/*"
+  }
+}

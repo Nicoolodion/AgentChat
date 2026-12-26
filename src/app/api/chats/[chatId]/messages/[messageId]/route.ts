@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { deleteMessageForUser, getChatByIdForUser } from "@/lib/chat-store";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 
 export async function DELETE(
   request: Request,
@@ -22,6 +23,9 @@ export async function DELETE(
     if (!chat) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
+
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const deleted = await deleteMessageForUser(auth.userId, chatId, messageId);
     if (!deleted) {

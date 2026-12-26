@@ -39,9 +39,13 @@ export async function GET(
     }
 
     const { sessionId } = await context.params;
-    const session = await prisma.agentSession.findUnique({ where: { id: sessionId } });
+    const session = await prisma.agentSession.findUnique({
+      where: { id: sessionId },
+      include: { chat: { select: { nativeStaging: true } } },
+    });
     if (!session) return jsonError("Session not found", 404);
     if (session.userId !== auth.userId) return jsonError("Access denied", 403);
+    if (!session.chat || session.chat.nativeStaging) return jsonError("Session not found", 404);
 
     const { searchParams } = new URL(request.url);
     const filePath = searchParams.get("path") ?? "";

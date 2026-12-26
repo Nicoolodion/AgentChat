@@ -1,0 +1,25 @@
+{
+  "id": 42,
+  "type": "cloud_task.completed",
+  "deviceId": "dev_fixture",
+  "payload": {
+    "task": {
+      "id": "ctask_fixture",
+      "title": "Summarize the brief",
+      "status": "done",
+      "parentLocalChatId": "local_fixture",
+      "cloudChatId": "chat_cloud_fixture",
+      "agentSessionId": "sess_fixture",
+      "wakeOnComplete": true,
+      "createdAt": "2026-12-26T12:00:00.000Z",
+      "startedAt": "2026-12-26T12:00:01.000Z",
+      "completedAt": "2026-12-26T12:03:00.000Z",
+      "errorMessage": null
+    },
+    "resultSummary": "Created output/summary.docx",
+    "artifactCount": 1,
+    "cloudChatId": "chat_cloud_fixture"
+  },
+  "createdAt": "2026-12-26T12:03:00.000Z",
+  "expiresAt": "2027-01-25T12:03:00.000Z"
+}

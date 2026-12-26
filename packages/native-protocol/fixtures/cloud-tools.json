@@ -1,0 +1,40 @@
+{
+  "tools": [
+    {
+      "name": "cloud_file_read",
+      "toolName": "file_read",
+      "description": "Read a text/code file in the cloud workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Relative path within workspace" },
+          "encoding": { "type": "string", "enum": ["utf8", "base64"], "default": "utf8" }
+        },
+        "required": ["path"]
+      },
+      "category": "filesystem",
+      "sideEffects": false,
+      "readOnly": true
+    },
+    {
+      "name": "cloud_send_email",
+      "toolName": "send_email",
+      "description": "Send an email with optional workspace-file attachments.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "to": { "type": "string" },
+          "subject": { "type": "string" },
+          "attachments": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "category": "email",
+      "sideEffects": true,
+      "readOnly": false
+    }
+  ],
+  "enabled": true,
+  "maxStagedFileBytes": 104857600,
+  "maxStagedFiles": 500,
+  "maxWorkspaceBytes": 1073741824
+}

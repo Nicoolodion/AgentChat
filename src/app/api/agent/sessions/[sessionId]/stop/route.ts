@@ -4,6 +4,7 @@ import { resolveAuthContext } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { agentSignals, requestGracefulStop } from "@/lib/agent/runner-store";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 
 /**
  * POST /api/agent/sessions/:sessionId/stop
@@ -34,6 +35,12 @@ export async function POST(
     }
     if (session.userId !== auth.userId) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
+
+    const chat = await prisma.chat.findUnique({ where: { id: session.chatId } });
+    if (chat) {
+      const ownershipBlock = await getChatWriteBlock(chat);
+      if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
     }
 
     // Optional graceful mode: finish the in-flight tool, then stop at the next

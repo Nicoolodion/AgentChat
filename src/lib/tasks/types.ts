@@ -1,4 +1,4 @@
-export type TaskSource = "mobile" | "email" | "desktop";
+export type TaskSource = "mobile" | "email" | "desktop" | "native";
 
 export type CreateTaskInput = {
   userId: string;
@@ -10,6 +10,10 @@ export type CreateTaskInput = {
   emailAddress?: string | null;
   emailThreadId?: string | null;
   attachmentIds?: string[];
+  /** Optional explicit chat title (defaults to the prompt preview). */
+  title?: string | null;
+  /** Chat.clientOrigin marker, e.g. "native_task" for desktop cloud tasks. */
+  clientOrigin?: string | null;
 };
 
 export type CreateTaskResult = {

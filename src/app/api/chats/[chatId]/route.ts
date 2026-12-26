@@ -10,6 +10,8 @@ import { getCustomAgentForUser } from "@/lib/custom-agents";
 import { isAdminIdentity } from "@/lib/admin";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
+import { getChatByIdForUser } from "@/lib/chat-store";
 import { isModelAllowedForViewer, normalizeDefaultModel } from "@/lib/providers";
 
 const updateSchema = z.object({
@@ -57,6 +59,14 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid update payload." }, { status: 400 });
   }
 
+  const { chatId } = await context.params;
+  const existingChat = await getChatByIdForUser(auth.userId, chatId);
+  if (!existingChat) {
+    return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+  }
+  const ownershipBlock = await getChatWriteBlock(existingChat);
+  if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
+
   if (
     parsed.data.model &&
     !isModelAllowedForViewer(normalizeDefaultModel(parsed.data.model), isAdminIdentity(auth))
@@ -71,7 +81,6 @@ export async function PATCH(
     return NextResponse.json({ error: "Custom agent not found." }, { status: 404 });
   }
 
-  const { chatId } = await context.params;
   const updated = await updateChatSettingsForUser({
     userId: auth.userId,
     chatId,
@@ -102,6 +111,13 @@ export async function DELETE(
   }
 
   const { chatId } = await context.params;
+  const existingChat = await getChatByIdForUser(auth.userId, chatId);
+  if (!existingChat) {
+    return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+  }
+  const ownershipBlock = await getChatWriteBlock(existingChat);
+  if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
+
   const deleted = await deleteChatForUser(auth.userId, chatId);
   if (!deleted) {
     return NextResponse.json({ error: "Chat not found" }, { status: 404 });

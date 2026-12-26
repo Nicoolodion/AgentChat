@@ -53,3 +53,8 @@ temp/web-fetch-godling-of-aliot.neocities.org_Cyoa_Mindslaver__b7a7acf1.md
 temp/web-fetch-gelbooru.com_index.php_c052aa9c.md
 temp/web-fetch-themindcontroller.neocities.org_cc625ff9.md
 ISSUES.md
+.kilo/
+
+# alternate package managers
+bun.lock
+bun.lockb

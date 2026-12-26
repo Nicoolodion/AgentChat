@@ -141,9 +141,10 @@ jobs:
           matches() { grep -Eq "$1" /tmp/changed.txt; }
 
           # The app image is built from the repo root (context .) and only
-          # docker-sandbox/ and deploy/ + CI files are irrelevant to it. Any
-          # other file may change the app image, so build it.
-          if [ -n "$(grep -Ev '^(docker-sandbox/|deploy/|\.github/)' /tmp/changed.txt || true)" ]; then
+          # docker-sandbox/, deploy/, CI files and the standalone desktop app
+          # are irrelevant to it. Any other file may change the app image, so
+          # build it.
+          if [ -n "$(grep -Ev '^(docker-sandbox/|deploy/|\.github/|desktop-app/)' /tmp/changed.txt || true)" ]; then
             app=true
           else
             app=false
@@ -419,7 +420,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies

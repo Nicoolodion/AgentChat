@@ -4,6 +4,7 @@ import { z } from "zod";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { importCharacterFile } from "@/lib/character/store";
 
 export const runtime = "nodejs";
@@ -38,8 +39,9 @@ async function authorize(
   const { sessionId } = await context.params;
   const session = await prisma.agentSession.findUnique({
     where: { id: sessionId },
+    include: { chat: true },
   });
-  if (!session) {
+  if (!session || !session.chat || session.chat.nativeStaging) {
     return {
       ok: false,
       response: NextResponse.json(
@@ -54,6 +56,9 @@ async function authorize(
       response: NextResponse.json({ error: "Access denied" }, { status: 403 }),
     };
   }
+
+  const ownershipBlock = await getChatWriteBlock(session.chat);
+  if (ownershipBlock) return { ok: false, response: chatWriteBlockJson(ownershipBlock) };
 
   return { ok: true, sessionId };
 }

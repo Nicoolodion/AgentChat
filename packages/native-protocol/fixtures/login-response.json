@@ -1,0 +1,30 @@
+{
+  "user": {
+    "id": "usr_fixture",
+    "username": "operator",
+    "isAdmin": false
+  },
+  "device": {
+    "id": "dev_fixture",
+    "installId": "install-0123456789abcdef",
+    "name": "Workstation",
+    "platform": "linux",
+    "appVersion": "0.1.0",
+    "createdAt": "2026-12-26T12:00:00.000Z",
+    "lastSeenAt": "2026-12-26T12:00:00.000Z",
+    "revokedAt": null
+  },
+  "tokens": {
+    "tokenType": "Bearer",
+    "accessToken": "fixture-access-token",
+    "refreshToken": "fixture-refresh-token",
+    "accessExpiresAt": "2026-12-26T13:00:00.000Z",
+    "refreshExpiresAt": "2027-01-25T12:00:00.000Z"
+  },
+  "protocolVersion": 1,
+  "native": {
+    "enabled": true,
+    "minAppVersion": "0.1.0",
+    "allowedModes": ["local", "mixed", "cloud"]
+  }
+}

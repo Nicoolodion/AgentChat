@@ -1,0 +1,12 @@
+[
+  { "event": "start", "data": { "model": "cmd:deepseek/deepseek-v4.1-flash" } },
+  { "event": "reasoning_delta", "data": { "text": "Thinking about the draft." } },
+  { "event": "content_delta", "data": { "text": "Hello" } },
+  { "event": "content_delta", "data": { "text": " world" } },
+  { "event": "tool_call_delta", "data": { "index": 0, "id": "call_1", "name": "file_read", "argumentsDelta": "{\"path\":" } },
+  { "event": "tool_call_delta", "data": { "index": 0, "argumentsDelta": "\"README.md\"}" } },
+  { "event": "tool_call", "data": { "id": "call_1", "name": "file_read", "arguments": "{\"path\":\"README.md\"}" } },
+  { "event": "usage", "data": { "promptTokens": 100, "completionTokens": 25, "totalTokens": 125, "cachedTokens": 50 } },
+  { "event": "finish", "data": { "finishReason": "tool_calls" } },
+  { "event": "error", "data": { "code": "provider_error", "message": "upstream failed", "retryable": true } }
+]

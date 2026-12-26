@@ -19,7 +19,9 @@
       }
     ],
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@native-protocol": ["./packages/native-protocol/src/index.ts"],
+      "@native-protocol/*": ["./packages/native-protocol/src/*"]
     }
   },
   "include": [
@@ -30,5 +32,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "desktop-app", "android-app", "packages/native-protocol/fixtures"]
 }

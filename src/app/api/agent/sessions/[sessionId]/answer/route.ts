@@ -5,6 +5,7 @@ import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
 import { answerQuestion } from "@/lib/agent/ask-user";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 
 const answerSchema = z.object({
   questionId: z.string().min(1).max(200),
@@ -33,14 +34,17 @@ export async function POST(
     const { sessionId } = await context.params;
     const session = await prisma.agentSession.findUnique({
       where: { id: sessionId },
-      select: { userId: true },
+      select: { userId: true, chatId: true, chat: true },
     });
-    if (!session) {
+    if (!session || !session.chat) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
     }
     if (session.userId !== auth.userId) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
+
+    const ownershipBlock = await getChatWriteBlock(session.chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const parsed = answerSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {

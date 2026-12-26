@@ -22,6 +22,34 @@ export async function register() {
       }
     });
 
+    // Native desktop housekeeping: durable event inbox retention, dead device
+    // token rows, expired handoff transfers, stale staging workspaces and task
+    // link rows. Also resume handoff continuations interrupted by a crash.
+    const nativeHousekeeping = async () => {
+      const [{ cleanupExpiredNativeEvents }, { cleanupNativeTokens }, { cleanupExpiredHandoffs }, { cleanupExpiredNativeTasks }, { cleanupStaleNativeStaging }] =
+        await Promise.all([
+          import("@/lib/native/events"),
+          import("@/lib/native/device-auth"),
+          import("@/lib/native/handoffs"),
+          import("@/lib/native/cloud-tasks"),
+          import("@/lib/native/staging"),
+        ]);
+      await Promise.all([
+        cleanupExpiredNativeEvents().catch(() => 0),
+        cleanupNativeTokens().catch(() => 0),
+        cleanupExpiredHandoffs().catch(() => 0),
+        cleanupExpiredNativeTasks().catch(() => 0),
+      ]);
+      await cleanupStaleNativeStaging().catch(() => 0);
+    };
+    void nativeHousekeeping();
+    void import("@/lib/native/handoffs")
+      .then(({ resumePendingHandoffContinuations }) => resumePendingHandoffContinuations())
+      .then((count) => {
+        if (count > 0) console.log(`[Startup] Resumed ${count} pending handoff continuation(s)`);
+      })
+      .catch(() => undefined);
+
     // Wire up the task-completion notify dispatcher (email + ntfy) so finished
     // mobile/email tasks dispatch their notifications.
     const { registerNotifyDispatcher } = await import("@/lib/notify");
@@ -56,6 +84,16 @@ export async function register() {
     // safe and also ensures their workspaces eventually get cleaned up.
     setInterval(() => {
       void resetStuckSessions().catch(() => {});
+    }, 5 * 60 * 1000);
+
+    // Native housekeeping hourly + handoff continuation retries every 5 min.
+    setInterval(() => {
+      void nativeHousekeeping().catch(() => undefined);
+    }, 60 * 60 * 1000);
+    setInterval(() => {
+      void import("@/lib/native/handoffs")
+        .then(({ resumePendingHandoffContinuations }) => resumePendingHandoffContinuations())
+        .catch(() => undefined);
     }, 5 * 60 * 1000);
   }
 }

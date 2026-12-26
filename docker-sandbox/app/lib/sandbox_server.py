@@ -6,6 +6,7 @@ Provides isolated code execution, file operations, and document conversion.
 import argparse
 import base64
 import csv
+import errno
 import fcntl
 import hashlib
 import io
@@ -18,6 +19,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -31,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from flask import Flask, request, jsonify, Response
+from werkzeug.exceptions import BadRequest
 
 # Local helper module (same directory): persistent, streaming, leak-proof
 # Python execution. See python_exec.py for details.
@@ -301,6 +304,11 @@ def _check_auth() -> Optional[tuple]:
 @app.before_request
 def _validate_session_id() -> Optional[tuple]:
     if request.method != "POST":
+        return None
+    # Streaming uploads carry raw file bytes (a JSON file body included); do
+    # not parse/consume that body as a JSON command. The route validates its
+    # own session_id query parameter.
+    if request.path == "/file/stream":
         return None
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or "session_id" not in data:
@@ -1104,6 +1112,482 @@ def file_write() -> Response:
         return make_error("Invalid path", 400)
     except Exception as e:
         return make_error(f"Write failed: {e}", 500)
+
+
+# ── Streaming file transfer + recursive manifest ─────────────────────────────
+# Large handoff/staging transfers cannot ride the base64 JSON /file/write and
+# /file/read routes (memory + body-size blowup). These routes stream raw bytes
+# with a hard byte cap, atomic replace (temp file in the target directory),
+# optional SHA-256 verification, single-range resumable downloads, and a
+# recursive manifest (relative path, size, MIME, SHA-256) for the cloud bridge.
+# Every path goes through resolve_workspace_path (symlink-safe containment).
+
+SANDBOX_MAX_STREAM_BYTES = int(
+    os.environ.get("SANDBOX_MAX_STREAM_BYTES", str(1024 * 1024 * 1024))
+)
+SANDBOX_MANIFEST_MAX_FILES = int(os.environ.get("SANDBOX_MANIFEST_MAX_FILES", "5000"))
+_STREAM_CHUNK_BYTES = 256 * 1024
+_WORKSPACE_INTERNAL_NAMES = frozenset({".home", ".tmp", ".iso_migrated"})
+_BASE64_WHITESPACE = b" \t\r\n\v\f"
+
+
+class _StreamTooLarge(Exception):
+    pass
+
+
+class _StreamHashMismatch(Exception):
+    pass
+
+
+class _StreamBadRequest(Exception):
+    pass
+
+
+def _iter_decoded_upload_chunks(
+    chunks: Iterator[bytes], encoding: str, max_bytes: int
+) -> Iterator[bytes]:
+    """Decode an upload body chunk stream without buffering the whole payload.
+
+    Raw chunks pass through with a hard byte cap. Base64 accepts standard
+    whitespace between groups and enforces that padding only appears at the
+    very end: validating each chunk independently would otherwise let padding
+    followed by more data through when a chunk boundary splits them.
+    """
+    written = 0
+    if encoding != "base64":
+        for chunk in chunks:
+            if not chunk:
+                continue
+            written += len(chunk)
+            if written > max_bytes:
+                raise _StreamTooLarge()
+            yield chunk
+        return
+
+    pending = bytearray()
+    finished = False
+    for chunk in chunks:
+        if not chunk:
+            continue
+        cleaned = chunk.translate(None, _BASE64_WHITESPACE)
+        if not cleaned:
+            continue
+        if finished:
+            raise _StreamBadRequest("Invalid base64 payload: data after padding")
+        pending.extend(cleaned)
+        # Cap the encoded payload before decoding (4/3 overhead).
+        if len(pending) + written * 4 // 3 > (max_bytes * 4) // 3 + 8:
+            raise _StreamTooLarge()
+        usable = len(pending) - (len(pending) % 4)
+        if usable == 0:
+            continue
+        block = bytes(pending[:usable])
+        try:
+            data = base64.b64decode(block, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise _StreamBadRequest(f"Invalid base64 payload: {exc}") from exc
+        del pending[:usable]
+        if b"=" in block:
+            finished = True
+            if pending:
+                raise _StreamBadRequest("Invalid base64 payload: data after padding")
+        written += len(data)
+        if written > max_bytes:
+            raise _StreamTooLarge()
+        yield data
+    if finished:
+        return
+    if pending:
+        raise _StreamBadRequest("Invalid base64 payload: truncated group")
+
+
+def _stream_session_id() -> Optional[str]:
+    """Validate the session_id supplied via query string on streaming routes."""
+    sid = request.args.get("session_id", "default")
+    if sid == "default":
+        return sid
+    if not isinstance(sid, str) or not _VALID_SESSION_ID_RE.match(sid):
+        return None
+    return sid
+
+
+def _stream_path_arg() -> str:
+    path = request.args.get("path", "")
+    if not path or "\x00" in path:
+        raise _StreamBadRequest("Missing or invalid 'path' query parameter")
+    return path
+
+
+@app.route("/file/stream", methods=["POST"])
+def file_stream_upload() -> Response:
+    """Raw streaming upload with atomic replace + optional sha256 verification.
+
+    Query params: session_id, path, encoding=raw|base64, sha256 (optional, or
+    the X-Sandbox-Sha256 header). Body is the raw file bytes (or base64 text).
+    A per-file cap prevents unbounded disk writes. The target path must stay
+    inside the session workspace (resolve_workspace_path).
+    """
+    session_id = _stream_session_id()
+    if session_id is None:
+        return make_error("Invalid session_id; must match ^[A-Za-z0-9_-]{8,128}$", 400)
+    try:
+        file_path = _stream_path_arg()
+    except _StreamBadRequest as exc:
+        return make_error(str(exc), 400)
+
+    encoding = request.args.get("encoding", "raw")
+    if encoding not in ("raw", "base64"):
+        return make_error("Unsupported encoding; use raw or base64", 400)
+
+    expected_sha = (
+        request.headers.get("X-Sandbox-Sha256") or request.args.get("sha256") or ""
+    ).strip().lower()
+    if expected_sha and not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return make_error("Invalid sha256; expected 64 lowercase hex characters", 400)
+
+    ensure_session_dirs(session_id)
+    _fix_alloc_ownership(session_id, file_path)
+
+    hasher = hashlib.sha256()
+    written = 0
+    tmp_path: Optional[Path] = None
+    try:
+        with as_session_uid(session_id):
+            target = resolve_workspace_path(session_id, file_path)
+            if target.exists() and target.is_dir():
+                return make_error("Path is a directory", 400)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.parent / f".upload-{uuid.uuid4().hex}.tmp"
+
+            with open(tmp_path, "wb") as handle:
+                for data in _iter_decoded_upload_chunks(
+                    request.stream, encoding, SANDBOX_MAX_STREAM_BYTES
+                ):
+                    written += len(data)
+                    hasher.update(data)
+                    handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            digest = hasher.hexdigest()
+            if expected_sha and digest != expected_sha:
+                raise _StreamHashMismatch()
+            os.replace(tmp_path, target)
+            os.chmod(target, 0o600)
+            tmp_path = None
+            return make_success({
+                "path": str(target),
+                "size": written,
+                "sha256": digest,
+            })
+    except _StreamTooLarge:
+        return make_error(
+            f"Upload exceeds the {SANDBOX_MAX_STREAM_BYTES}-byte streaming file cap", 413
+        )
+    except _StreamHashMismatch:
+        return make_error("SHA-256 mismatch: uploaded bytes differ from the expected digest", 422)
+    except _StreamBadRequest as exc:
+        return make_error(str(exc), 400)
+    except PermissionError:
+        return make_error("Permission denied", 403)
+    except (IsADirectoryError, NotADirectoryError):
+        return make_error("Invalid path", 400)
+    except ValueError:
+        return make_error("Invalid path", 400)
+    except Exception:  # noqa: BLE001
+        logger.exception("[stream] unexpected upload failure")
+        return make_error("Stream upload failed", 500)
+    finally:
+        if tmp_path is not None:
+            try:
+                with as_session_uid(session_id):
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@app.route("/file/download", methods=["GET"])
+def file_download() -> Response:
+    """Raw streaming download with optional single-range resume support.
+
+    Query params: session_id, path. Returns application/octet-stream with
+    Content-Length/Accept-Ranges; a valid `Range: bytes=start-end` request
+    answers 206 with Content-Range (invalid ranges => 416).
+    """
+    session_id = _stream_session_id()
+    if session_id is None:
+        return make_error("Invalid session_id; must match ^[A-Za-z0-9_-]{8,128}$", 400)
+    try:
+        file_path = _stream_path_arg()
+    except _StreamBadRequest as exc:
+        return make_error(str(exc), 400)
+
+    ensure_session_dirs(session_id)
+    _fix_alloc_ownership(session_id, file_path)
+
+    handle = None
+    try:
+        with as_session_uid(session_id):
+            target = resolve_workspace_path(session_id, file_path)
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            try:
+                fd = os.open(target, open_flags)
+            except FileNotFoundError:
+                return make_error("File not found", 404)
+            except PermissionError:
+                return make_error("Permission denied", 403)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    return make_error("Invalid path", 400)
+                raise
+            try:
+                file_stat = os.fstat(fd)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    os.close(fd)
+                    return make_error("Path is not a file", 400)
+                handle = os.fdopen(fd, "rb")
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            size = file_stat.st_size
+    except PermissionError:
+        return make_error("Permission denied", 403)
+    except (NotADirectoryError, IsADirectoryError):
+        return make_error("Invalid path", 400)
+    except ValueError:
+        return make_error("Invalid path", 400)
+    except Exception:  # noqa: BLE001
+        logger.exception("[download] unexpected failure")
+        return make_error("Download failed", 500)
+
+    def _range_error(message: str) -> tuple[Response, int]:
+        handle.close()
+        response, status_code = make_error(message, 416)
+        response.headers["Content-Range"] = f"bytes */{size}"
+        return response, status_code
+
+    start = 0
+    end = size - 1
+    status = 200
+    range_header = request.headers.get("Range", "").strip()
+    if range_header:
+        match = re.fullmatch(r"(?i:bytes)=([0-9]*)-([0-9]*)", range_header)
+        if not match or (not match.group(1) and not match.group(2)):
+            return _range_error("Unsupported Range header")
+        try:
+            if match.group(1) == "":
+                # suffix range: last N bytes
+                suffix = int(match.group(2))
+                if suffix <= 0:
+                    return _range_error("Invalid Range header")
+                start = max(0, size - suffix)
+                end = size - 1
+            else:
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else size - 1
+        except ValueError:
+            return _range_error("Invalid Range header")
+        if start > end or start >= size:
+            return _range_error("Requested range not satisfiable")
+        end = min(end, size - 1)
+        status = 206
+
+    length = max(0, end - start + 1)
+
+    def generate():
+        try:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Sandbox-File-Size": str(size),
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return Response(generate(), status=status, headers=headers)
+
+
+@app.route("/file/manifest", methods=["POST"])
+def file_manifest() -> Response:
+    """Recursive workspace manifest: relative path, size, MIME and SHA-256.
+
+    Skips symlinks (prevents symlink escapes during handoff/staging), skips the
+    internal streaming temp files, and caps the number of entries.
+    """
+    try:
+        data = request.get_json(force=True)
+    except BadRequest:
+        return make_error("Invalid JSON body", 400)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return make_error("Request body must be a JSON object", 400)
+    session_id = data.get("session_id", "default")
+    if session_id != "default" and (
+        not isinstance(session_id, str) or not _VALID_SESSION_ID_RE.match(session_id)
+    ):
+        return make_error("Invalid session_id; must match ^[A-Za-z0-9_-]{8,128}$", 400)
+    sub_path = data.get("path", "/")
+    if sub_path is None or sub_path == "":
+        sub_path = "/"
+    if not isinstance(sub_path, str) or "\x00" in sub_path:
+        return make_error("Invalid 'path' field", 400)
+    try:
+        max_files = int(data.get("max_files", SANDBOX_MANIFEST_MAX_FILES))
+    except (TypeError, ValueError):
+        return make_error("Invalid 'max_files' field", 400)
+    max_files = max(1, min(max_files, 10000))
+
+    ensure_session_dirs(session_id)
+    _fix_alloc_ownership(session_id, sub_path)
+    try:
+        with as_session_uid(session_id):
+            root = resolve_workspace_path(session_id, sub_path)
+            if not root.exists():
+                return make_error("Directory not found", 404)
+            if not root.is_dir():
+                return make_error("Path is not a directory", 400)
+
+            workspace = resolve_workspace_path(session_id, "")
+            files: list[dict[str, Any]] = []
+            total_bytes = 0
+            truncated = False
+            walk_errors: list[OSError] = []
+
+            def on_walk_error(error: OSError) -> None:
+                if not isinstance(error, FileNotFoundError):
+                    walk_errors.append(error)
+
+            for current, dir_names, file_names in os.walk(
+                root, followlinks=False, onerror=on_walk_error
+            ):
+                dir_names.sort()
+                file_names.sort()
+                current_path = Path(current)
+                at_workspace_root = current_path == workspace
+                # Never descend into symlinked directories or (at the session
+                # root) sandbox-internal dirs like .home/.tmp: caches there can
+                # be huge and would otherwise exhaust max_files before real
+                # workspace files are listed.
+                dir_names[:] = [
+                    d
+                    for d in dir_names
+                    if not (current_path / d).is_symlink()
+                    and not (at_workspace_root and d in _WORKSPACE_INTERNAL_NAMES)
+                ]
+                for name in file_names:
+                    if len(files) >= max_files:
+                        truncated = True
+                        break
+                    if at_workspace_root and name in _WORKSPACE_INTERNAL_NAMES:
+                        continue
+                    if name.startswith(".upload-") and name.endswith(".tmp"):
+                        continue
+                    entry = current_path / name
+                    if entry.is_symlink():
+                        continue
+                    try:
+                        resolved = entry.resolve()
+                        resolved.relative_to(workspace)
+                    except (OSError, ValueError):
+                        continue
+                    try:
+                        fd = os.open(
+                            entry,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        )
+                    except FileNotFoundError:
+                        # Deleted concurrently; skip the stale directory entry.
+                        continue
+                    except PermissionError:
+                        raise
+                    except OSError:
+                        continue
+                    try:
+                        stat_before = os.fstat(fd)
+                        if not stat.S_ISREG(stat_before.st_mode):
+                            continue
+                        hasher = hashlib.sha256()
+                        size_read = 0
+                        with os.fdopen(fd, "rb") as entry_handle:
+                            fd = -1
+                            while True:
+                                chunk = entry_handle.read(_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                size_read += len(chunk)
+                                hasher.update(chunk)
+                            stat_after = os.fstat(entry_handle.fileno())
+                        if (
+                            stat_after.st_size != stat_before.st_size
+                            or stat_after.st_mtime_ns != stat_before.st_mtime_ns
+                            or size_read != stat_after.st_size
+                        ):
+                            # File changed while hashing; skip the unstable entry.
+                            continue
+                    except OSError:
+                        # Disappeared/changed type mid-read; skip it.
+                        continue
+                    finally:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    rel = entry.relative_to(workspace).as_posix()
+                    mime_type, _ = mimetypes.guess_type(str(entry))
+                    files.append({
+                        "path": rel,
+                        "size": stat_after.st_size,
+                        "mime_type": mime_type,
+                        "sha256": hasher.hexdigest(),
+                        "modified_at": datetime.fromtimestamp(stat_after.st_mtime).isoformat(),
+                    })
+                    total_bytes += stat_after.st_size
+                if truncated:
+                    break
+
+            if walk_errors:
+                raise walk_errors[0]
+            files.sort(key=lambda item: item["path"])
+            return make_success({
+                "files": files,
+                "total_bytes": total_bytes,
+                "truncated": truncated,
+            })
+    except PermissionError:
+        return make_error("Permission denied", 403)
+    except (NotADirectoryError, IsADirectoryError):
+        return make_error("Invalid path", 400)
+    except ValueError:
+        return make_error("Invalid path", 400)
+    except Exception:  # noqa: BLE001
+        logger.exception("[manifest] unexpected failure")
+        return make_error("Manifest failed", 500)
 
 
 @app.route("/file/list", methods=["POST"])

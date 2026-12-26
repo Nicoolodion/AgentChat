@@ -5,6 +5,11 @@ import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
 import {
+  chatWriteBlockJson,
+  getChatWriteBlock,
+  type ChatOwnershipFields,
+} from "@/lib/native/ownership";
+import {
   applyCharacterEdits,
   createEmptyCharacterCard,
   parseCharacterCard,
@@ -26,7 +31,7 @@ export const runtime = "nodejs";
 type RouteContext = { params: Promise<{ sessionId: string }> };
 
 type AuthResult =
-  | { ok: true; sessionId: string }
+  | { ok: true; sessionId: string; chat: ChatOwnershipFields }
   | { ok: false; response: NextResponse };
 
 async function authorize(
@@ -44,8 +49,9 @@ async function authorize(
   const { sessionId } = await context.params;
   const session = await prisma.agentSession.findUnique({
     where: { id: sessionId },
+    include: { chat: true },
   });
-  if (!session) {
+  if (!session || !session.chat || session.chat.nativeStaging) {
     return {
       ok: false,
       response: NextResponse.json(
@@ -61,7 +67,7 @@ async function authorize(
     };
   }
 
-  return { ok: true, sessionId };
+  return { ok: true, sessionId, chat: session.chat };
 }
 
 function json(data: unknown, init?: ResponseInit): NextResponse {
@@ -205,7 +211,9 @@ export async function PUT(request: Request, context: RouteContext) {
 
     const authResult = await authorize(request, context);
     if (!authResult.ok) return authResult.response;
-    const { sessionId } = authResult;
+    const { sessionId, chat } = authResult;
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const body = await request.json().catch(() => null);
     const parsed = putSchema.safeParse(body);
@@ -284,7 +292,9 @@ export async function POST(request: Request, context: RouteContext) {
 
     const authResult = await authorize(request, context);
     if (!authResult.ok) return authResult.response;
-    const { sessionId } = authResult;
+    const { sessionId, chat } = authResult;
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const body = await request.json().catch(() => null);
     const parsed = postSchema.safeParse(body);

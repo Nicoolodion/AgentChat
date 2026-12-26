@@ -1,6 +1,7 @@
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { sandboxFileWrite, SandboxError } from "@/lib/agent/sandbox";
 import { resolveHostWorkspaceFile, createHostWorkspace, getHostWorkspacePath } from "@/lib/agent/workspace";
 import { writeFile, mkdir } from "node:fs/promises";
@@ -37,9 +38,15 @@ export async function POST(
     }
 
     const { sessionId } = await context.params;
-    const session = await prisma.agentSession.findUnique({ where: { id: sessionId } });
+    const session = await prisma.agentSession.findUnique({
+      where: { id: sessionId },
+      include: { chat: true },
+    });
     if (!session) return jsonError("Session not found", 404);
     if (session.userId !== auth.userId) return jsonError("Access denied", 403);
+    if (!session.chat || session.chat.nativeStaging) return jsonError("Session not found", 404);
+    const ownershipBlock = await getChatWriteBlock(session.chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const formData = await request.formData();
     const files = formData.getAll("files");

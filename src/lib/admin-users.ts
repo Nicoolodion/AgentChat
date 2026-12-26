@@ -11,6 +11,7 @@ import { deleteHostWorkspace } from "@/lib/agent/workspace";
 import { adminUsername } from "@/lib/admin";
 import { deleteUserAttachmentData } from "@/lib/attachments";
 import { removeWorkspaceData } from "@/lib/filespace/storage";
+import { removeNativeHandoffDir } from "@/lib/native/storage";
 import { prisma } from "@/lib/prisma";
 
 export const ADMIN_USERS_PAGE_SIZE = 10;
@@ -119,9 +120,10 @@ export async function deleteUserAccount(targetId: string): Promise<DeleteUserRes
     return { ok: false, status: 400, error: "The admin account cannot be deleted." };
   }
 
-  const [sessions, chats] = await Promise.all([
+  const [sessions, chats, nativeHandoffs] = await Promise.all([
     prisma.agentSession.findMany({ where: { userId: targetId }, select: { id: true } }),
     prisma.chat.findMany({ where: { userId: targetId }, select: { id: true } }),
+    prisma.nativeHandoff.findMany({ where: { userId: targetId }, select: { id: true } }),
   ]);
 
   // Workspaces are keyed by agent-session id OR chat id depending on which
@@ -147,6 +149,11 @@ export async function deleteUserAccount(targetId: string): Promise<DeleteUserRes
     await deleteUserAttachmentData(targetId);
   } catch {
     // best-effort
+  }
+
+  // Native handoff transfer temp dirs (data/native-handoffs/<id>).
+  for (const handoff of nativeHandoffs) {
+    await removeNativeHandoffDir(handoff.id);
   }
 
   // Encrypted filespace ciphertext lives under data/filespace/<workspaceId>.

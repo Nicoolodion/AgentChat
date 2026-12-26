@@ -319,3 +319,40 @@ files, version history, trash, an activity log, previews and zip downloads.
   cross-member WK envelopes, invite-code wrapping, metadata AAD, file-key
   wrapping, multi-chunk round-trips, empty files, tampering/truncation/trailing
   data and workspace-id generation.
+
+## Native desktop app (Tauri) + `/api/native/v1` (new)
+
+A native Tauri 2 desktop client lives in `desktop-app/` with a shared TS
+protocol package in `packages/native-protocol/` (golden fixtures mirrored by
+Rust tests in `desktop-app/src-tauri/core/src/protocol.rs`). CI: `desktop-ci.yml`
+(renderer typecheck/build, Rust core tests, shell `cargo check` on Ubuntu with
+Tauri libs) and `desktop-release.yml` on `desktop-v*` tags.
+
+- **Server API:** `/api/native/v1/*` is bearer device-token only (no cookies/
+  CSRF) and requires `X-AgentChat-Protocol: 1`. Device auth rotates refresh
+  tokens; replay revokes the device (`device.revoked` durable event). Durable
+  events inbox SSE (`/events`) resumes via `Last-Event-ID`; native inference
+  gateway (`/inference/chat`, `/inference/title`) forwards `x-session-id` as
+  provider session affinity, with quotas/concurrency in `src/lib/native/quota.ts`.
+- **Staging + ownership:** Mixed-mode cloud tools run on hidden staging chats
+  (`nativeStaging`, `clientOrigin="native_staging"`) filtered from every web/
+  native list/message/session route. Handoffs move chats between cloud and a
+  device (`ownerKind="desktop"`, `ownerDeviceId`, `detachedAt`); detached chats
+  render read-only on the web and every write route checks
+  `getChatWriteBlock`/`chatWriteBlockJson` (409 `chat_owned_by_desktop` /
+  `handoff_state_conflict`). Browser shows a detached banner + device modal.
+- **Shared turn service:** `src/lib/agent/agent-turn-service.ts` runs the web
+  execute route and native cloud-mode routes (`providerSessionId: chatId`,
+  web `allowUserQuestions: true`, native headless false). `tool-executor.ts`
+  holds the shared `executeSandboxTool` (including ask_user/PDF/vision tools);
+  `tool-artifacts.ts` scans artifacts; `thinking-splitter.ts` holds splitters.
+- **Message branching compatibility:** upstream branching (`parentId`,
+  `activeLeafId`, `chat-tree.ts`) is respected by native transcript/handoff
+  exports/imports (active branch only, activeLeafId reset on import/stage
+  promotion) and chat list previews. Migration `20261226120000_add_native_desktop`
+  rebuilds `Chat` and must keep/copy `activeLeafId` when applied after upstream migrations.
+- **Admin/config:** native policy/limits live in `data/settings.json` `native`
+  block, edited in `/settings → Desktop app`; no new required env vars.
+  Deploy `/api/native/v1` on a subdomain without basic auth:
+  `deploy/nginx-chatapi.conf.example`. App image change detection ignores
+  `desktop-app/`; root tests require Node 22 (`node:sqlite`).

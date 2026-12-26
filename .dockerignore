@@ -23,6 +23,8 @@ tests
 docker-sandbox
 deploy
 android-app
+desktop-app/
 temp
 .bun
 bun.lock
+.kilo/

@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "chat_owned_by_desktop",
+    "message": "This chat is currently owned by your desktop app.",
+    "details": {
+      "chatId": "chat_fixture",
+      "ownerDeviceId": "dev_fixture"
+    }
+  }
+}

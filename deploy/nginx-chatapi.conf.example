@@ -1,0 +1,72 @@
+# Native desktop API — dedicated subdomain (no reverse-proxy basic auth)
+#
+# The desktop app authenticates with its own bearer device tokens
+# (Authorization: Bearer …) and sends X-AgentChat-Protocol: 1. Do NOT put
+# basic auth / auth_request in front of this subdomain: it would consume the
+# Authorization header before the app sees the bearer token.
+#
+# Point a separate DNS name (e.g. chatapi.example.com) at the same app service
+# and use this server block instead of the main web UI vhost. Only the native
+# API prefix and health endpoint are exposed; the cookie-authed web UI keeps
+# its usual host with its existing protection.
+#
+# SSE notes: every streaming route sets X-Accel-Buffering: no and sends
+# heartbeats every 15 s, but the proxy still needs buffering disabled and long
+# read timeouts (events inbox reconnects every 15 min; cloud runs can take 30+
+# min). Handoffs stream large files, so client_max_body_size must match the
+# handoff cap (default maxTotalBytes = 2 GiB).
+
+server {
+    listen 443 ssl http2;
+    server_name chatapi.example.com;
+
+    ssl_certificate     /etc/ssl/certs/chatapi.example.com.crt;
+    ssl_certificate_key /etc/ssl/private/chatapi.example.com.key;
+
+    # Handoff uploads (PUT /api/native/v1/handoffs/:id/files) and attachment
+    # uploads. Keep >= the admin handoff maxTotalBytes (2 GiB default).
+    client_max_body_size 2048m;
+    client_body_timeout 3600s;
+
+    # Do not leak framework/server details; the app already sets no-store on
+    # its native API responses.
+    server_tokens off;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+
+    # Native API (bearer-only, no CSRF, no cookies).
+    location /api/native/v1/ {
+        proxy_pass http://app:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        # Streaming responses (SSE: inference, cloud agent SSE, events inbox,
+        # re-attach stream) and long file transfers.
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        chunked_transfer_encoding on;
+
+        # SSE requires gzip off so frames flush immediately.
+        gzip off;
+    }
+
+    # Optional unauthenticated liveness endpoint used by the login screen.
+    location = /api/native/v1/health {
+        proxy_pass http://app:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_buffering off;
+    }
+
+    # Everything else on this host is not part of the native API.
+    location / {
+        return 404;
+    }
+}

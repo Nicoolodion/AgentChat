@@ -1,0 +1,34 @@
+{
+  "handoff": {
+    "id": "hnd_fixture",
+    "direction": "to_cloud",
+    "localChatId": "local_fixture",
+    "chatId": null,
+    "status": "uploading",
+    "autoContinue": true,
+    "manifest": {
+      "files": [
+        {
+          "path": "upload/brief.pdf",
+          "size": 12345,
+          "sha256": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+          "mimeType": "application/pdf"
+        }
+      ],
+      "totalBytes": 12345
+    },
+    "totalBytes": 12345,
+    "fileCount": 1,
+    "leaseExpiresAt": "2026-12-26T13:02:00.000Z",
+    "expiresAt": "2026-12-26T13:02:00.000Z",
+    "createdAt": "2026-12-26T12:02:00.000Z",
+    "completedAt": null,
+    "error": null
+  },
+  "files": {
+    "uploadUrl": "/api/native/v1/handoffs/hnd_fixture/files",
+    "commitUrl": "/api/native/v1/handoffs/hnd_fixture/commit",
+    "abortUrl": "/api/native/v1/handoffs/hnd_fixture/abort",
+    "statusUrl": "/api/native/v1/handoffs/hnd_fixture"
+  }
+}

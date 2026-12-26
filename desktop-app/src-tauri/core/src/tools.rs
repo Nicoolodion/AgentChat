@@ -1,0 +1,695 @@
+//! Local workspace confinement + local filesystem/shell tools.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::permissions::{ToolCategory, ToolRequest};
+
+pub const MAX_READ_BYTES: usize = 512 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_LIST_ENTRIES: usize = 2000;
+pub const SHELL_TIMEOUT_SECS: u64 = 60;
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub root: PathBuf,
+}
+
+impl Workspace {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, String> {
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(|e| format!("create workspace: {e}"))?;
+        let root = fs::canonicalize(&root).map_err(|e| format!("canonicalize workspace: {e}"))?;
+        let ws = Self { root };
+        for sub in ["upload", "output", "temp"] {
+            fs::create_dir_all(ws.root.join(sub)).map_err(|e| format!("create {sub}: {e}"))?;
+        }
+        Ok(ws)
+    }
+
+    /// Validate a client/model-supplied relative path. Rejects traversal,
+    /// absolute paths, backslashes, NUL/control characters and reserved names.
+    pub fn safe_relative(rel: &str) -> Result<PathBuf, String> {
+        if rel.is_empty() || rel.len() > 1024 {
+            return Err("path is empty or too long".into());
+        }
+        if rel.contains('\0') || rel.chars().any(|c| c.is_control()) {
+            return Err("path contains control characters".into());
+        }
+        if rel.contains('\\') || rel.starts_with('/') || rel.ends_with('/') {
+            return Err("path must be a relative POSIX file path".into());
+        }
+        let mut out = PathBuf::new();
+        for segment in rel.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err("path contains an invalid segment".into());
+            }
+            if segment.starts_with(".upload-") && segment.ends_with(".tmp") {
+                return Err("reserved temporary filename".into());
+            }
+            out.push(segment);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a relative path inside the workspace and verify (after
+    /// canonicalizing the nearest existing ancestor) that symlinks cannot
+    /// escape the workspace root.
+    pub fn resolve_existing(&self, rel: &str) -> Result<PathBuf, String> {
+        let relative = Self::safe_relative(rel)?;
+        let full = self.root.join(&relative);
+        let mut probe = full.clone();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                return Err("path escapes workspace".into());
+            };
+            if probe == self.root {
+                break;
+            }
+            probe = parent.to_path_buf();
+        }
+        let canonical_probe = fs::canonicalize(&probe).map_err(|e| format!("canonicalize: {e}"))?;
+        if !canonical_probe.starts_with(&self.root) {
+            return Err("path escapes workspace".into());
+        }
+        // If the final path exists, canonicalize it and re-check.
+        if full.exists() {
+            let canonical_full = fs::canonicalize(&full).map_err(|e| format!("canonicalize: {e}"))?;
+            if !canonical_full.starts_with(&self.root) {
+                return Err("symlink escapes workspace".into());
+            }
+            return Ok(canonical_full);
+        }
+        Ok(full)
+    }
+
+    /// Remove everything inside the workspace and recreate the standard
+    /// upload/output/temp directories. Symlinks are unlinked without following.
+    pub fn clear_contents(&self) -> Result<(), String> {
+        let entries = fs::read_dir(&self.root).map_err(|e| format!("read workspace: {e}"))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&path).map_err(|e| format!("remove symlink: {e}"))?;
+            } else if meta.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| format!("remove dir: {e}"))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| format!("remove file: {e}"))?;
+            }
+        }
+        for sub in ["upload", "output", "temp"] {
+            fs::create_dir_all(self.root.join(sub))
+                .map_err(|e| format!("create {sub}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve_for_write(&self, rel: &str) -> Result<PathBuf, String> {
+        let relative = Self::safe_relative(rel)?;
+        // First check existing ancestor cannot be an escaping symlink.
+        let full = self.root.join(&relative);
+        let mut ancestor = full.parent().map(|p| p.to_path_buf());
+        while let Some(p) = ancestor {
+            if p.exists() {
+                let canonical = fs::canonicalize(&p).map_err(|e| format!("canonicalize: {e}"))?;
+                if !canonical.starts_with(&self.root) {
+                    return Err("path escapes workspace".into());
+                }
+                break;
+            }
+            if p == self.root {
+                break;
+            }
+            ancestor = p.parent().map(|x| x.to_path_buf());
+        }
+        if full.exists() && full.is_dir() {
+            return Err("path is a directory".into());
+        }
+        // Never write through a symlink (even one pointing inside the
+        // workspace): replace semantics could escape or mutate unexpected files.
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to write through a symlink".into());
+            }
+        }
+        Ok(full)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub category: ToolCategory,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+}
+
+impl ToolResult {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            output: output.into(),
+            error: None,
+            recovery_hint: None,
+        }
+    }
+    pub fn err(error: impl Into<String>, hint: Option<&str>) -> Self {
+        Self {
+            ok: false,
+            output: String::new(),
+            error: Some(error.into()),
+            recovery_hint: hint.map(|s| s.to_string()),
+        }
+    }
+}
+
+pub fn local_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "file_read".into(),
+            description: "Read a UTF-8 text file from the chat workspace (upload/, output/, temp/).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "line_count": {"type": "integer"}
+                },
+                "required": ["path"]
+            }),
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
+            name: "file_write".into(),
+            description: "Create or overwrite a file in the chat workspace.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]
+            }),
+            category: ToolCategory::WorkspaceWrite,
+        },
+        ToolSpec {
+            name: "file_edit".into(),
+            description: "Replace an exact text block in a workspace file.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"}
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+            category: ToolCategory::WorkspaceWrite,
+        },
+        ToolSpec {
+            name: "file_list".into(),
+            description: "List files in a workspace directory (default /).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}}
+            }),
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
+            name: "file_search".into(),
+            description: "Search workspace text files for a literal substring.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "path": {"type": "string"}
+                },
+                "required": ["query"]
+            }),
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
+            name: "file_delete".into(),
+            description: "Delete a file or directory inside the workspace.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+            category: ToolCategory::WorkspaceWrite,
+        },
+        ToolSpec {
+            name: "shell".into(),
+            description: "Run a shell command in the chat workspace (requires approval unless Full Access).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}},
+                "required": ["command"]
+            }),
+            category: ToolCategory::Shell,
+        },
+        ToolSpec {
+            name: "computer_use".into(),
+            description: "Control the user's screen and input: screenshot, click, move, type, key or scroll. Requires an explicit grant when the server policy requires one.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["screenshot", "click", "move", "type", "key", "scroll"]},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string", "enum": ["left", "middle", "right"]},
+                    "text": {"type": "string"},
+                    "keys": {"type": "string"},
+                    "amount": {"type": "integer"}
+                },
+                "required": ["action"]
+            }),
+            category: ToolCategory::ComputerUse,
+        },
+        ToolSpec {
+            name: "spawn_subagent".into(),
+            description: "Run a focused subagent turn in the same workspace and return its final answer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"prompt": {"type": "string"}},
+                "required": ["prompt"]
+            }),
+            category: ToolCategory::Subagent,
+        },
+    ]
+}
+
+pub fn tool_request_for(name: &str) -> Option<ToolRequest> {
+    let spec = local_tool_specs().into_iter().find(|s| s.name == name);
+    if let Some(spec) = spec {
+        return Some(ToolRequest {
+            tool_name: spec.name,
+            category: spec.category,
+            description: spec.description,
+            read_only: spec.category == ToolCategory::ReadOnly,
+            side_effects: matches!(spec.category, ToolCategory::Shell | ToolCategory::WorkspaceWrite),
+        });
+    }
+    if name.starts_with("mcp__") {
+        return Some(ToolRequest {
+            tool_name: name.to_string(),
+            category: ToolCategory::Mcp,
+            description: format!("MCP tool {name}"),
+            read_only: false,
+            side_effects: true,
+        });
+    }
+    if name.starts_with("cloud_") {
+        let read_only = [
+            "cloud_file_read",
+            "cloud_file_list",
+            "cloud_file_info",
+            "cloud_search_files",
+            "cloud_generic_read",
+            "cloud_pdf_check",
+            "cloud_pptx_check",
+            "cloud_web_search",
+            "cloud_web_fetch",
+            "cloud_image_analyze",
+            "cloud_ocr_file",
+            "cloud_audio_analyze",
+            "cloud_video_analyze",
+            "cloud_notes_read",
+            "cloud_list_files",
+        ]
+        .contains(&name);
+        return Some(ToolRequest {
+            tool_name: name.to_string(),
+            category: if read_only { ToolCategory::ReadOnly } else { ToolCategory::Cloud },
+            description: format!("Cloud workspace tool {name}"),
+            read_only,
+            side_effects: !read_only,
+        });
+    }
+    None
+}
+
+pub struct LocalToolExecutor {
+    pub workspace: Workspace,
+}
+
+impl LocalToolExecutor {
+    pub fn new(workspace: Workspace) -> Self {
+        Self { workspace }
+    }
+
+    pub fn execute(&self, name: &str, args: &Value) -> ToolResult {
+        match name {
+            "file_read" => self.file_read(args),
+            "file_write" => self.file_write(args),
+            "file_edit" => self.file_edit(args),
+            "file_list" => self.file_list(args),
+            "file_search" => self.file_search(args),
+            "file_delete" => self.file_delete(args),
+            "shell" => self.shell(args),
+            other => ToolResult::err(format!("unknown local tool: {other}"), None),
+        }
+    }
+
+    fn file_read(&self, args: &Value) -> ToolResult {
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'path'", None);
+        };
+        let full = match self.workspace.resolve_existing(path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, None),
+        };
+        if !full.is_file() {
+            return ToolResult::err("path is not a file", None);
+        }
+        let bytes = match fs::read(&full) {
+            Ok(b) => b,
+            Err(e) => return ToolResult::err(format!("read failed: {e}"), None),
+        };
+        if bytes.len() > MAX_READ_BYTES {
+            return ToolResult::err(
+                format!("file is too large ({} bytes > {MAX_READ_BYTES})", bytes.len()),
+                Some("use file_search or a shell command to inspect a slice"),
+            );
+        }
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let count = args.get("line_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if start > 1 || count > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = start.saturating_sub(1).min(lines.len());
+            let to = if count == 0 {
+                lines.len()
+            } else {
+                (from + count).min(lines.len())
+            };
+            let slice = lines[from..to]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{}: {l}", from + i + 1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return ToolResult::ok(slice);
+        }
+        ToolResult::ok(text)
+    }
+
+    fn file_write(&self, args: &Value) -> ToolResult {
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'path'", None);
+        };
+        let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'content'", None);
+        };
+        let full = match self.workspace.resolve_for_write(path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, None),
+        };
+        if let Some(parent) = full.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return ToolResult::err(format!("mkdir failed: {e}"), None);
+            }
+        }
+        match fs::write(&full, content.as_bytes()) {
+            Ok(()) => ToolResult::ok(format!("wrote {} bytes to {path}", content.len())),
+            Err(e) => ToolResult::err(format!("write failed: {e}"), None),
+        }
+    }
+
+    fn file_edit(&self, args: &Value) -> ToolResult {
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'path'", None);
+        };
+        let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'old_text'", None);
+        };
+        let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'new_text'", None);
+        };
+        if old_text.is_empty() {
+            return ToolResult::err("old_text cannot be empty", None);
+        }
+        let full = match self.workspace.resolve_for_write(path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, None),
+        };
+        let text = match fs::read_to_string(&full) {
+            Ok(t) => t,
+            Err(e) => return ToolResult::err(format!("read failed: {e}"), None),
+        };
+        let occurrences = text.matches(old_text).count();
+        if occurrences == 0 {
+            return ToolResult::err(
+                "old_text was not found in the file",
+                Some("re-read the file and copy the exact text"),
+            );
+        }
+        if occurrences > 1 {
+            return ToolResult::err(
+                format!("old_text occurs {occurrences} times; refusing an ambiguous edit"),
+                Some("include more surrounding lines to make it unique"),
+            );
+        }
+        let updated = text.replacen(old_text, new_text, 1);
+        match fs::write(&full, updated.as_bytes()) {
+            Ok(()) => ToolResult::ok(format!("edited {path}")),
+            Err(e) => ToolResult::err(format!("write failed: {e}"), None),
+        }
+    }
+
+    fn file_list(&self, args: &Value) -> ToolResult {
+        let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let dir = if rel.is_empty() || rel == "/" || rel == "." {
+            self.workspace.root.clone()
+        } else {
+            match self.workspace.resolve_existing(rel) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, None),
+            }
+        };
+        if !dir.is_dir() {
+            return ToolResult::err("path is not a directory", None);
+        }
+        let mut lines = Vec::new();
+        let mut stack = vec![(dir.clone(), String::new())];
+        while let Some((current, prefix)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&current) else {
+                continue;
+            };
+            let mut items: Vec<_> = entries.flatten().collect();
+            items.sort_by_key(|e| e.file_name());
+            for entry in items {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let rel_path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let path = entry.path();
+                if path.is_symlink() {
+                    lines.push(format!("{rel_path}\t(symlink, skipped)"));
+                    continue;
+                }
+                if path.is_dir() {
+                    lines.push(format!("{rel_path}/"));
+                    if lines.len() >= MAX_LIST_ENTRIES {
+                        lines.push("...truncated...".into());
+                        return ToolResult::ok(lines.join("\n"));
+                    }
+                    stack.push((path, rel_path));
+                } else {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    lines.push(format!("{rel_path}\t{size} bytes"));
+                    if lines.len() >= MAX_LIST_ENTRIES {
+                        lines.push("...truncated...".into());
+                        return ToolResult::ok(lines.join("\n"));
+                    }
+                }
+            }
+        }
+        lines.sort();
+        if lines.is_empty() {
+            ToolResult::ok("(empty)")
+        } else {
+            ToolResult::ok(lines.join("\n"))
+        }
+    }
+
+    fn file_search(&self, args: &Value) -> ToolResult {
+        let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'query'", None);
+        };
+        if query.is_empty() {
+            return ToolResult::err("query cannot be empty", None);
+        }
+        let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let root = if rel.is_empty() || rel == "/" || rel == "." {
+            self.workspace.root.clone()
+        } else {
+            match self.workspace.resolve_existing(rel) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e, None),
+            }
+        };
+        let mut matches = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if bytes.len() > MAX_READ_BYTES || bytes.contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(query) {
+                        let rel_path = path
+                            .strip_prefix(&self.workspace.root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        matches.push(format!("{rel_path}:{}: {}", i + 1, line.trim()));
+                        if matches.len() >= 200 {
+                            matches.push("...truncated...".into());
+                            return ToolResult::ok(matches.join("\n"));
+                        }
+                    }
+                }
+            }
+        }
+        if matches.is_empty() {
+            ToolResult::ok("no matches")
+        } else {
+            ToolResult::ok(matches.join("\n"))
+        }
+    }
+
+    fn file_delete(&self, args: &Value) -> ToolResult {
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'path'", None);
+        };
+        let full = match self.workspace.resolve_for_write(path) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e, None),
+        };
+        if !full.exists() {
+            return ToolResult::err("file not found", None);
+        }
+        if full == self.workspace.root {
+            return ToolResult::err("refusing to delete the workspace root", None);
+        }
+        let result = if full.is_dir() {
+            fs::remove_dir_all(&full)
+        } else {
+            fs::remove_file(&full)
+        };
+        match result {
+            Ok(()) => ToolResult::ok(format!("deleted {path}")),
+            Err(e) => ToolResult::err(format!("delete failed: {e}"), None),
+        }
+    }
+
+    fn shell(&self, args: &Value) -> ToolResult {
+        let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+            return ToolResult::err("missing 'command'", None);
+        };
+        let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+        let dir = if cwd.is_empty() {
+            self.workspace.root.clone()
+        } else {
+            match self.workspace.resolve_existing(cwd) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => return ToolResult::err("cwd is not a directory", None),
+                Err(e) => return ToolResult::err(e, None),
+            }
+        };
+        let wrapped = format!("timeout {SHELL_TIMEOUT_SECS}s sh -c {}", shell_quote(command));
+        let output = match Command::new("sh").arg("-c").arg(&wrapped).current_dir(&dir).output() {
+            Ok(o) => o,
+            Err(e) => return ToolResult::err(format!("spawn failed: {e}"), None),
+        };
+        let mut combined = String::new();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.is_empty() {
+            combined.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str("[stderr] ");
+            combined.push_str(&stderr);
+        }
+        if combined.len() > MAX_OUTPUT_BYTES {
+            let end = safe_truncate_boundary(&combined, MAX_OUTPUT_BYTES);
+            combined.truncate(end);
+            combined.push_str("\n...output truncated...");
+        }
+        if output.status.success() {
+            ToolResult::ok(combined)
+        } else {
+            let code = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into());
+            ToolResult::err(
+                format!("command exited with {code}\n{combined}"),
+                Some("inspect stderr and retry with a corrected command"),
+            )
+        }
+    }
+}
+
+pub fn shell_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+/// Largest byte index <= `max_bytes` that lies on a UTF-8 character boundary.
+pub fn safe_truncate_boundary(input: &str, max_bytes: usize) -> usize {
+    if input.len() <= max_bytes {
+        return input.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Guard against accidental huge durations in tests/usages (unused otherwise).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(SHELL_TIMEOUT_SECS);
+
+/// Convert a parent-directory traversal check into a boolean helper for callers.
+pub fn is_safe_relative(rel: &str) -> bool {
+    !rel.split('/').any(|s| s == ".." || s.is_empty())
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}

@@ -12,6 +12,7 @@ import { resolveAuthContext } from "@/lib/auth";
 import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { decryptString } from "@/lib/crypto";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { log } from "@/lib/logger";
 import {
   type ChatToolCall,
@@ -153,6 +154,8 @@ export async function POST(
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
 
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
     // ── Branching (reroll / edit) ───────────────────────────────────────────
     // A reroll regenerates an assistant message as a sibling variant; the
     // parent user message (and its attachments) is reused, so no new user row

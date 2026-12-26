@@ -1067,7 +1067,7 @@ Long runs are compacted and older tool output becomes a short digest. Your durab
 export function buildSystemPrompt(
   skillContent?: Map<string, string>,
   context?: {
-    taskSource?: "mobile" | "email" | "desktop";
+    taskSource?: "mobile" | "email" | "desktop" | "native";
     userProfile?: { country?: string | null; language?: string | null; timezone?: string | null };
     customAgentInstructions?: string;
     /** Existing scratchpad notes from earlier runs (temp/notes.md). */
@@ -1134,7 +1134,9 @@ export function buildSystemPrompt(
     const sourceNote =
       context.taskSource === "email"
         ? "This task was started from an email reply. A completion email with the final answer and artifacts will be sent automatically by the system at the end of this run — do NOT call send_email mid-run (it would double-mail the user)."
-        : `This task was started via ${context.taskSource}. send_email is available if the user asks to receive something by email; otherwise no email is auto-sent.`;
+        : context.taskSource === "native"
+          ? "This task was started as a cloud task from the user's desktop app. Completion and artifacts are delivered to the desktop app automatically when the run finishes — do NOT call send_email unless the user explicitly asks for email delivery. Files live in this task's cloud workspace (upload/, output/, temp/); anything the user wants back on their computer must be placed in output/."
+          : `This task was started via ${context.taskSource}. send_email is available if the user asks to receive something by email; otherwise no email is auto-sent.`;
     prompt += `\n\n---\n\n# Task Source\n\n${sourceNote}`;
   }
 

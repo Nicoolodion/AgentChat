@@ -1,0 +1,72 @@
+name: desktop-ci
+
+# Fast checks for the standalone desktop app (protocol mirror, core crate,
+# renderer typecheck/build). The protocol package changes also re-run the
+# root build-and-deploy workflow because the web app bundles those types.
+on:
+  push:
+    paths:
+      - "desktop-app/**"
+      - "packages/native-protocol/**"
+      - "src/app/api/native/**"
+      - "src/lib/native/**"
+  pull_request:
+    paths:
+      - "desktop-app/**"
+      - "packages/native-protocol/**"
+      - "src/app/api/native/**"
+      - "src/lib/native/**"
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop-app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-app/src-tauri -> target
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+
+      - name: Install desktop dependencies
+        working-directory: desktop-app
+        run: npm ci
+
+      - name: Renderer typecheck
+        working-directory: desktop-app
+        run: npm run typecheck
+
+      - name: Renderer build
+        working-directory: desktop-app
+        run: npm run build:web
+
+      - name: Rust core tests (protocol fixtures, engine, tools, MCP)
+        working-directory: desktop-app/src-tauri
+        run: cargo test -p agentchat-core
+
+      - name: Compile-check Tauri shell crate
+        working-directory: desktop-app/src-tauri
+        run: cargo check -p agentchat-desktop

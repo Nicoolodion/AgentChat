@@ -126,6 +126,7 @@ describe("effective model helpers", () => {
         matrix: "",
       },
       attachments: { maxTotalChars: 0 },
+      native: BUILTIN_APP_SETTINGS.native,
     });
     expect(effectiveTaskTitleModel()).toBe("t");
     expect(effectiveMatrixModel()).toBe("d");
@@ -143,6 +144,7 @@ describe("effective model helpers", () => {
         matrix: "m",
       },
       attachments: { maxTotalChars: 0 },
+      native: BUILTIN_APP_SETTINGS.native,
     });
     expect(effectiveTaskTitleModel()).toBe("tt");
     expect(effectiveMatrixModel()).toBe("m");

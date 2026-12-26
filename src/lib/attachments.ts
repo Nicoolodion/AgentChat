@@ -470,6 +470,38 @@ export async function getAttachmentForUser(input: {
   };
 }
 
+/**
+ * Metadata-only variant of getAttachmentForUser used by quota checks (e.g.
+ * native cloud tasks) without decrypting/loading the full payload.
+ */
+export async function getAttachmentMetaForUser(input: {
+  userId: string;
+  userKey: Buffer;
+  attachmentId: string;
+}): Promise<{ meta: UploadAttachmentResult }> {
+  const attachmentId = input.attachmentId.trim();
+  if (!/^[a-zA-Z0-9]{16,64}$/.test(attachmentId)) {
+    throw new AttachmentError("Invalid attachment id.", 400);
+  }
+  const metaCipher = await readFile(getAttachmentMetaPath(input.userId, attachmentId), "utf8").catch(
+    () => null,
+  );
+  if (!metaCipher) throw new AttachmentError("Attachment not found.", 404);
+  let meta: StoredAttachmentMeta;
+  try {
+    meta = JSON.parse(decryptString(metaCipher, input.userKey)) as StoredAttachmentMeta;
+  } catch {
+    throw new AttachmentError("Unable to decrypt attachment metadata.", 403);
+  }
+  if (meta.userId !== input.userId || meta.id !== attachmentId) {
+    throw new AttachmentError("Attachment access denied.", 403);
+  }
+  if (new Date(meta.expiresAt).getTime() <= Date.now()) {
+    throw new AttachmentError("Attachment expired.", 410);
+  }
+  return { meta: formatUploadResult(meta) };
+}
+
 async function compressImage(buffer: Buffer): Promise<Buffer> {
   const { createCanvas, loadImage } = await import("@napi-rs/canvas");
   const image = await loadImage(buffer);

@@ -1,7 +1,13 @@
 import { prisma } from "@/lib/prisma";
 import { isAdminUsername } from "@/lib/admin";
 import { env } from "@/lib/env";
-import { effectiveTaskTitleModel, getAppSettings, reloadAppSettings } from "@/lib/app-settings";
+import { effectiveTaskTitleModel, getAppSettings, getNativeSettings, reloadAppSettings } from "@/lib/app-settings";
+import {
+  completeNativeCloudTask,
+  failNativeCloudTask,
+  startNativeCloudTask,
+  stopNativeCloudTask,
+} from "@/lib/native/cloud-tasks";
 
 import { decryptString, encryptString } from "@/lib/crypto";
 import {
@@ -107,11 +113,16 @@ export async function runTask(taskId: string): Promise<void> {
   // produces the userKey. We resolve it lazily here via a registry hook set
   // by the route that enqueues the task, so the key never serializes.
 
+  const isNative = task.source === "native";
+  let resolvedKeyBuffer: Buffer | null = null;
+  let runTimer: ReturnType<typeof setTimeout> | null = null;
+
   try {
     // The opening try wraps key resolution + prompt decryption too, so any
     // failure below marks the task `error` (with an errorMessage) and clears
     // the signal in the `finally`, instead of being stranded in `queued`.
     const userKey = await resolveUserKey(task.userId);
+    resolvedKeyBuffer = userKey;
     if (!userKey) {
       // The claim already moved the session to `thinking`; release it so the
       // session is claimable again instead of stranded (best-effort).
@@ -156,8 +167,21 @@ export async function runTask(taskId: string): Promise<void> {
       userKey,
     });
 
+    const nativeSettings = isNative ? getNativeSettings() : null;
+    if (isNative) {
+      await startNativeCloudTask(taskId);
+    }
+
     const ac = new AbortController();
     agentSignals.set(session.id, ac);
+
+    const maxRunSeconds = nativeSettings?.cloudTasks.maxRunSeconds;
+    if (isNative && maxRunSeconds && maxRunSeconds > 0) {
+      // Hard safety abort slightly past the orchestrator's deadline so a stuck
+      // provider stream can never keep a cloud task alive indefinitely.
+      runTimer = setTimeout(() => ac.abort(), (maxRunSeconds + 60) * 1000);
+      runTimer.unref?.();
+    }
 
     const completion = await runAgentExecution({
       sessionId: session.id,
@@ -169,6 +193,7 @@ export async function runTask(taskId: string): Promise<void> {
       signal: ac.signal,
       taskSource: task.source as TaskSource,
       viewerIsAdmin: isAdminUsername(task.user?.username),
+      ...(maxRunSeconds ? { maxRunSeconds } : {}),
     });
 
     // A cancel that lands between LLM turns makes the orchestrator return
@@ -179,6 +204,11 @@ export async function runTask(taskId: string): Promise<void> {
         where: { id: taskId },
         data: { status: "suppressed", completedAt: new Date() },
       });
+      if (isNative) {
+        await stopNativeCloudTask({ mobileTaskId: taskId, userKey, reason: "aborted" }).catch(
+          () => undefined,
+        );
+      }
       return;
     }
 
@@ -229,6 +259,18 @@ export async function runTask(taskId: string): Promise<void> {
       select: { answeredFromDesktop: true },
     });
 
+    // Native cloud tasks deliver a durable event to the desktop device's
+    // inbox instead of email/ntfy — never dispatch the mobile notifier.
+    if (isNative) {
+      await completeNativeCloudTask({
+        mobileTaskId: taskId,
+        userKey,
+        content: completion.content,
+        agentSessionId: session.id,
+      }).catch(() => undefined);
+      return;
+    }
+
     // Notify (email + push), unless the user already answered from desktop.
     if (markedDone.answeredFromDesktop) {
       await prisma.mobileTask.update({
@@ -270,6 +312,21 @@ export async function runTask(taskId: string): Promise<void> {
       },
     });
     if (!aborted) console.error("[Task Run Error]", error);
+    if (isNative) {
+      const keyForEvent =
+        resolvedKeyBuffer ?? (await resolveUserKey(task.userId).catch(() => null));
+      if (keyForEvent) {
+        if (aborted) {
+          await stopNativeCloudTask({ mobileTaskId: taskId, userKey: keyForEvent, reason: "aborted" }).catch(
+            () => undefined,
+          );
+        } else {
+          await failNativeCloudTask({ mobileTaskId: taskId, userKey: keyForEvent, errorMessage: errMsg }).catch(
+            () => undefined,
+          );
+        }
+      }
+    }
     // A failed run must not leave the session claimed (thinking/executing), or
     // continuation replies stay blocked until the 15-minute sweeper.
     await prisma.agentSession
@@ -279,6 +336,7 @@ export async function runTask(taskId: string): Promise<void> {
       })
       .catch(() => undefined);
   } finally {
+    if (runTimer) clearTimeout(runTimer);
     agentSignals.delete(session.id);
     endLiveRun(session.id);
   }

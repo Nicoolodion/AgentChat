@@ -14,6 +14,7 @@ import {
   KeyRound,
   Lock,
   Save,
+  MonitorSmartphone,
   Server,
   ShieldCheck,
   SlidersHorizontal,
@@ -22,6 +23,8 @@ import {
   Zap,
 } from "lucide-react";
 
+import type { NativeSettings } from "@native-protocol";
+import type { NativeAdminDevice, NativeAdminUsage } from "@/lib/native/admin-usage";
 import type { AppAttachmentSettings, AppModelSettings } from "@/lib/app-settings";
 import { cn } from "@/lib/ui";
 
@@ -40,6 +43,7 @@ import { invalidateModelSelectCache } from "./model-select";
 import { ProvidersPanel } from "./providers-panel";
 import { UsersPanel } from "./users-panel";
 import { FilespacePanel } from "./filespace-panel";
+import { DesktopPanel } from "./desktop-panel";
 
 type AdminProviderView = {
   id: string;
@@ -60,9 +64,13 @@ type SettingsResponse = {
   registrationEnabled: boolean;
   models: AppModelSettings;
   attachments: AppAttachmentSettings;
+  native: NativeSettings;
+  nativeUsage: NativeAdminUsage | null;
+  nativeDevices: NativeAdminDevice[];
   providers: AdminProviderView[];
   system: {
     version: string;
+    protocolVersion?: number;
     authRequired: boolean;
     agentEnabled: boolean;
     mailOutbound: boolean;
@@ -74,12 +82,13 @@ type SettingsResponse = {
   };
 };
 
-type Tab = "general" | "providers" | "models" | "users" | "filespace";
+type Tab = "general" | "providers" | "models" | "desktop" | "users" | "filespace";
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof SlidersHorizontal }> = [
   { id: "general", label: "General", icon: SlidersHorizontal },
   { id: "providers", label: "Providers", icon: Server },
   { id: "models", label: "Models", icon: Zap },
+  { id: "desktop", label: "Desktop app", icon: MonitorSmartphone },
   { id: "users", label: "Users", icon: Users },
   { id: "filespace", label: "Filespace", icon: FolderLock },
 ];
@@ -582,6 +591,33 @@ export function AdminSettingsPanel({
             setData((current) =>
               current
                 ? { ...current, models: next.models, registrationEnabled: next.registrationEnabled }
+                : current,
+            )
+          }
+        />
+      )}
+
+      {data && tab === "desktop" && (
+        <DesktopPanel
+          key={`${JSON.stringify(data.native)}:${data.nativeDevices
+            .map((d) => `${d.id}:${d.revokedAt ?? ""}:${d.activeTokens}`)
+            .join(",")}`}
+          data={{
+            native: data.native,
+            nativeUsage: data.nativeUsage,
+            nativeDevices: data.nativeDevices,
+          }}
+          registrationEnabled={data.registrationEnabled}
+          models={data.models}
+          onSaved={(next) =>
+            setData((current) =>
+              current
+                ? {
+                    ...current,
+                    native: next.native,
+                    nativeUsage: next.nativeUsage,
+                    nativeDevices: next.nativeDevices,
+                  }
                 : current,
             )
           }

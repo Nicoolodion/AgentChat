@@ -28,6 +28,14 @@ model User {
   filespaceCreatedWorkspaces FilespaceWorkspace[] @relation("FilespaceWorkspaceCreator")
   filespaceInvitesSent      FilespaceInvite[]     @relation("FilespaceInviteInviter")
   filespaceInvitesReceived  FilespaceInvite[]     @relation("FilespaceInviteInvitee")
+  nativeDevices             NativeDevice[]
+  nativeTokens              NativeToken[]
+  nativeChatLinks           NativeChatLink[]
+  nativeHandoffs            NativeHandoff[]
+  nativeCloudTasks          NativeCloudTask[]
+  nativeEvents              NativeEvent[]
+  nativeUsageDaily          NativeUsageDaily[]
+  nativeUsageEvents         NativeUsageEvent[]
 }
 
 model Session {
@@ -54,6 +62,17 @@ model Chat {
   // When set, this chat runs under a user-defined Custom Agent (its model +
   // system instructions + default files apply). null = plain model mode.
   customAgentId     String?
+  // ── Native desktop ownership + hidden staging fields ─────────────────────
+  // Hidden Mixed-mode staging workspace chats are never listed on web/native
+  // chat lists and are filtered from every user-facing message/agent route.
+  nativeStaging     Boolean         @default(false)
+  // "cloud" = server owns execution; "desktop" = detached to a device (frozen
+  // web history, read-only until the device returns it).
+  ownerKind         String          @default("cloud")
+  ownerDeviceId     String?
+  detachedAt        DateTime?
+  // "native_staging" | "native_task" for server-created hidden/child chats.
+  clientOrigin      String?
   // Message-branching: the id of the message at the tip of the branch the user
   // is currently viewing. Messages form a tree via Message.parentId; the active
   // transcript is the ancestor chain of this leaf. null = empty chat (or a
@@ -62,11 +81,17 @@ model Chat {
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
   user              User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ownerDevice       NativeDevice?   @relation("ChatOwnerDevice", fields: [ownerDeviceId], references: [id], onDelete: SetNull)
   messages          Message[]
   agentSession      AgentSession?
   mobileTasks       MobileTask[]
+  nativeChatLinks   NativeChatLink[]
+  nativeHandoffs    NativeHandoff[]
+  nativeCloudTasks  NativeCloudTask[]
 
   @@index([userId, updatedAt])
+  @@index([ownerDeviceId])
+  @@index([nativeStaging])
 }
 
 model Message {
@@ -401,4 +426,192 @@ model FilespaceEvent {
   workspace FilespaceWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, createdAt])
+}
+
+// ── Native desktop app (Tauri client) ───────────────────────────────────────
+// Device-scoped bearer sessions (access + rotating refresh tokens), durable
+// per-device event inbox, cloud-mode task/usage accounting, handoff state
+// machine, and the hidden staging-workspace link table.
+
+model NativeDevice {
+  id          String    @id @default(cuid())
+  userId      String
+  installId   String
+  name        String
+  platform    String
+  appVersion  String
+  createdAt   DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+  revokedAt   DateTime?
+
+  user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokens        NativeToken[]
+  ownedChats    Chat[]             @relation("ChatOwnerDevice")
+  chatLinks     NativeChatLink[]
+  handoffs      NativeHandoff[]
+  cloudTasks    NativeCloudTask[]
+  events        NativeEvent[]
+  usageEvents   NativeUsageEvent[]
+
+  @@unique([userId, installId])
+  @@index([userId])
+  @@index([revokedAt])
+}
+
+model NativeToken {
+  id                   String    @id @default(cuid())
+  userId               String
+  deviceId             String
+  accessTokenHash      String    @unique
+  refreshTokenHash     String    @unique
+  wrappedUserKeyCipher String
+  accessExpiresAt      DateTime
+  refreshExpiresAt     DateTime
+  createdAt            DateTime  @default(now())
+  lastUsedAt           DateTime  @default(now())
+  revokedAt            DateTime?
+  rotatedFromId        String?
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([deviceId])
+  @@index([accessExpiresAt])
+  @@index([refreshExpiresAt])
+}
+
+// One hidden staging cloud workspace per (device, localChatId). The linked
+// Chat row carries nativeStaging=true + clientOrigin="native_staging" and is
+// excluded from every web/native chat listing and user-facing message route.
+model NativeChatLink {
+  id          String   @id @default(cuid())
+  userId      String
+  deviceId    String
+  localChatId String
+  chatId      String   @unique
+  kind        String   @default("staging")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  chat   Chat         @relation(fields: [chatId], references: [id], onDelete: Cascade)
+
+  @@unique([deviceId, localChatId, kind])
+  @@index([userId])
+}
+
+model NativeHandoff {
+  id                      String    @id @default(cuid())
+  userId                  String
+  deviceId                String
+  direction               String // "to_cloud" | "to_desktop"
+  localChatId             String
+  chatId                  String?
+  status                  String    @default("preparing")
+  idempotencyKey          String
+  manifestJson            String
+  transcriptCipher        String
+  resumeInstructionCipher String?
+  autoContinue            Boolean   @default(false)
+  totalBytes              Int       @default(0)
+  fileCount               Int       @default(0)
+  // Per-file upload/download progress (verified bytes/hashes) for resumable transfers.
+  transferStateJson       String?
+  // Optional snapshot of the existing chat pulled to desktop (encrypted).
+  snapshotCipher          String?
+  // Title/model used when promoting/creating the visible chat on commit.
+  encryptedTitle          String?
+  model                   String?
+  error                   String?
+  leaseExpiresAt          DateTime
+  expiresAt               DateTime
+  createdAt               DateTime  @default(now())
+  completedAt             DateTime?
+
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeDevice  @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  chat   Chat?         @relation(fields: [chatId], references: [id], onDelete: SetNull)
+
+  @@unique([deviceId, idempotencyKey])
+  @@index([deviceId, status])
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+}
+
+model NativeCloudTask {
+  id               String    @id @default(cuid())
+  userId           String
+  deviceId         String
+  parentLocalChatId String
+  cloudChatId      String?
+  mobileTaskId     String?   @unique
+  encryptedTitle   String?
+  wakeOnComplete   Boolean   @default(true)
+  status           String    @default("queued")
+  createdAt        DateTime  @default(now())
+  startedAt        DateTime?
+  completedAt      DateTime?
+  errorMessage     String?
+  wakeDeliveredAt  DateTime?
+
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device     NativeDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  cloudChat  Chat?        @relation(fields: [cloudChatId], references: [id], onDelete: SetNull)
+
+  @@index([deviceId, status])
+  @@index([userId, status])
+  @@index([parentLocalChatId])
+  @@index([createdAt])
+}
+
+model NativeEvent {
+  id            Int      @id @default(autoincrement())
+  userId        String
+  deviceId      String
+  type          String
+  // Payload encrypted with the user's userKey (same envelope as chat content).
+  payloadCipher String
+  createdAt     DateTime @default(now())
+  expiresAt     DateTime
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, id])
+  @@index([expiresAt])
+}
+
+model NativeUsageDaily {
+  userId           String
+  dayKey           String // UTC day, e.g. "2026-12-26"
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  requestCount     Int      @default(0)
+  updatedAt        DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, dayKey])
+  @@index([dayKey])
+}
+
+model NativeUsageEvent {
+  id               String   @id @default(cuid())
+  userId           String
+  deviceId         String
+  model            String
+  kind             String // "chat" | "title" | "agent"
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  cachedTokens     Int      @default(0)
+  latencyMs        Int?
+  createdAt        DateTime @default(now())
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+  @@index([userId, createdAt])
 }

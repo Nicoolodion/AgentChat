@@ -240,3 +240,35 @@ filling in.
 - Crypto helpers
 - Password hashing/verification
 - Web-search model suffix behavior
+
+## Native desktop app (Tauri) + native API
+
+A standalone Tauri 2 desktop client lives in `desktop-app/` with a shared,
+dependency-free protocol package in `packages/native-protocol/` and a bearer-
+authenticated API at `/api/native/v1/*` (device login/refresh/logout, durable
+event inbox SSE, provider gateway inference + title, cloud tools over hidden
+staging workspaces, cloud tasks with completion events, bidirectional handoff,
+and cloud-mode chat/agent parity).
+
+- Admin configuration lives in **/settings → Desktop app** (`native` block in
+  `data/settings.json`): enable toggle, min app version, allowed modes, token
+  TTLs, inference/cloud-task/handoff limits, desktop policy ceiling, usage
+  overview and device revocation. No new required env vars.
+- Native routes use bearer device tokens only (no cookies, no CSRF). A rotated
+  refresh token replay revokes the whole device. Device revocation emits a
+  durable `device.revoked` event and invalidates all tokens.
+- Mixed-mode server tools run on a lazily-created hidden staging chat
+  (`nativeStaging=true`, `clientOrigin="native_staging"`), excluded from every
+  web/native chat list, message and agent route. Handoffs move local chats to
+  visible cloud chats and detach them back to the owning desktop (`ownerKind =
+  "desktop"`); detached chats render read-only on the web while writes return
+  `409 chat_owned_by_desktop` (and active handoffs return `409
+  handoff_state_conflict`).
+- The sandbox server gained raw streaming file routes (`/file/stream`,
+  `/file/download` with single-range resume, `/file/manifest`) used for
+  staging/handoff transfer with byte caps and SHA-256 verification.
+- Deploy the native API on a dedicated subdomain without basic auth:
+  `deploy/nginx-chatapi.conf.example`. Release builds: tag `desktop-v0.1.0`
+  (`.github/workflows/desktop-release.yml`); checks in `desktop-ci.yml`.
+- Desktop development, architecture, security notes and known limitations:
+  `desktop-app/README.md`.

@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { resolveAuthContext } from "@/lib/auth";
 import { isAdminIdentity } from "@/lib/admin";
 import { requireCsrfHeader } from "@/lib/csrf";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { log } from "@/lib/logger";
 import {
   isModelAllowedForViewer,
@@ -64,6 +65,9 @@ export async function POST(
     if (!chat) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
+
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     // The target message must exist and be an assistant turn.
     const target = await prisma.message.findFirst({

@@ -6,6 +6,7 @@ import { requireCsrfHeader } from "@/lib/csrf";
 import { log } from "@/lib/logger";
 import { getChatByIdForUser, getChatDetailForUser } from "@/lib/chat-store";
 import { deepestLeafId, findSibling } from "@/lib/chat-tree";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { prisma } from "@/lib/prisma";
 
 const schema = z.object({
@@ -43,6 +44,9 @@ export async function POST(
     if (!chat) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
+
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     const rows = await prisma.message.findMany({
       where: { chatId },

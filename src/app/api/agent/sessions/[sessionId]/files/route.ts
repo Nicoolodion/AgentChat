@@ -58,9 +58,13 @@ export async function GET(
     }
 
     const { sessionId } = await context.params;
-    const session = await prisma.agentSession.findUnique({ where: { id: sessionId } });
+    const session = await prisma.agentSession.findUnique({
+      where: { id: sessionId },
+      include: { chat: { select: { nativeStaging: true } } },
+    });
     if (!session) return notFound();
     if (session.userId !== auth.userId) return forbidden();
+    if (!session.chat || session.chat.nativeStaging) return notFound();
 
     const { searchParams } = new URL(request.url);
     const reqPath = searchParams.get("path") ?? "/";

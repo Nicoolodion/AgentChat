@@ -48,8 +48,15 @@ export async function createTask(input: CreateTaskInput): Promise<CreateTaskResu
     userKey: input.userKey,
     model,
     webSearchEnabled: true,
-    title: input.prompt.slice(0, 80),
+    title: (input.title?.trim() || input.prompt).slice(0, 80),
   });
+
+  if (input.clientOrigin) {
+    await prisma.chat.update({
+      where: { id: chat.id },
+      data: { clientOrigin: input.clientOrigin },
+    });
+  }
 
   // Create the agent session first so the host workspace can be keyed by
   // the session id — matching every read path (notify, send_email,

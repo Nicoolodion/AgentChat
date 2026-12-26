@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "chatId": "chat_fixture",
+  "title": "Quarterly report",
+  "model": "cmd:deepseek/deepseek-v4.1-flash",
+  "mode": "mixed",
+  "files": [
+    {
+      "path": "upload/brief.pdf",
+      "kind": "upload",
+      "size": 12345,
+      "mimeType": "application/pdf",
+      "sha256": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    },
+    {
+      "path": "output/draft.docx",
+      "kind": "output",
+      "size": 54321,
+      "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "messages": [
+    {
+      "id": "msg_user_1",
+      "role": "user",
+      "content": "Summarize upload/brief.pdf and write a draft.",
+      "attachments": [
+        {
+          "id": "att_fixture",
+          "fileName": "brief.pdf",
+          "mimeType": "application/pdf",
+          "size": 12345,
+          "kind": "pdf"
+        }
+      ],
+      "files": [
+        { "path": "upload/brief.pdf", "kind": "upload", "size": 12345 }
+      ],
+      "createdAt": "2026-12-26T12:01:00.000Z"
+    },
+    {
+      "id": "msg_assistant_1",
+      "role": "assistant",
+      "content": "I created output/draft.docx from the brief.",
+      "reasoning": "First read the PDF, then write the document.",
+      "reasoningSegments": [
+        { "text": "First read the PDF, then write the document.", "beforeToolIndex": 0 }
+      ],
+      "contentSegments": [
+        { "text": "I created output/draft.docx from the brief.", "beforeToolIndex": 2 }
+      ],
+      "toolCalls": [
+        {
+          "toolCallId": "call_1",
+          "toolName": "cloud_generic_read",
+          "status": "success",
+          "arguments": { "path": "upload/brief.pdf" },
+          "output": "{\"content\":\"...\"}",
+          "durationMs": 812,
+          "execution": "cloud",
+          "createdAt": "2026-12-26T12:01:02.000Z",
+          "completedAt": "2026-12-26T12:01:02.812Z"
+        },
+        {
+          "toolCallId": "call_2",
+          "toolName": "docx_create",
+          "status": "success",
+          "arguments": { "output_path": "output/draft.docx", "python_code": "..." },
+          "durationMs": 1200,
+          "execution": "local",
+          "createdAt": "2026-12-26T12:01:03.000Z",
+          "completedAt": "2026-12-26T12:01:04.200Z"
+        }
+      ],
+      "usage": {
+        "promptTokens": 1200,
+        "completionTokens": 420,
+        "totalTokens": 1620,
+        "cachedTokens": 300,
+        "providerModel": "deepseek/deepseek-v4.1-flash",
+        "ttftMs": 340,
+        "avgTokensPerSecond": 48.5
+      },
+      "providerModel": "deepseek/deepseek-v4.1-flash",
+      "ttftMs": 340,
+      "avgTokensPerSecond": 48.5,
+      "createdAt": "2026-12-26T12:01:05.000Z"
+    }
+  ],
+  "exportedAt": "2026-12-26T12:02:00.000Z",
+  "metadata": {
+    "localChatId": "local_fixture",
+    "source": "desktop"
+  }
+}

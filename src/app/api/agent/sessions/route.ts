@@ -4,6 +4,7 @@ import { z } from "zod";
 import { resolveAuthContext } from "@/lib/auth";
 import { requireCsrfHeader } from "@/lib/csrf";
 import { getChatByIdForUser } from "@/lib/chat-store";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 import { decryptString } from "@/lib/crypto";
 import { prisma } from "@/lib/prisma";
 import { sandboxCreateWorkspace, sandboxHealthCheck } from "@/lib/agent/sandbox";
@@ -35,7 +36,11 @@ export async function GET(request: Request) {
   }
 
   const rows = await prisma.agentSession.findMany({
-    where: { userId: auth.userId, status: { in: ACTIVE_STATUSES } },
+    where: {
+      userId: auth.userId,
+      status: { in: ACTIVE_STATUSES },
+      chat: { nativeStaging: false },
+    },
     include: { chat: { select: { id: true, encryptedTitle: true } } },
     orderBy: { updatedAt: "desc" },
   });
@@ -90,6 +95,9 @@ export async function POST(request: Request) {
     if (!chat) {
       return NextResponse.json({ error: "Chat not found" }, { status: 404 });
     }
+
+    const ownershipBlock = await getChatWriteBlock(chat);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
 
     // If chat mode is locked to agent, reactivate an existing session instead of deleting it
     const existing = await prisma.agentSession.findUnique({

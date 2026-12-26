@@ -8,6 +8,13 @@ export type ChatListItem = {
   createdAt: string;
   updatedAt: string;
   lastMessagePreview: string;
+  /** Native desktop ownership: "desktop" = detached, read-only on web. */
+  ownerKind?: "cloud" | "desktop";
+  ownerDeviceId?: string | null;
+  ownerDeviceName?: string | null;
+  detachedAt?: string | null;
+  /** Set for server-created chats (e.g. "native_task" cloud task children). */
+  clientOrigin?: string | null;
 };
 
 /**
@@ -93,6 +100,11 @@ export type ChatDetail = {
   updatedAt: string;
   messages: ChatMessage[];
   agentSession: { id: string; status: string } | null;
+  ownerKind?: "cloud" | "desktop";
+  ownerDeviceId?: string | null;
+  ownerDeviceName?: string | null;
+  detachedAt?: string | null;
+  clientOrigin?: string | null;
 };
 
 /** Picker section metadata for one configured provider (from /api/models). */

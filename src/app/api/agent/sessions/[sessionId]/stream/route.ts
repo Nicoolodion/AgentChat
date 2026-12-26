@@ -16,6 +16,7 @@ import { safeParseArgs } from "@/lib/agent/parse-args";
 import { toClientSession } from "@/lib/agent/session-view";
 import { getLiveSnapshot, subscribeLiveRun } from "@/lib/agent/live-state";
 import { getPendingQuestion } from "@/lib/agent/ask-user";
+import { chatWriteBlockJson, getChatWriteBlock } from "@/lib/native/ownership";
 
 const querySchema = z.object({
   fromCreatedAt: z.string().datetime().optional(),
@@ -71,6 +72,12 @@ export async function GET(
       status: 403,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  const chatForOwnership = await prisma.chat.findUnique({ where: { id: session.chatId } });
+  if (chatForOwnership) {
+    const ownershipBlock = await getChatWriteBlock(chatForOwnership);
+    if (ownershipBlock) return chatWriteBlockJson(ownershipBlock);
   }
 
   const url = new URL(request.url);

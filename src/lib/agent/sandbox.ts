@@ -1272,3 +1272,166 @@ export async function getOcrStatus(force = false): Promise<OcrStatus> {
   _ocrStatusTs = now;
   return status;
 }
+
+// ── Streaming file transfer + manifest ───────────────────────────────────────
+
+export type SandboxStreamUploadResult = {
+  path: string;
+  size: number;
+  sha256: string;
+};
+
+type StreamBody = Uint8Array | ArrayBuffer | ReadableStream<Uint8Array>;
+
+async function parseSandboxRawError(res: Response, label: string): Promise<SandboxError> {
+  const text = await res.text().catch(() => "");
+  let message = `sandbox ${res.status}`;
+  try {
+    const parsed = JSON.parse(text) as { error?: string };
+    if (parsed?.error) message = parsed.error;
+  } catch {
+    if (text.trim()) message = `${message}: ${text.replace(/\s+/g, " ").trim().slice(0, 400)}`;
+  }
+  return new SandboxError(`${label}: ${message}`, res.status);
+}
+
+/**
+ * Stream raw bytes to the sandbox `/file/stream` route (no base64/JSON memory
+ * blowup). Atomic replace + optional SHA-256 verification happen sandbox-side.
+ */
+export async function sandboxFileStreamUpload(
+  sessionId: string,
+  filePath: string,
+  body: StreamBody,
+  opts?: {
+    sha256?: string;
+    encoding?: "raw" | "base64";
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<SandboxStreamUploadResult> {
+  const controller = new AbortController();
+  const externalSignal = opts?.signal;
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 300_000);
+
+  const params = new URLSearchParams({
+    session_id: sessionId,
+    path: filePath,
+    encoding: opts?.encoding ?? "raw",
+  });
+  try {
+    const res = await fetch(`${SANDBOX_BASE_URL}/file/stream?${params.toString()}`, {
+      method: "POST",
+      // Node's fetch requires duplex for a ReadableStream body.
+      ...({ duplex: "half" } as Record<string, unknown>),
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...SANDBOX_AUTH_HEADER,
+        ...(opts?.sha256 ? { "X-Sandbox-Sha256": opts.sha256 } : {}),
+      },
+      body: body as BodyInit,
+    });
+    if (!res.ok) throw await parseSandboxRawError(res, `sandbox stream upload failed (${res.status})`);
+    const json = (await res.json()) as Partial<SandboxStreamUploadResult> & { error?: string };
+    if (!json || typeof json.path !== "string" || typeof json.size !== "number") {
+      throw new SandboxError("sandbox stream upload returned an unexpected response", 502);
+    }
+    return {
+      path: json.path,
+      size: json.size,
+      sha256: json.sha256 ?? "",
+    };
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Open a raw streaming download from the sandbox `/file/download` route. The
+ * caller owns the returned Response body (and must cancel/consume it).
+ */
+export async function sandboxFileStreamDownload(
+  sessionId: string,
+  filePath: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number; range?: { start?: number; end?: number } },
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = opts?.signal;
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onAbort, { once: true });
+    controller.signal.addEventListener(
+      "abort",
+      () => externalSignal.removeEventListener("abort", onAbort),
+      { once: true },
+    );
+  }
+  // Header timeout only; the caller streams the body after the fetch resolves.
+  const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 120_000);
+
+  const params = new URLSearchParams({ session_id: sessionId, path: filePath });
+  const headers: Record<string, string> = { ...SANDBOX_AUTH_HEADER };
+  if (opts?.range && (opts.range.start !== undefined || opts.range.end !== undefined)) {
+    headers.Range = `bytes=${opts.range.start ?? ""}-${opts.range.end ?? ""}`;
+  }
+
+  try {
+    const res = await fetch(`${SANDBOX_BASE_URL}/file/download?${params.toString()}`, {
+      method: "GET",
+      signal: controller.signal,
+      headers,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      throw await parseSandboxRawError(res, `sandbox download failed (${res.status})`);
+    }
+    return res;
+  } catch (error) {
+    clearTimeout(timer);
+    throw error;
+  }
+}
+
+export type SandboxManifestFile = {
+  path: string;
+  size: number;
+  mime_type: string | null;
+  sha256: string;
+  modified_at: string;
+};
+
+export type SandboxManifestResult = {
+  files: SandboxManifestFile[];
+  total_bytes: number;
+  truncated: boolean;
+};
+
+/** Recursive workspace manifest (relative paths, sizes, MIME, SHA-256). */
+export async function sandboxFileManifest(
+  sessionId: string,
+  opts?: { path?: string; maxFiles?: number; timeoutMs?: number; signal?: AbortSignal },
+): Promise<SandboxManifestResult> {
+  const res = (await sandboxFetch("/file/manifest", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: sessionId,
+      ...(opts?.path ? { path: opts.path } : {}),
+      ...(opts?.maxFiles ? { max_files: opts.maxFiles } : {}),
+    }),
+    timeout: opts?.timeoutMs ?? 120_000,
+    signal: opts?.signal,
+  })) as Partial<SandboxManifestResult>;
+  return {
+    files: Array.isArray(res.files) ? res.files : [],
+    total_bytes: typeof res.total_bytes === "number" ? res.total_bytes : 0,
+    truncated: res.truncated === true,
+  };
+}

@@ -24,6 +24,11 @@ import { z } from "zod";
 
 import { randomBytes } from "node:crypto";
 
+import {
+  DEFAULT_NATIVE_SETTINGS,
+  RUNTIME_MODES,
+  type NativeSettings,
+} from "@native-protocol";
 import { env } from "@/lib/env";
 
 export type AppModelSettings = {
@@ -55,6 +60,8 @@ export type AppSettings = {
   registrationEnabled: boolean;
   models: AppModelSettings;
   attachments: AppAttachmentSettings;
+  /** Native desktop app policy + gateway limits (hot-reloadable). */
+  native: NativeSettings;
 };
 
 export const BUILTIN_APP_SETTINGS: AppSettings = {
@@ -73,7 +80,87 @@ export const BUILTIN_APP_SETTINGS: AppSettings = {
   attachments: {
     maxTotalChars: 0,
   },
+  native: DEFAULT_NATIVE_SETTINGS,
 };
+
+const positiveInt = (max: number) => z.coerce.number().int().positive().max(max);
+const nonNegativeInt = (max: number) => z.coerce.number().int().nonnegative().max(max);
+
+const nativeInferenceFileSchema = z
+  .object({
+    maxInputCharacters: nonNegativeInt(50_000_000).optional(),
+    maxMessages: positiveInt(10_000).optional(),
+    maxOutputTokens: positiveInt(1_000_000).optional(),
+    requestsPerMinutePerDevice: nonNegativeInt(100_000).optional(),
+    dailyTokenBudgetPerUser: nonNegativeInt(10_000_000_000).optional(),
+    maxConcurrentRequests: positiveInt(100).optional(),
+  })
+  .partial();
+
+const nativeCloudToolsFileSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    maxStagedFileBytes: positiveInt(1024 * 1024 * 1024).optional(),
+    maxStagedFiles: positiveInt(100_000).optional(),
+    maxWorkspaceBytes: positiveInt(20 * 1024 * 1024 * 1024).optional(),
+  })
+  .partial();
+
+const nativeCloudTasksFileSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    maxConcurrentPerUser: positiveInt(100).optional(),
+    maxRunSeconds: positiveInt(86_400).optional(),
+    maxAttachments: positiveInt(1_000).optional(),
+    maxAttachmentBytes: positiveInt(1024 * 1024 * 1024).optional(),
+    allowModelOverride: z.boolean().optional(),
+  })
+  .partial();
+
+const nativeHandoffFileSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    bidirectional: z.boolean().optional(),
+    maxFiles: positiveInt(100_000).optional(),
+    maxTotalBytes: positiveInt(50 * 1024 * 1024 * 1024).optional(),
+    transferTtlSeconds: positiveInt(7 * 24 * 60 * 60).optional(),
+    allowAutomaticContinuation: z.boolean().optional(),
+  })
+  .partial();
+
+const desktopPolicyFileSchema = z
+  .object({
+    allowFullAccess: z.boolean().optional(),
+    allowMcp: z.boolean().optional(),
+    allowSubagents: z.boolean().optional(),
+    requireComputerUseGrant: z.boolean().optional(),
+    allowCloudTasks: z.boolean().optional(),
+    allowAgentInitiatedMigration: z.boolean().optional(),
+    allowComputerUse: z.boolean().optional(),
+    allowAutomaticContinuation: z.boolean().optional(),
+    maxSubagentParallelism: positiveInt(64).optional(),
+  })
+  .partial();
+
+export const nativeSettingsFileSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    minAppVersion: z.string().max(40).optional(),
+    protocolMin: z.coerce.number().int().positive().max(1000).optional(),
+    allowedModes: z.array(z.enum(RUNTIME_MODES)).optional(),
+    updateEndpoint: z.string().max(500).optional(),
+    accessTokenTtlMinutes: positiveInt(60 * 24 * 30).optional(),
+    refreshTokenTtlDays: positiveInt(3650).optional(),
+    maxDevicesPerUser: positiveInt(1000).optional(),
+    inference: nativeInferenceFileSchema.optional(),
+    cloudTools: nativeCloudToolsFileSchema.optional(),
+    cloudTasks: nativeCloudTasksFileSchema.optional(),
+    handoff: nativeHandoffFileSchema.optional(),
+    desktopPolicy: desktopPolicyFileSchema.optional(),
+  })
+  .partial();
+
+export type NativeSettingsFile = z.infer<typeof nativeSettingsFileSchema>;
 
 const settingsFileSchema = z.object({
   registrationEnabled: z.boolean().optional(),
@@ -92,6 +179,7 @@ const settingsFileSchema = z.object({
       maxTotalChars: z.number().int().nonnegative().optional(),
     })
     .optional(),
+  native: nativeSettingsFileSchema.optional(),
 });
 
 type SettingsFileShape = z.infer<typeof settingsFileSchema>;
@@ -144,6 +232,44 @@ function pick(fileValue: string | undefined, envValue: string | undefined, built
   return builtin;
 }
 
+/** Merge only defined keys from a partial patch over a complete base object. */
+function mergeDefined<T extends object>(base: T, patch: Partial<T> | undefined): T {
+  const out = { ...base };
+  if (!patch) return out;
+  for (const key of Object.keys(patch) as Array<keyof T>) {
+    if (patch[key] !== undefined) out[key] = patch[key] as T[keyof T];
+  }
+  return out;
+}
+
+/**
+ * Resolve the `native` desktop policy block from a parsed settings file,
+ * falling back to built-in defaults for anything absent. Pure — exported for
+ * tests and reused by the admin settings route.
+ */
+export function resolveNativeSettings(file: NativeSettingsFile | null | undefined): NativeSettings {
+  const d = DEFAULT_NATIVE_SETTINGS;
+  const f = file ?? {};
+  const modes = Array.isArray(f.allowedModes)
+    ? RUNTIME_MODES.filter((mode) => f.allowedModes!.includes(mode))
+    : d.allowedModes;
+  return {
+    enabled: f.enabled ?? d.enabled,
+    minAppVersion: (f.minAppVersion ?? d.minAppVersion).trim(),
+    protocolMin: f.protocolMin ?? d.protocolMin,
+    allowedModes: modes.length > 0 ? [...modes] : [...d.allowedModes],
+    updateEndpoint: (f.updateEndpoint ?? d.updateEndpoint).trim(),
+    accessTokenTtlMinutes: f.accessTokenTtlMinutes ?? d.accessTokenTtlMinutes,
+    refreshTokenTtlDays: f.refreshTokenTtlDays ?? d.refreshTokenTtlDays,
+    maxDevicesPerUser: f.maxDevicesPerUser ?? d.maxDevicesPerUser,
+    inference: mergeDefined(d.inference, f.inference),
+    cloudTools: mergeDefined(d.cloudTools, f.cloudTools),
+    cloudTasks: mergeDefined(d.cloudTasks, f.cloudTasks),
+    handoff: mergeDefined(d.handoff, f.handoff),
+    desktopPolicy: mergeDefined(d.desktopPolicy, f.desktopPolicy),
+  };
+}
+
 /**
  * Merge a parsed settings file (or null when absent) with legacy env values and
  * built-in defaults. Pure — exported for tests.
@@ -174,7 +300,13 @@ export function resolveAppSettings(file: SettingsFileShape | null | undefined): 
           ? file.attachments.maxTotalChars
           : legacy.attachments.maxTotalChars ?? BUILTIN_APP_SETTINGS.attachments.maxTotalChars,
     },
+    native: resolveNativeSettings(file?.native),
   };
+}
+
+/** Current native desktop policy/limits (safe synchronous accessor). */
+export function getNativeSettings(): NativeSettings {
+  return snapshot.native ?? DEFAULT_NATIVE_SETTINGS;
 }
 
 export function appSettingsPath(): string {
@@ -258,6 +390,7 @@ export async function saveAppSettings(next: AppSettings): Promise<AppSettings> {
     attachments: {
       maxTotalChars: next.attachments.maxTotalChars,
     },
+    native: next.native,
   } satisfies SettingsFileShape;
 
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -272,6 +405,13 @@ export async function saveAppSettings(next: AppSettings): Promise<AppSettings> {
 
 /** Replace the in-memory snapshot wholesale (test hook). */
 export function setAppSettingsForTests(settings: AppSettings): void {
-  snapshot = settings;
-  cachedMtime = undefined;
+  snapshot = {
+    ...settings,
+    native: settings.native ?? resolveNativeSettings(null),
+  };
+  // Treat the test snapshot as the state at the last check (no settings.json
+  // on disk). A reloadAppSettings() call while no file exists is then a no-op
+  // instead of resetting the override to built-in defaults; if a real file
+  // appears later, its mtime differs and it is still picked up.
+  cachedMtime = null;
 }
