@@ -1,9 +1,11 @@
 //! Local workspace confinement + local filesystem/shell tools.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -628,14 +630,59 @@ impl LocalToolExecutor {
                 Err(e) => return ToolResult::err(e, None),
             }
         };
-        let wrapped = format!("timeout {SHELL_TIMEOUT_SECS}s sh -c {}", shell_quote(command));
-        let output = match Command::new("sh").arg("-c").arg(&wrapped).current_dir(&dir).output() {
-            Ok(o) => o,
+        // Portable timeout: macOS/Windows may not ship coreutils `timeout`,
+        // so enforce the deadline in-process while draining both pipes.
+        let mut child = match Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
             Err(e) => return ToolResult::err(format!("spawn failed: {e}"), None),
         };
+        let stdout_reader = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(SHELL_TIMEOUT_SECS);
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return ToolResult::err(format!("wait failed: {e}"), None),
+            }
+        };
+        let stdout_bytes = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let mut combined = String::new();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if !stdout.is_empty() {
             combined.push_str(&stdout);
         }
@@ -651,12 +698,17 @@ impl LocalToolExecutor {
             combined.truncate(end);
             combined.push_str("\n...output truncated...");
         }
-        if output.status.success() {
+        if timed_out {
+            return ToolResult::err(
+                format!("command timed out after {SHELL_TIMEOUT_SECS}s\n{combined}"),
+                Some("use a shorter command or pass cwd to narrow the work"),
+            );
+        }
+        if status.map(|s| s.success()).unwrap_or(false) {
             ToolResult::ok(combined)
         } else {
-            let code = output
-                .status
-                .code()
+            let code = status
+                .and_then(|s| s.code())
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "signal".into());
             ToolResult::err(

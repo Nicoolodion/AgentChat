@@ -349,11 +349,13 @@ fn workspace_tools_confine_paths_and_manipulate_files() {
     let outside = temp_dir("outside");
     std::fs::write(outside.join("secret.txt"), "secret").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("output/link.txt")).unwrap();
-    let res = tools.execute("file_read", &json!({"path": "output/link.txt"}));
-    assert!(!res.ok);
-    let res = tools.execute("file_write", &json!({"path": "output/link.txt", "content": "pwn"}));
-    assert!(!res.ok);
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("output/link.txt")).unwrap();
+        let res = tools.execute("file_read", &json!({"path": "output/link.txt"}));
+        assert!(!res.ok);
+        let res = tools.execute("file_write", &json!({"path": "output/link.txt", "content": "pwn"}));
+        assert!(!res.ok);
+    }
 
     let res = tools.execute("file_delete", &json!({"path": "output/a.txt"}));
     assert!(res.ok);
@@ -729,10 +731,11 @@ fn workspace_clear_and_symlink_containment_and_unicode_truncation() {
     let outside = temp_dir("containment-outside");
     std::fs::write(outside.join("keep.txt"), "keep").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root.join("output/dirlink")).unwrap();
-
-    // Writing through a symlinked directory must be refused.
-    assert!(ws.resolve_for_write("output/dirlink/escape.txt").is_err());
+    {
+        std::os::unix::fs::symlink(&outside, root.join("output/dirlink")).unwrap();
+        // Writing through a symlinked directory must be refused.
+        assert!(ws.resolve_for_write("output/dirlink/escape.txt").is_err());
+    }
 
     // Editing through a symlinked file must also be refused (no write through symlink).
     #[cfg(unix)]
