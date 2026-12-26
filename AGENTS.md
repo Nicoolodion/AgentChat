@@ -388,9 +388,17 @@ to test. Test it live on the host desktop from this workspace:
   `~/.local/share/com.agentchat.desktop/workspaces/<chatId>/temp/computer-screenshot-*.jpg`.
   Export via sqlite3/python; `tool_calls` JSON holds arguments/output (images
   stripped, paths kept).
+- Auth safety: the refresh token in `auth.json` is single-use per rotation. The
+  live-cli re-reads `auth.json` before refreshing and writes it back atomically;
+  the desktop app calls `AppState::sync_auth_from_disk()` (mtime-based) before
+  every auth use. Any new test client sharing the desktop auth file must do the
+  same, otherwise the server detects refresh-token replay and revokes the whole
+  device (logging the user out).
 - Workflow rule: make the Rust/core change, run the direct `actions` probe, then
   run `agent` on the safe test window to validate end-to-end before handing off.
-  For Vivaldi-specific behavior, use a fresh window/tab and clean up afterward.
+  The safe window includes an Entry/Submit plus a scrollable text area that logs
+  drag and scroll events, so input methods can be tested without touching user
+  apps. For Vivaldi-specific behavior, use a fresh window/tab and clean up afterward.
 
 ## Versioning and release tags
 

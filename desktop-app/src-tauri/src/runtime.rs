@@ -55,6 +55,7 @@ fn trim_base(base: &str) -> String {
 }
 
 fn auth_snapshot(state: &AppState) -> Result<StoredAuth, String> {
+    state.sync_auth_from_disk();
     state
         .auth
         .lock()
@@ -1679,6 +1680,7 @@ fn app_state_from(state: &AppState) -> Arc<AppState> {
         store: state.store.clone(),
         settings: state.settings.clone(),
         auth: state.auth.clone(),
+        auth_mtime: state.auth_mtime.clone(),
         bootstrap: state.bootstrap.clone(),
         runs: state.runs.clone(),
         sse_cancels: state.sse_cancels.clone(),

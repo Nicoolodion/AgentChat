@@ -256,7 +256,29 @@ impl NativeGateway {
 
     fn refresh(&self) -> Result<StoredAuth, String> {
         let mut guard = self.auth.lock().unwrap();
-        let current = guard.clone();
+        // Another process (the desktop app) may have rotated the single-use
+        // refresh token already; use the newest token from disk before calling
+        // refresh, otherwise the server treats this as replay and revokes the
+        // whole device.
+        let disk_auth = fs::read_to_string(&self.auth_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StoredAuth>(&raw).ok())
+            .filter(|a| !a.refresh_token.trim().is_empty() && !a.base_url.trim().is_empty());
+        let current = match disk_auth {
+            Some(latest) if latest.refresh_token != guard.refresh_token => {
+                let access_changed = latest.access_token != guard.access_token;
+                *guard = latest.clone();
+                if access_changed {
+                    return Ok(latest);
+                }
+                latest
+            }
+            Some(latest) => {
+                *guard = latest.clone();
+                latest
+            }
+            None => guard.clone(),
+        };
         let url = format!("{}/api/native/v1/auth/refresh", trim_base(&current.base_url));
         let res = self
             .client
@@ -289,7 +311,18 @@ impl NativeGateway {
             next.refresh_expires_at = v.to_string();
         }
         let json_text = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
-        let _ = fs::write(&self.auth_path, json_text);
+        let tmp = self.auth_path.with_file_name(format!(
+            ".auth.{}.tmp",
+            std::process::id()
+        ));
+        if fs::write(&tmp, json_text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::rename(&tmp, &self.auth_path);
+        }
         *guard = next.clone();
         Ok(next)
     }

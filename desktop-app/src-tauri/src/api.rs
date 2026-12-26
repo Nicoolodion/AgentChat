@@ -59,6 +59,7 @@ fn with_protocol(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
 }
 
 fn auth_snapshot(state: &AppState) -> Result<StoredAuth, String> {
+    state.sync_auth_from_disk();
     state
         .auth
         .lock()

@@ -126,6 +126,9 @@ pub struct AppState {
     pub store: Arc<Mutex<LocalStore>>,
     pub settings: Arc<Mutex<DesktopSettings>>,
     pub auth: Arc<Mutex<Option<StoredAuth>>>,
+    /// Last observed mtime of auth.json so external rotations (e.g. live-cli)
+    /// are picked up instead of replaying a stale single-use refresh token.
+    pub auth_mtime: Arc<Mutex<Option<std::time::SystemTime>>>,
     pub bootstrap: Arc<Mutex<CachedBootstrap>>,
     pub runs: Arc<Mutex<HashMap<String, RunControl>>>,
     pub sse_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -147,6 +150,9 @@ impl AppState {
 
         let settings = load_settings(&data_dir);
         let saved = load_file_json::<StoredAuth>(&data_dir.join("auth.json"));
+        let auth_mtime = std::fs::metadata(data_dir.join("auth.json"))
+            .and_then(|m| m.modified())
+            .ok();
         let bootstrap = load_file_json::<CachedBootstrap>(&data_dir.join("bootstrap.json"))
             .unwrap_or_default();
 
@@ -155,6 +161,7 @@ impl AppState {
             store: Arc::new(Mutex::new(store)),
             settings: Arc::new(Mutex::new(settings)),
             auth: Arc::new(Mutex::new(saved)),
+            auth_mtime: Arc::new(Mutex::new(auth_mtime)),
             bootstrap: Arc::new(Mutex::new(bootstrap)),
             runs: Arc::new(Mutex::new(HashMap::new())),
             sse_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -182,12 +189,40 @@ impl AppState {
         Ok(())
     }
 
+    /// Reload auth.json when it changed on disk outside this process (for
+    /// example a live-cli run rotating the single-use refresh token). Without
+    /// this, the desktop app's cached copy would replay the stale token and the
+    /// server would revoke the device.
+    pub fn sync_auth_from_disk(&self) {
+        let path = self.data_dir.join("auth.json");
+        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut stored_stamp = self.auth_mtime.lock().unwrap();
+        if *stored_stamp == stamp {
+            return;
+        }
+        if stamp.is_some() {
+            let Some(loaded) = load_file_json::<StoredAuth>(&path) else {
+                // Atomic writes should never expose partial JSON, but if we
+                // catch one, retry on the next call instead of marking it seen.
+                return;
+            };
+            *stored_stamp = stamp;
+            *self.auth.lock().unwrap() = Some(loaded);
+        } else {
+            *stored_stamp = None;
+            *self.auth.lock().unwrap() = None;
+        }
+    }
+
     pub fn save_auth(&self, auth: Option<&StoredAuth>) -> Result<(), String> {
         let path = self.data_dir.join("auth.json");
         match auth {
             Some(a) => {
                 write_file_json(&path, a)?;
                 *self.auth.lock().unwrap() = Some(a.clone());
+                *self.auth_mtime.lock().unwrap() = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok();
                 // Best-effort OS keychain mirror of the refresh token.
                 if let Ok(entry) = keyring::Entry::new(KEYSERVICE, &format!("refresh:{}", a.device_id)) {
                     let _ = entry.set_password(&a.refresh_token);
@@ -196,6 +231,7 @@ impl AppState {
             None => {
                 let _ = std::fs::remove_file(&path);
                 *self.auth.lock().unwrap() = None;
+                *self.auth_mtime.lock().unwrap() = None;
             }
         }
         Ok(())
@@ -246,4 +282,51 @@ pub fn write_file_json<T: Serialize>(path: &std::path::Path, value: &T) -> Resul
         return Err(format!("rename: {e}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_auth(refresh: &str) -> StoredAuth {
+        StoredAuth {
+            base_url: "http://127.0.0.1:9".into(),
+            access_token: format!("access-{refresh}"),
+            refresh_token: refresh.into(),
+            access_expires_at: "2099-01-01T00:00:00.000Z".into(),
+            refresh_expires_at: "2099-01-01T00:00:00.000Z".into(),
+            user_id: "u1".into(),
+            username: "tester".into(),
+            is_admin: false,
+            device_id: "d1".into(),
+            install_id: "i1".into(),
+            device_name: "test".into(),
+            app_version: "test".into(),
+        }
+    }
+
+    #[test]
+    fn sync_auth_reloads_external_rotation_and_removal() {
+        let dir = std::env::temp_dir().join(format!("agentchat-auth-sync-{}", uuid::Uuid::new_v4()));
+        let state = AppState::init(dir.clone()).unwrap();
+        let path = dir.join("auth.json");
+
+        write_file_json(&path, &sample_auth("first-refresh")).unwrap();
+        state.sync_auth_from_disk();
+        let loaded = state.auth.lock().unwrap().clone().unwrap();
+        assert_eq!(loaded.refresh_token, "first-refresh");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_file_json(&path, &sample_auth("second-refresh")).unwrap();
+        state.sync_auth_from_disk();
+        let loaded = state.auth.lock().unwrap().clone().unwrap();
+        assert_eq!(loaded.refresh_token, "second-refresh");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(&path).unwrap();
+        state.sync_auth_from_disk();
+        assert!(state.auth.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

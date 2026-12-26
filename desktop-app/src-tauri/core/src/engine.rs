@@ -1743,7 +1743,9 @@ Older images are also automatically omitted when the context image budget is exc
 
 ### Computer Control
 - computer_use(action, ...) or computer_use(actions=[{action, ...}, ...]) — control the user's screen and input. Prefer batch mode (`actions` array) to run a sequence in one call; include a final screenshot action when you need to see the result. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch, windows, focus.
-- Screenshot results include `width` and `height`; click/move coordinates are in that same width×height coordinate space. After `launch`, wait briefly, then take a screenshot or focus/list windows before typing into an app. A `screenshot` result is attached to your context automatically; old screenshots are evicted as the context fills. You can unload screenshots explicitly with image_unload.
+- Screenshot results include `width` and `height`; click/move/drag/scroll coordinates are in that same full-screen logical coordinate space. A region screenshot crops to the requested area but still uses full-screen coordinates — add `region.x`/`region.y` to positions read from the crop. For small targets (sidebar links, menus, dialog buttons), take a region screenshot around the target before clicking rather than estimating from the full screen.
+- Browser shortcuts work well: `Ctrl+L` focuses the address bar; for long URLs use `clipboard_set` + `Ctrl+V` (or the `paste` action) instead of typing character by character. For image or wallpaper requests, search through the site's GUI search page (or type its search/tag URL into the address bar) and choose from the visible results. To read page text, a link target, or a URL, select/copy in the page (`Ctrl+C`, `Ctrl+A` then `Ctrl+C`, or right-click → Copy link address) and call `clipboard_get`. If `Download` opens the image instead of saving, right-click the image and choose Save image as… rather than retrying.
+- If an action produces no visible change, do not retry the same coordinates blindly: crop/zoom the region, use keyboard navigation/Tab, or try the context menu. Keep each batch focused on one logical step and include a final screenshot when you need to see the result. After `launch`, wait briefly, then take a screenshot or focus/list windows before typing into an app. Old screenshots are evicted as the context fills; you can unload them explicitly with image_unload.
 
 ### Subagents
 - spawn_subagent(prompt) — run a focused subagent turn in the same workspace and return its final answer. Use it for parallel, self-contained research/subtasks; its work is visible in the chat's Subagents view. The subagent shares this chat's workspace.
@@ -1753,13 +1755,13 @@ Older images are also automatically omitted when the context image budget is exc
 - In Mixed mode, cloud_* tools run on the server against a cloud staging workspace: cloud_stage_files uploads local workspace files for cloud tools to read; cloud_download_file brings cloud files back; cloud_list_files / cloud_delete_file manage staged files; other cloud_* tools (document generation, OCR, vision, web, audio/video) complement the local tools; cloud_create_task delegates long-running work to the cloud. Local and cloud workspaces are separate — stage explicitly.
 
 ## Working Plan (temp/plan.md)
-For any multi-step task, maintain a concise working plan at temp/plan.md (write it with file_write early, update it as you progress). Format:
+For any multi-step task, maintain a concise working plan at temp/plan.md (write it with file_write early, update it as you progress). When the user changes the goal or asks for a new variant mid-chat, rewrite temp/plan.md for the new request before acting; the old plan is not authoritative for the new task. Format:
 - One checklist line per step, e.g. `- [ ] step` (or `- [x]` when done).
 - A short Status line at the end: `Status: <current step summary>` (keep it under ~120 chars).
 Your plan is persisted across turns and shown to you again; keep it accurate and up to date — mark steps done as you finish them and rewrite the Status line before moving on.
 
 ## Session Notes (temp/notes.md)
-Use temp/notes.md as long-term memory across turns/runs: record decisions, key facts about the user's files, important paths, next-step reminders and preferences. Keep entries short and self-contained. Re-read it at the start of a new task if the context is thin. Do NOT store secrets.
+Use temp/notes.md as long-term memory across turns/runs: record decisions, key facts about the user's files, important paths, next-step reminders and preferences. Keep entries short and self-contained. Re-read it at the start of a new task if the context is thin. After choosing a candidate, opening a page, or saving a file, record the exact URL, saved path and current step in temp/notes.md so a resumed turn (after a login or interruption) can continue without re-searching. Do NOT store secrets.
 
 ## Quality Standards
 - Place all final deliverables in the output/ directory with clear, descriptive filenames.

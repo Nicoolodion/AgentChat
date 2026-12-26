@@ -635,10 +635,27 @@ fn computer_use_actions_dispatch_to_backend() {
     let shot = execute_computer_action(&MockComputer, &json!({"action": "screenshot"}));
     assert!(shot.ok);
     assert!(shot.output.contains("\"mimeType\":\"image/png\""));
+    let region = execute_computer_action(
+        &MockComputer,
+        &json!({"action": "screenshot", "region": {"x": 5, "y": 6, "width": 20, "height": 30}}),
+    );
+    assert!(region.ok);
+    let region_json: Value = serde_json::from_str(&region.output).unwrap();
+    assert_eq!(region_json["region"]["x"], 5);
+    assert_eq!(region_json["region"]["y"], 6);
+    assert_eq!(region_json["region"]["width"], 20);
+    assert_eq!(region_json["region"]["height"], 30);
     let click = execute_computer_action(&MockComputer, &json!({"action": "click", "x": 10, "y": 20}));
     assert!(click.ok);
     let typed = execute_computer_action(&MockComputer, &json!({"action": "type", "text": "hello"}));
     assert!(typed.ok);
+    let scrolled = execute_computer_action(
+        &MockComputer,
+        &json!({"action": "scroll", "x": 10, "y": 20, "vertical": -2}),
+    );
+    assert!(scrolled.ok);
+    let scrolled_json: Value = serde_json::from_str(&scrolled.output).unwrap();
+    assert_eq!(scrolled_json["amount"], -2);
     let bad = execute_computer_action(&MockComputer, &json!({"action": "launch_missiles"}));
     assert!(!bad.ok);
 }

@@ -254,16 +254,14 @@ fn execute_single(backend: &dyn ComputerUseBackend, action: &str, args: &Value) 
         Ok(outcome) => {
             if action == "screenshot" {
                 if let Some(shot) = outcome.image {
-                    return ToolResult::ok(
-                        json!({
-                            "action": "screenshot",
-                            "mimeType": shot.mime_type,
-                            "imageBase64": shot.data_base64,
-                            "width": shot.width,
-                            "height": shot.height
-                        })
-                        .to_string(),
-                    );
+                    let mut value = outcome.value;
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("mimeType".into(), json!(shot.mime_type));
+                        obj.insert("imageBase64".into(), json!(shot.data_base64));
+                        obj.insert("width".into(), json!(shot.width));
+                        obj.insert("height".into(), json!(shot.height));
+                    }
+                    return ToolResult::ok(value.to_string());
                 }
             }
             ToolResult::ok(outcome.value.to_string())
@@ -374,12 +372,20 @@ fn run_action(
                 },
                 None => backend.screenshot()?,
             };
-            let value = json!({
+            let mut value = json!({
                 "action": "screenshot",
                 "mimeType": shot.mime_type.clone(),
                 "width": shot.width,
                 "height": shot.height
             });
+            if let Some(region) = &region {
+                value["region"] = json!({
+                    "x": region.x,
+                    "y": region.y,
+                    "width": region.width,
+                    "height": region.height
+                });
+            }
             Ok(Outcome {
                 value,
                 image: Some(shot),
@@ -504,7 +510,12 @@ fn run_action(
         "scroll" => {
             let x = args.get("x").and_then(value_as_i32);
             let y = args.get("y").and_then(value_as_i32);
-            let mut vertical = arg_i32(args, "amount", 3).clamp(-MAX_SCROLL, MAX_SCROLL);
+            let mut vertical = args
+                .get("amount")
+                .or_else(|| args.get("vertical"))
+                .and_then(value_as_i32)
+                .unwrap_or(3)
+                .clamp(-MAX_SCROLL, MAX_SCROLL);
             let mut horizontal = args
                 .get("h_amount")
                 .or_else(|| args.get("horizontal"))
