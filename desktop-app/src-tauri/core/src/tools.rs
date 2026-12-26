@@ -114,15 +114,52 @@ impl Workspace {
 
     /// Replace the host workspace root in tool output/errors with the logical
     /// label `workspace` so the model never sees absolute host paths.
+    ///
+    /// Handles the variants shells report on Windows: the canonical verbatim
+    /// path (`\\?\C:\...`), the plain drive path (`C:\...`), forward-slash
+    /// forms and Git-Bash/MSYS paths (`/c/...`).
     pub fn redact_paths(&self, text: &str) -> String {
         if text.is_empty() {
             return String::new();
         }
         let root = self.root.to_string_lossy();
-        let mut out = text.replace(root.as_ref(), "workspace");
-        let root_slashed = root.replace('\\', "/");
-        if root_slashed != root.as_ref() {
-            out = out.replace(&root_slashed, "workspace");
+        let strip_verbatim = |value: &str| -> String {
+            value
+                .strip_prefix(r"\\?\")
+                .or_else(|| value.strip_prefix(r"\\.\"))
+                .unwrap_or(value)
+                .to_string()
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push = |candidate: String| {
+            if !candidate.is_empty() && !candidates.iter().any(|c| c == &candidate) {
+                candidates.push(candidate);
+            }
+        };
+        push(root.to_string());
+        let plain = strip_verbatim(&root);
+        push(plain.clone());
+        push(root.replace('\\', "/"));
+        push(plain.replace('\\', "/"));
+        for base in [root.as_ref(), plain.as_str()] {
+            let plain_base = strip_verbatim(base);
+            let mut chars = plain_base.chars();
+            if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+                if drive.is_ascii_alphabetic() {
+                    let rest = chars.as_str().replace('\\', "/");
+                    let rest = rest.trim_start_matches('/');
+                    push(format!("{drive}:/{rest}"));
+                    push(format!("{drive}:\\{}", rest.replace('/', "\\")));
+                    push(format!("/{}/{rest}", drive.to_ascii_lowercase()));
+                    push(format!("/{}/{rest}", drive.to_ascii_uppercase()));
+                }
+            }
+        }
+        // Longest first so a verbatim path is replaced before its shorter form.
+        candidates.sort_by(|a, b| b.len().cmp(&a.len()));
+        let mut out = text.to_string();
+        for candidate in candidates {
+            out = out.replace(&candidate, "workspace");
         }
         out
     }

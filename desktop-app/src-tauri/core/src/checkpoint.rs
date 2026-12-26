@@ -45,6 +45,9 @@ impl CheckpointStore {
     pub fn new(base_dir: impl Into<PathBuf>) -> Result<Self, String> {
         let base_dir = base_dir.into();
         fs::create_dir_all(&base_dir).map_err(|e| format!("checkpoint dir: {e}"))?;
+        // Canonicalize the store root once so every id path (created or listed
+        // via read_dir / canonicalize) shares the same prefix on Windows too.
+        let base_dir = fs::canonicalize(&base_dir).map_err(|e| format!("checkpoint dir: {e}"))?;
         Ok(Self { base_dir })
     }
 
