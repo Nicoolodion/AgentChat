@@ -10,9 +10,9 @@
 //! Wayland ydotool/wtype. Screenshots use a Wayland/X11 aware capture chain.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -64,10 +64,10 @@ fn to_model_point(x: i32, y: i32) -> (i32, i32) {
     ((x as f64 / sx).round() as i32, (y as f64 / sy).round() as i32)
 }
 
-const INPUT_HINT: &str = "install xdotool (recommended), or python3 with libX11/libXtst (libxtst6 / python3-xlib), or xautomation (xte); on Wayland install ydotool and wtype; clipboard operations need xclip, xsel or wl-clipboard";
+const INPUT_HINT: &str = "on X11 install xdotool (or python3-xlib/libXtst or xte). On Wayland (KDE/KWin included) this backend uses absolute uinput devices via python3-evdev with write access to /dev/uinput (works even when xdotool/ydotool/wtype are absent); alternatively install ydotool/wtype. Clipboard operations need wl-copy/wl-paste (wl-clipboard) or xclip/xsel";
 const SCREENSHOT_HINT: &str = "install a screenshot utility (grim, spectacle, gnome-screenshot, maim, scrot or ImageMagick import); on Wayland ensure grim works or a screen-portal capable tool is available";
 const CLIPBOARD_HINT: &str = "install a clipboard utility (wl-clipboard for Wayland, or xclip/xsel for X11)";
-const WINDOW_HINT: &str = "install wmctrl and/or xdotool to list or focus windows";
+const WINDOW_HINT: &str = "on KDE Wayland window listing/focusing uses KWin Scripting (needs python3-dbus + python3-gobject GLib); on X11 install wmctrl and/or xdotool";
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Region {
@@ -970,6 +970,70 @@ fn run_command(
     })
 }
 
+/// Runs a short-lived command without capturing stdout/stderr. Needed for
+/// clipboard owners (wl-copy, xclip) that fork a background daemon inheriting
+/// pipes: capturing pipes would keep waiting for EOF after the parent exited.
+fn run_command_quiet(
+    program: &str,
+    args: &[String],
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<CmdOutput, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let data = data.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+            });
+        }
+    }
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program}: wait failed: {e}"));
+            }
+        }
+    };
+    if timed_out {
+        return Err(format!(
+            "{program} timed out after {:.1}s",
+            timeout.as_secs_f32()
+        ));
+    }
+    let status = status.ok_or_else(|| format!("{program}: process exited without status"))?;
+    Ok(CmdOutput {
+        success: status.success(),
+        code: status.code(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    })
+}
+
 fn stderr_excerpt(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
@@ -1015,9 +1079,250 @@ fn input_failure(op: &str, errors: &[String]) -> String {
 }
 
 fn wayland_display() -> bool {
-    std::env::var("WAYLAND_DISPLAY")
+    if std::env::var("WAYLAND_DISPLAY")
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
+    {
+        return true;
+    }
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|value| value.trim().eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+}
+
+fn base64_text(value: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Wayland: persistent uinput absolute pointer + keyboard + wheel helper
+// ---------------------------------------------------------------------------
+
+const UINPUT_HELPER_PY: &str = include_str!("uinput_helper.py");
+const KWIN_WINDOW_PY: &str = include_str!("kwin_window_helper.py");
+
+struct UinputHelper {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+enum UinputState {
+    Uninitialized,
+    Ready(UinputHelper),
+    Failed(String),
+}
+
+static UINPUT_STATE: OnceLock<Mutex<UinputState>> = OnceLock::new();
+
+impl UinputHelper {
+    fn spawn() -> Result<Self, String> {
+        if !which_cached("python3") {
+            return Err("python3 not installed".into());
+        }
+        let mut child = Command::new("python3")
+            .args(["-u", "-c", UINPUT_HELPER_PY])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("uinput helper spawn failed: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "uinput helper missing stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "uinput helper missing stdout".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("uinput helper read failed: {e}"))?;
+        let trimmed = line.trim();
+        if n == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("uinput helper exited before READY (python3-evdev or /dev/uinput unavailable)".into());
+        }
+        if let Some(err) = trimmed.strip_prefix("ERR ") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.to_string());
+        }
+        if trimmed == "ERR" {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("uinput helper failed to start".into());
+        }
+        if trimmed != "READY" {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("unexpected uinput helper greeting: {trimmed}"));
+        }
+        Ok(UinputHelper {
+            child,
+            stdin,
+            stdout: reader,
+        })
+    }
+
+    fn send(&mut self, command: &str) -> Result<String, String> {
+        writeln!(self.stdin, "{command}").map_err(|e| format!("helper write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("helper write failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("helper read failed: {e}"))?;
+        if n == 0 {
+            return Err("helper exited".into());
+        }
+        let trimmed = line.trim();
+        if trimmed == "OK" {
+            return Ok(String::new());
+        }
+        if let Some(text) = trimmed.strip_prefix("OK ") {
+            return Ok(text.to_string());
+        }
+        if let Some(err) = trimmed.strip_prefix("ERR ") {
+            return Err(err.to_string());
+        }
+        if trimmed == "ERR" {
+            return Err("uinput command failed".into());
+        }
+        Err(format!("unexpected uinput helper response: {trimmed}"))
+    }
+}
+
+impl Drop for UinputHelper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn uinput_call(command: &str) -> Result<String, String> {
+    let mut guard = UINPUT_STATE
+        .get_or_init(|| Mutex::new(UinputState::Uninitialized))
+        .lock()
+        .unwrap();
+    match &mut *guard {
+        UinputState::Failed(message) => return Err(format!("uinput: {message}")),
+        UinputState::Uninitialized => match UinputHelper::spawn() {
+            Ok(helper) => *guard = UinputState::Ready(helper),
+            Err(error) => {
+                *guard = UinputState::Failed(error.clone());
+                return Err(format!("uinput: {error}"));
+            }
+        },
+        UinputState::Ready(_) => {}
+    }
+    let helper = match &mut *guard {
+        UinputState::Ready(helper) => helper,
+        _ => unreachable!(),
+    };
+    match helper.send(command) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let process_error = error == "helper exited"
+                || error.starts_with("helper read failed")
+                || error.starts_with("helper write failed");
+            if process_error {
+                *guard = UinputState::Uninitialized;
+            }
+            Err(format!("uinput: {error}"))
+        }
+    }
+}
+
+fn try_kwin_helper(op: &str, title: Option<&str>, timeout: Duration) -> Result<String, String> {
+    if !which_cached("python3") {
+        return Err("python3 not installed".into());
+    }
+    let mut args = vec![
+        "-c".to_string(),
+        KWIN_WINDOW_PY.to_string(),
+        op.to_string(),
+    ];
+    if let Some(title) = title {
+        args.push(title.to_string());
+    }
+    let output = run_command("python3", &args, None, timeout)?;
+    if output.success {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!("KWin(window helper): {}", output_detail(&output)))
+    }
+}
+
+fn parse_kwin_window_list(payload: &str) -> Result<Vec<String>, String> {
+    let parsed: Value =
+        serde_json::from_str(payload).map_err(|e| format!("invalid KWin window payload: {e}"))?;
+    if parsed.get("kind").and_then(Value::as_str) != Some("windows") {
+        return Err("KWin window helper returned unexpected payload".into());
+    }
+    let windows = parsed
+        .get("windows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "KWin window payload had no windows array".to_string())?;
+    let mut active = Vec::new();
+    let mut rest = Vec::new();
+    for window in windows {
+        if window.get("skipTaskbar").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let caption = window
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if caption.is_empty() {
+            continue;
+        }
+        let entry = caption.to_string();
+        if active.contains(&entry) || rest.contains(&entry) {
+            continue;
+        }
+        if window.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            active.push(entry);
+        } else {
+            rest.push(entry);
+        }
+    }
+    active.extend(rest);
+    Ok(active)
+}
+
+fn kscreen_geometry() -> Result<(u32, u32), String> {
+    if !which_cached("kscreen-doctor") {
+        return Err("kscreen-doctor not installed".into());
+    }
+    let output = run_command("kscreen-doctor", &["-o".to_string()], None, Duration::from_secs(5))?;
+    if !output.success {
+        return Err(cmd_failure("kscreen-doctor", &output));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Geometry:") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(size) = tokens.get(1) {
+            if let Some((w, h)) = size.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                    if w > 0 && h > 0 {
+                        return Ok((w, h));
+                    }
+                }
+            }
+        }
+    }
+    Err("kscreen-doctor: could not parse Geometry".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1903,6 +2208,44 @@ impl ComputerUseBackend for X11CommandBackend {
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
+        if wayland_display() {
+            let command = format!(
+                "click {} {} {} {} {}",
+                x,
+                y,
+                btn,
+                count,
+                modifiers.join(",")
+            );
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+            if modifiers.is_empty() {
+                let move_args = vec![
+                    "mousemove".into(),
+                    "--absolute".into(),
+                    x.to_string(),
+                    y.to_string(),
+                ];
+                if try_ydotool(&move_args, None, timeout).is_ok() {
+                    let mut clicked = true;
+                    for _ in 0..count {
+                        let click_args = vec![
+                            "click".into(),
+                            ydotool_button(&button).to_string(),
+                        ];
+                        if try_ydotool(&click_args, None, timeout).is_err() {
+                            clicked = false;
+                            break;
+                        }
+                    }
+                    if clicked {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let mut xdotool_args: Vec<String> = vec![
             "mousemove".into(),
             "--sync".into(),
@@ -1986,6 +2329,21 @@ impl ComputerUseBackend for X11CommandBackend {
         let xs = x.to_string();
         let ys = y.to_string();
 
+        if wayland_display() {
+            if record(uinput_call(&format!("move {x} {y}")), &mut errors).is_some() {
+                return Ok(());
+            }
+            let ydotool_args = vec![
+                "mousemove".into(),
+                "--absolute".into(),
+                xs.clone(),
+                ys.clone(),
+            ];
+            if record(try_ydotool(&ydotool_args, None, timeout), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
+
         let args = vec!["mousemove".into(), "--sync".into(), xs.clone(), ys.clone()];
         if record(try_xdotool(&args, timeout), &mut errors).is_some() {
             return Ok(());
@@ -2016,6 +2374,12 @@ impl ComputerUseBackend for X11CommandBackend {
         let dy = (dy as f64 * sy).round() as i32;
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
+
+        if wayland_display() {
+            if record(uinput_call(&format!("move_rel {dx} {dy}")), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
 
         let args = vec![
             "mousemove_relative".into(),
@@ -2063,6 +2427,16 @@ impl ComputerUseBackend for X11CommandBackend {
         let duration_ms = duration_ms.min(5000);
         let timeout = Duration::from_millis(8000 + duration_ms as u64);
         let mut errors = Vec::new();
+
+        if wayland_display() {
+            let command = format!(
+                "drag {} {} {} {} {} {} {}",
+                from_x, from_y, to_x, to_y, btn, steps, duration_ms
+            );
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
 
         let mut args = vec![
             "mousemove".into(),
@@ -2139,6 +2513,36 @@ impl ComputerUseBackend for X11CommandBackend {
         let timeout = typing_timeout(delay_ms, text);
         let mut errors = Vec::new();
 
+        if wayland_display() {
+            let command = format!("type {delay_ms} {}", base64_text(text));
+            match uinput_call(&command) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let unmappable = error.contains("cannot map");
+                    errors.push(error);
+                    if unmappable && self.clipboard_set(text).is_ok() {
+                        let paste_command = format!("key {}", base64_text("ctrl+v"));
+                        if record(uinput_call(&paste_command), &mut errors).is_some() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if record(try_wtype(&["--".into(), text.to_string()], timeout), &mut errors).is_some() {
+                return Ok(());
+            }
+            let ydotool_args = vec![
+                "type".into(),
+                "--delay".into(),
+                delay_ms.to_string(),
+                "--".into(),
+                text.to_string(),
+            ];
+            if record(try_ydotool(&ydotool_args, None, timeout), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
+
         let args = vec![
             "type".into(),
             "--delay".into(),
@@ -2194,6 +2598,27 @@ impl ComputerUseBackend for X11CommandBackend {
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
+        if wayland_display() {
+            let command = format!("key {}", base64_text(&keys));
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+            let wtype_args = wtype_key_args(&keys);
+            if !wtype_args.is_empty()
+                && record(try_wtype(&wtype_args, timeout), &mut errors).is_some()
+            {
+                return Ok(());
+            }
+            if record(
+                try_ydotool(&["key".into(), "--".into(), keys.clone()], None, timeout),
+                &mut errors,
+            )
+            .is_some()
+            {
+                return Ok(());
+            }
+        }
+
         if record(
             try_xdotool(&["key".into(), "--".into(), keys.clone()], timeout),
             &mut errors,
@@ -2231,6 +2656,13 @@ impl ComputerUseBackend for X11CommandBackend {
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
+        if wayland_display() {
+            let command = format!("key_down {}", base64_text(&keys));
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
+
         let mut args = Vec::new();
         for token in &tokens {
             args.push("keydown".into());
@@ -2254,6 +2686,13 @@ impl ComputerUseBackend for X11CommandBackend {
         let tokens = canonical_tokens(&keys);
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
+
+        if wayland_display() {
+            let command = format!("key_up {}", base64_text(&keys));
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
 
         let mut args = Vec::new();
         for token in tokens.iter().rev() {
@@ -2303,6 +2742,15 @@ impl ComputerUseBackend for X11CommandBackend {
         let timeout = Duration::from_secs(8);
         let mut errors = Vec::new();
 
+        if wayland_display() {
+            let xs = x.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let ys = y.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let command = format!("scroll {xs} {ys} {vertical} {horizontal}");
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
+
         let mut xdotool_args: Vec<String> = Vec::new();
         if let (Some(x), Some(y)) = (x, y) {
             xdotool_args.push("mousemove".into());
@@ -2350,6 +2798,14 @@ impl ComputerUseBackend for X11CommandBackend {
     fn cursor_position(&self) -> Result<(i32, i32), String> {
         let timeout = Duration::from_secs(5);
         let mut errors = Vec::new();
+        if wayland_display() {
+            if let Some(out) = record(uinput_call("cursor"), &mut errors) {
+                if let Some(pos) = parse_two_i32(&out) {
+                    return Ok(to_model_point(pos.0, pos.1));
+                }
+                errors.push("uinput: could not parse cursor location".into());
+            }
+        }
         if let Some(out) = record(
             try_xdotool(
                 &["getmouselocation".into(), "--shell".into()],
@@ -2393,6 +2849,17 @@ impl ComputerUseBackend for X11CommandBackend {
             }
             errors.push("XTest(python3): could not parse display geometry".into());
         }
+        if let Some(out) = record(uinput_call("screen"), &mut errors) {
+            if let Some((w, h)) = parse_two_i32(&out) {
+                if w > 0 && h > 0 {
+                    return Ok((w as u32, h as u32));
+                }
+            }
+            errors.push("uinput: could not parse display geometry".into());
+        }
+        if let Some((w, h)) = record(kscreen_geometry(), &mut errors) {
+            return Ok((w, h));
+        }
         Err(input_failure("screen_size", &errors))
     }
 
@@ -2413,7 +2880,7 @@ impl ComputerUseBackend for X11CommandBackend {
                 "xclip" => vec!["-selection".into(), "clipboard".into(), "-i".into()],
                 _ => vec!["--clipboard".into(), "--input".into()],
             };
-            match run_command(tool, &args, Some(text.as_bytes()), timeout) {
+            match run_command_quiet(tool, &args, Some(text.as_bytes()), timeout) {
                 Ok(output) if output.success => return Ok(()),
                 Ok(output) => errors.push(cmd_failure(tool, &output)),
                 Err(error) => errors.push(error),
@@ -2492,6 +2959,16 @@ impl ComputerUseBackend for X11CommandBackend {
     fn list_windows(&self) -> Result<Vec<String>, String> {
         let timeout = Duration::from_secs(5);
         let mut errors = Vec::new();
+        if wayland_display() {
+            if let Some(payload) =
+                record(try_kwin_helper("list", None, Duration::from_secs(8)), &mut errors)
+            {
+                match parse_kwin_window_list(&payload) {
+                    Ok(windows) => return Ok(windows),
+                    Err(error) => errors.push(error),
+                }
+            }
+        }
         if which_cached("wmctrl") {
             let args = vec!["-l".to_string()];
             match run_command("wmctrl", &args, None, timeout) {
@@ -2558,6 +3035,23 @@ impl ComputerUseBackend for X11CommandBackend {
         }
         let timeout = Duration::from_secs(5);
         let mut errors = Vec::new();
+        if wayland_display() {
+            if let Some(payload) =
+                record(try_kwin_helper("focus", Some(title), Duration::from_secs(8)), &mut errors)
+            {
+                match serde_json::from_str::<Value>(&payload) {
+                    Ok(value)
+                        if value.get("kind").and_then(Value::as_str) == Some("focus") =>
+                    {
+                        if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                            return Ok(());
+                        }
+                        errors.push(format!("KWin: no window matched '{title}'"));
+                    }
+                    _ => errors.push("KWin focus helper returned unexpected payload".into()),
+                }
+            }
+        }
         if which_cached("wmctrl") {
             let args = vec!["-a".to_string(), title.to_string()];
             match run_command("wmctrl", &args, None, timeout) {

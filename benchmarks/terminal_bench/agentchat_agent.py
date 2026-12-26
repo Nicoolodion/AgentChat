@@ -152,7 +152,7 @@ class AgentChatAgent(BaseInstalledAgent):
                 "AgentChatAgent requires --model (for example: openai/gpt-5)"
             )
         base_url = (
-            self._execution_base_url()
+            self._base_url
             or connection.execution_base_url
             or connection.inference_base_url
         )
