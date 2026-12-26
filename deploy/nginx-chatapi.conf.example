@@ -10,6 +10,26 @@
 # API prefix and health endpoint are exposed; the cookie-authed web UI keeps
 # its usual host with its existing protection.
 #
+# Nginx Proxy Manager (NPM) mapping:
+#   Proxy Host -> chatapi.nicoolodion.com
+#     Scheme http, Forward Hostname/IP 192.168.0.36, Forward Port 3000
+#     Access List: None (NO basic auth — bearer tokens must pass through)
+#     WebSockets Support: ON; SSL: Let's Encrypt + Force SSL
+#   Advanced tab (location directives):
+#     proxy_buffering off;
+#     proxy_request_buffering off;
+#     proxy_cache off;
+#     proxy_read_timeout 3600s;
+#     proxy_send_timeout 3600s;
+#     client_max_body_size 2048m;
+#     gzip off;
+#   The main chat.nicoolodion.com proxy host also forwards to the SAME
+#   192.168.0.36:3000 (one app process serves both hosts). Keep your normal
+#   access control on the main host; only chatapi must stay unauthenticated at
+#   the proxy layer. With NPM's default single "/" location the whole app is
+#   reachable on chatapi; native routes are still bearer-protected. Use the raw
+#   nginx block below if you want chatapi to return 404 outside /api/native/v1.
+#
 # SSE notes: every streaming route sets X-Accel-Buffering: no and sends
 # heartbeats every 15 s, but the proxy still needs buffering disabled and long
 # read timeouts (events inbox reconnects every 15 min; cloud runs can take 30+
