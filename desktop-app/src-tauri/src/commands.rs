@@ -499,7 +499,7 @@ fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn localÜerfect_file_action(
+pub fn local_file_action(
     state: State<'_, AppState>,
     chat_id: String,
     path: String,

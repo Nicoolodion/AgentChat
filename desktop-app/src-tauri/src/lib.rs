@@ -8,14 +8,16 @@ use tauri::{Manager, Emitter};
 
 use api::{
     auth_login, auth_logout, auth_refresh, bootstrap_get, cloud_api, cloud_attachment_download,
-    cloud_attachment_upload, cloud_download_file, cloud_sse_cancel, cloud_sse_get, cloud_sse_post,
+    cloud_attachment_read, cloud_attachment_upload, cloud_download_file, cloud_sse_cancel,
+    cloud_sse_get, cloud_sse_post,
 };
 use commands::{
     app_info, auth_status, checkpoint_list, checkpoint_restore, cloud_attachment_upload_workspace,
     local_attach_bytes, local_attach_files, local_chat_create, local_chat_delete, local_chat_get,
     local_chat_link_cloud, local_chat_update, local_chats_list, local_cloud_tasks_list,
-    local_handoff_list, local_workspace_files, log_client, mcp_test, native_events_cursor_get,
-    native_events_cursor_set, settings_get, settings_update,
+    local_file_action, local_handoff_list, local_subagent_list, local_workspace_file_read,
+    local_workspace_files, log_client, mcp_test, native_events_cursor_get, native_events_cursor_set,
+    settings_get, settings_update,
 };
 use handoff::{local_handoff_pull, local_handoff_push};
 use runtime::{local_approve, local_cancel, local_chat_send, local_task_wake};
