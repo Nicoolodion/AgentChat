@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::computer::{execute_computer_action, ComputerUseBackend};
 use crate::permissions::{
-    ApprovalDecision, EffectivePolicy, PermissionOutcome, ToolCategory, ToolRequest,
+    ApprovalDecision, EffectivePolicy, PermissionMode, PermissionOutcome, ToolCategory, ToolRequest,
 };
 use crate::protocol::{TranscriptSegment, TranscriptToolCall, TranscriptUsage};
 use crate::tools::{
@@ -18,6 +18,75 @@ use crate::tools::{
 
 const MAX_HISTORY_IMAGES: usize = 6;
 const MAX_HISTORY_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_LOADED_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn load_workspace_image(
+    workspace: &crate::tools::Workspace,
+    rel: &str,
+) -> Result<(String, String, usize), String> {
+    let mime = image_mime_for_path(rel)
+        .ok_or_else(|| format!("{rel}: unsupported image type (use png, jpeg, webp or gif)"))?;
+    let full = workspace.resolve_existing(rel)?;
+    if !full.is_file() {
+        return Err(format!("{rel}: not a file"));
+    }
+    let meta = std::fs::metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
+    if meta.len() > MAX_LOADED_IMAGE_BYTES {
+        return Err(format!(
+            "{rel}: image is too large ({} bytes > {} bytes)",
+            meta.len(),
+            MAX_LOADED_IMAGE_BYTES
+        ));
+    }
+    let bytes = std::fs::read(&full).map_err(|e| format!("{rel}: {e}"))?;
+    if bytes.len() as u64 > MAX_LOADED_IMAGE_BYTES {
+        return Err(format!("{rel}: image is too large"));
+    }
+    let bytes_len = bytes.len();
+    let data_url = format!(
+        "data:{};base64,{}",
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    Ok((mime.to_string(), data_url, bytes_len))
+}
+
+fn image_paths_from_args(args: &Value) -> Vec<String> {
+    if let Some(items) = args.get("paths").and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for item in items {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(s) = args.get("path").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+    }
+    Vec::new()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineToolCall {
@@ -113,7 +182,16 @@ pub trait EngineHost: Send + Sync {
     fn request_approval(&self, tool_call_id: &str, request: &ToolRequest) -> ApprovalDecision;
     fn execute_cloud(&self, tool: &str, args: &Value) -> Result<Value, String>;
     fn computer_use(&self, args: &Value) -> ToolResult;
-    fn spawn_subagent(&self, prompt: &str) -> Result<String, String>;
+    fn spawn_subagent(&self, tool_call_id: &str, prompt: &str) -> Result<String, String>;
+    /// Workspace-relative paths of images the user/model explicitly loaded into
+    /// the main conversation context for this chat.
+    fn loaded_images(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Persist the loaded-image list for this chat.
+    fn save_loaded_images(&self, _paths: &[String]) -> Result<(), String> {
+        Ok(())
+    }
     /// Extra tool specs offered to the model beyond local tools (e.g. cloud_*
     /// and mcp__* tools). Each spec is OpenAI function-tool JSON.
     fn extra_tools(&self) -> Vec<Value> {
@@ -362,14 +440,23 @@ pub fn fallback_approval_summary(tool_name: &str, args: &Value) -> String {
         "file_delete" => "Delete a file or folder in the workspace.".into(),
         "file_list" => "List files in the workspace.".into(),
         "file_search" => "Search workspace files.".into(),
-        "computer_use" => match args.get("action").and_then(|v| v.as_str()).unwrap_or("") {
-            "screenshot" => "Take a screenshot of the screen.".into(),
-            "click" => "Click the mouse on the screen.".into(),
-            "move" => "Move the mouse pointer.".into(),
-            "type" => "Type text on the screen.".into(),
-            "key" => "Send a key press.".into(),
-            "scroll" => "Scroll the screen.".into(),
-            _ => "Use computer control.".into(),
+        "computer_use" => {
+            if args.get("actions").is_some() {
+                return "Run a batch of computer actions.".into();
+            }
+            match args.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+                "screenshot" => "Take a screenshot of the screen.".into(),
+                "click" | "double_click" | "right_click" => "Click the mouse on the screen.".into(),
+                "move" | "move_relative" => "Move the mouse pointer.".into(),
+                "drag" => "Drag the mouse on the screen.".into(),
+                "type" => "Type text on the screen.".into(),
+                "key" | "key_down" | "key_up" => "Send a key press.".into(),
+                "scroll" => "Scroll the screen.".into(),
+                "wait" => "Wait for the screen to settle.".into(),
+                "clipboard_set" | "clipboard_get" | "paste" => "Use the clipboard.".into(),
+                "launch" => "Open an application on the desktop.".into(),
+                _ => "Use computer control.".into(),
+            }
         },
         "spawn_subagent" => "Run a focused subagent.".into(),
         _ if tool_name.starts_with("cloud_") => format!("Run the cloud tool {tool_name}."),
@@ -582,10 +669,17 @@ pub fn run_turn(
     });
 
     let mut messages: Vec<Value> = Vec::new();
-    let system_prompt = input
+    let mut system_prompt = input
         .system_prompt
         .clone()
         .unwrap_or_else(default_local_system_prompt);
+    if input.system_prompt.is_none()
+        && policy.effective_mode() == PermissionMode::FullAccess
+    {
+        system_prompt.push_str(
+            "\n\nFull access is enabled for this chat: approvals are automatic, including shell and computer control. Still be careful with destructive, shell, computer-control and external actions; perform only what the user asked for, prefer reversible steps, and never surprise the user with side effects.",
+        );
+    }
     let system_content = match &input.workspace_manifest {
         Some(manifest) if !manifest.trim().is_empty() => {
             format!("{system_prompt}\n\n{}", manifest.trim())
@@ -603,13 +697,60 @@ pub fn run_turn(
         .iter()
         .map(|a| a.size as usize)
         .sum();
+    let mut loaded_paths = host.loaded_images();
+    let mut loaded_parts: Vec<Value> = Vec::new();
+    let mut loaded_count = 0usize;
+    let mut loaded_bytes = 0usize;
+    let mut visible_loaded: Vec<String> = Vec::new();
+    for path in &loaded_paths {
+        if loaded_count >= MAX_HISTORY_IMAGES {
+            break;
+        }
+        match load_workspace_image(&tools.workspace, path) {
+            Ok((_mime, data_url, bytes_len)) => {
+                if loaded_bytes.saturating_add(bytes_len) > MAX_HISTORY_IMAGE_BYTES {
+                    break;
+                }
+                loaded_bytes += bytes_len;
+                loaded_count += 1;
+                visible_loaded.push(path.clone());
+                loaded_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": data_url}
+                }));
+            }
+            Err(_) => {}
+        }
+    }
+    if visible_loaded.len() != loaded_paths.len() {
+        let cleaned: Vec<String> = loaded_paths
+            .iter()
+            .filter(|p| visible_loaded.contains(p))
+            .cloned()
+            .collect();
+        if cleaned.len() != loaded_paths.len() {
+            let _ = host.save_loaded_images(&cleaned);
+            loaded_paths = cleaned;
+        }
+    }
     let prior = build_prior_messages(
         &input.prior_messages,
         tools,
-        current_images.len(),
-        current_image_bytes,
+        current_images.len() + loaded_count,
+        current_image_bytes + loaded_bytes,
     );
     messages.extend(prior);
+    if !loaded_parts.is_empty() {
+        let mut parts = vec![json!({
+            "type": "text",
+            "text": format!(
+                "[Loaded images in this chat, currently visible to you: {}]",
+                visible_loaded.join(", ")
+            )
+        })];
+        parts.extend(loaded_parts);
+        messages.push(json!({"role": "user", "content": parts}));
+    }
 
     let current_content = if current_images.is_empty() {
         json!(input.user_message)
@@ -628,7 +769,7 @@ pub fn run_turn(
     let mut tool_defs = local_tool_definitions();
     tool_defs.extend(host.extra_tools());
     let max_iterations = if input.max_iterations == 0 {
-        12
+        250
     } else {
         input.max_iterations
     };
@@ -671,6 +812,9 @@ pub fn run_turn(
         }};
     }
 
+    let mut wrap_up_warned = false;
+    let mut urgent_warned = false;
+    let soft_budget_enabled = max_iterations >= 30;
     for iteration in 0..max_iterations {
         if host.should_abort() {
             fail_turn!("Run cancelled by user.".to_string(), true);
@@ -680,6 +824,27 @@ pub fn run_turn(
                 status: "thinking".into(),
                 step: None,
             });
+        }
+        if soft_budget_enabled {
+            let remaining = max_iterations.saturating_sub(iteration);
+            if !wrap_up_warned && remaining <= 30 {
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[System notice: This run has {remaining} model turns left out of {max_iterations}. Start converging now: stop exploring, keep tool usage minimal, and move toward giving the user your final answer soon.]"
+                    )
+                }));
+                wrap_up_warned = true;
+            }
+            if !urgent_warned && remaining <= 8 {
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[System notice: Only {remaining} model turns remain. Do not start new work. Finish up now and give the user your final answer, summarizing what is completed and anything left unfinished.]"
+                    )
+                }));
+                urgent_warned = true;
+            }
         }
         let request = ModelRequest {
             chat_id: input.chat_id.clone(),
@@ -885,7 +1050,16 @@ pub fn run_turn(
                 }
                 PermissionOutcome::NeedsApproval { reason } => {
                     let detail = approval_detail(&call.name, &args);
-                    let summary = summarize_preamble(&assistant_content)
+                    let summary = args
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            let clamped: String = s.chars().take(240).collect();
+                            if s.chars().count() > 240 { format!("{clamped}…") } else { clamped }
+                        })
+                        .or_else(|| summarize_preamble(&assistant_content))
                         .unwrap_or_else(|| fallback_approval_summary(&call.name, &args));
                     host.emit(EngineEvent::ApprovalRequest {
                         tool_call_id: call.id.clone(),
@@ -930,14 +1104,113 @@ pub fn run_turn(
                 policy.grant_computer_use();
             }
 
-            let mut result: ToolResult = if call.name == "computer_use" {
+            let mut followup_image: Option<Value> = None;
+            let mut result: ToolResult = if call.name == "image_load" || call.name == "image_analyze" {
+                let requested = image_paths_from_args(&args);
+                if requested.is_empty() {
+                    ToolResult::err(
+                        format!("{} requires 'paths' (array) or 'path'", call.name),
+                        None,
+                    )
+                } else {
+                    let mut loaded_now: Vec<String> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    let mut parts: Vec<Value> = Vec::new();
+                    for path in &requested {
+                        match load_workspace_image(&tools.workspace, path) {
+                            Ok((mime, data_url, _bytes)) => {
+                                if loaded_paths.iter().any(|p| p == path) {
+                                    loaded_paths.retain(|p| p != path);
+                                }
+                                loaded_paths.push(path.clone());
+                                if loaded_paths.len() > MAX_HISTORY_IMAGES {
+                                    let drop = loaded_paths.len() - MAX_HISTORY_IMAGES;
+                                    loaded_paths.drain(0..drop);
+                                }
+                                loaded_now.push(path.clone());
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {"url": data_url}
+                                }));
+                                let _ = mime;
+                            }
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                    if loaded_now.is_empty() {
+                        ToolResult::err(
+                            format!("{} failed: {}", call.name, errors.join("; ")),
+                            None,
+                        )
+                    } else {
+                        if let Err(e) = host.save_loaded_images(&loaded_paths) {
+                            errors.push(format!("could not persist loaded images: {e}"));
+                        }
+                        if !parts.is_empty() {
+                            let mut msg_parts = vec![json!({
+                                "type": "text",
+                                "text": format!(
+                                    "[image_load] Loaded image(s) now visible to you: {}. Loaded set: {}",
+                                    loaded_now.join(", "),
+                                    loaded_paths.join(", ")
+                                )
+                            })];
+                            msg_parts.extend(parts);
+                            followup_image = Some(json!({"role": "user", "content": msg_parts}));
+                        }
+                        let mut out = json!({
+                            "loaded": loaded_now.clone(),
+                            "total_loaded": loaded_paths.clone(),
+                        });
+                        if !errors.is_empty() {
+                            out["warnings"] = json!(errors);
+                        }
+                        ToolResult::ok(out.to_string())
+                    }
+                }
+            } else if call.name == "image_unload" {
+                let requested = image_paths_from_args(&args);
+                let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                if all {
+                    let removed = loaded_paths.clone();
+                    loaded_paths.clear();
+                    let _ = host.save_loaded_images(&loaded_paths);
+                    let out = json!({"unloaded": removed, "total_loaded": loaded_paths.clone()});
+                    if !removed.is_empty() {
+                        followup_image = Some(json!({
+                            "role": "user",
+                            "content": format!("[image_unload] Removed from your context: {}", removed.join(", "))
+                        }));
+                    }
+                    ToolResult::ok(out.to_string())
+                } else if requested.is_empty() {
+                    ToolResult::err("image_unload requires 'paths', 'path', or all=true", None)
+                } else {
+                    let mut removed: Vec<String> = Vec::new();
+                    for path in &requested {
+                        if loaded_paths.iter().any(|p| p == path) {
+                            loaded_paths.retain(|p| p != path);
+                            removed.push(path.clone());
+                        }
+                    }
+                    let _ = host.save_loaded_images(&loaded_paths);
+                    let out = json!({"unloaded": removed, "total_loaded": loaded_paths.clone()});
+                    if !removed.is_empty() {
+                        followup_image = Some(json!({
+                            "role": "user",
+                            "content": format!("[image_unload] Removed from your context: {}", removed.join(", "))
+                        }));
+                    }
+                    ToolResult::ok(out.to_string())
+                }
+            } else if call.name == "computer_use" {
                 match computer {
                     Some(backend) => execute_computer_action(backend, &args),
                     None => ToolResult::err("computer use backend is not available", None),
                 }
             } else if call.name == "spawn_subagent" {
                 let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                match host.spawn_subagent(prompt) {
+                match host.spawn_subagent(&call.id, prompt) {
                     Ok(out) => ToolResult::ok(out),
                     Err(e) => ToolResult::err(e, None),
                 }
@@ -956,7 +1229,6 @@ pub fn run_turn(
                 tools.execute_with_abort(&call.name, &args, &abort_check)
             };
 
-            let mut followup_image: Option<Value> = None;
             if call.name == "computer_use" && result.ok {
                 if let Ok(value) = serde_json::from_str::<Value>(&result.output) {
                     if let Some(b64) = value.get("imageBase64").and_then(|v| v.as_str()) {
@@ -1014,6 +1286,9 @@ pub fn run_turn(
                         }
                         if let Some(err) = &save_error {
                             compact["saveError"] = json!(err);
+                        }
+                        if let Some(results) = value.get("results") {
+                            compact["results"] = results.clone();
                         }
                         result.output = compact.to_string();
                         if let Some(path) = saved_path {
@@ -1079,9 +1354,6 @@ pub fn run_turn(
                 duration_ms: Some(duration_ms),
                 ..Default::default()
             });
-            if !result.ok && transcript_tool_calls.len() > 200 {
-                break;
-            }
             if host.should_abort() {
                 fail_turn!("Run cancelled by user.".to_string(), true);
             }
@@ -1092,18 +1364,133 @@ pub fn run_turn(
             fail_turn!("Run cancelled by user.".to_string(), true);
         }
 
-        if transcript_tool_calls.len() > 200 {
-            fail_turn!(
-                "Tool call limit reached for this turn.".to_string(),
-                false
-            );
-        }
     }
 
-    fail_turn!(
-        format!("Stopped after {max_iterations} model iterations without a final answer."),
-        false
+    // Step budget exhausted: do not hard-fail and discard the work. Give the
+    // model one final tools-disabled turn so it can deliver a useful answer.
+    if host.should_abort() {
+        fail_turn!("Run cancelled by user.".to_string(), true);
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": format!(
+            "[System notice: The step budget for this run ({max_iterations} model turns) is reached. Do not call any tools. Write your final answer to the user now: summarize what you completed, what files you produced, and anything left unfinished.]"
+        )
+    }));
+    host.emit(EngineEvent::Status {
+        status: "thinking".into(),
+        step: None,
+    });
+    let final_request = ModelRequest {
+        chat_id: input.chat_id.clone(),
+        model: input.model.clone(),
+        messages: messages.clone(),
+        tools: Vec::new(),
+        reasoning_effort: input.reasoning_effort.clone(),
+    };
+    let mut iter_content = String::new();
+    let mut iter_reasoning = String::new();
+    let stream_result = {
+        let mut on_delta = |delta: ModelDelta| match delta {
+            ModelDelta::Content(text) => {
+                if !text.is_empty() {
+                    iter_content.push_str(&text);
+                    all_content.push_str(&text);
+                    current_content_seg.push_str(&text);
+                    host.emit(EngineEvent::Content { text });
+                }
+            }
+            ModelDelta::Reasoning(text) => {
+                if !text.is_empty() {
+                    iter_reasoning.push_str(&text);
+                    all_reasoning.push_str(&text);
+                    current_reasoning_seg.push_str(&text);
+                    host.emit(EngineEvent::Reasoning { text });
+                }
+            }
+            ModelDelta::ToolCallDelta { .. } => {}
+        };
+        gateway.stream(&final_request, &mut on_delta)
+    };
+    let response = match stream_result {
+        Ok(r) => r,
+        Err(e) => {
+            let cancelled = host.should_abort() || e.to_ascii_lowercase().contains("cancelled");
+            fail_turn!(e, cancelled);
+        }
+    };
+    if host.should_abort() {
+        fail_turn!("Run cancelled by user.".to_string(), true);
+    }
+    if !response.content.is_empty() {
+        if let Some(suffix) = missing_suffix(&iter_content, &response.content) {
+            all_content.push_str(suffix);
+            current_content_seg.push_str(suffix);
+            host.emit(EngineEvent::Content {
+                text: suffix.to_string(),
+            });
+        }
+    }
+    if let Some(reasoning) = &response.reasoning {
+        if !reasoning.is_empty() {
+            if let Some(suffix) = missing_suffix(&iter_reasoning, reasoning) {
+                all_reasoning.push_str(suffix);
+                current_reasoning_seg.push_str(suffix);
+                host.emit(EngineEvent::Reasoning {
+                    text: suffix.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(u) = response.usage.clone() {
+        merge_usage(&mut usage, &u);
+    }
+    if response.finish_reason.is_some() {
+        finish_reason = response.finish_reason.clone();
+    }
+    append_segment(
+        &mut content_segments,
+        &mut current_content_seg,
+        total_tool_calls,
     );
+    append_segment(
+        &mut reasoning_segments,
+        &mut current_reasoning_seg,
+        total_tool_calls,
+    );
+    if all_content.trim().is_empty() {
+        let note = "Step budget reached before a final answer was produced. The work so far is in the tool calls above.";
+        all_content.push_str(note);
+        current_content_seg.push_str(note);
+        host.emit(EngineEvent::Content {
+            text: note.to_string(),
+        });
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    host.emit(EngineEvent::Done {
+        content: all_content.clone(),
+        reasoning: if all_reasoning.is_empty() {
+            None
+        } else {
+            Some(all_reasoning.clone())
+        },
+        tool_calls: total_tool_calls,
+        duration_ms,
+    });
+    Ok(TurnOutcome {
+        content: all_content,
+        reasoning: if all_reasoning.is_empty() {
+            None
+        } else {
+            Some(all_reasoning)
+        },
+        content_segments,
+        reasoning_segments,
+        tool_calls: transcript_tool_calls,
+        usage,
+        finish_reason,
+        duration_ms,
+    })
 }
 
 fn merge_usage(total: &mut Option<TranscriptUsage>, next: &TranscriptUsage) {
@@ -1143,8 +1530,15 @@ pub fn default_local_system_prompt() -> String {
 current working directory; treat it as a logical workspace root labeled `workspace`. Always use \
 relative POSIX paths such as upload/, output/ and temp/ in tools and in your answers, and never \
 print or rely on absolute host filesystem paths. Put user-provided files in upload/, scratch \
-work in temp/, and final deliverables in output/. Ask before destructive, shell, computer-control \
-or external actions when the permission mode requires approval. Keep outputs concise."
+work in temp/, and final deliverables in output/. You can load workspace images directly into \
+your own context with image_load (or image_analyze, an alias that loads images for the main model) and remove them with image_unload; in mixed mode \
+cloud_image_analyze is also available for a separate fresh-eye analysis (stage local files with \
+cloud_stage_files first; cloud_* tools only see the cloud staging workspace). For every tool call, \
+include the optional `summary` argument: one short present-tense sentence (max ~100 chars) \
+describing what the action does for the user; it is shown in the timeline and approval prompt. \
+When referring to workspace files, use workspace-relative markdown links/images, e.g. \
+[report.pdf](output/report.pdf) or ![caption](output/photo.jpg). Write naturally and avoid overusing em dashes; prefer commas, parentheses or plain hyphens. \
+Keep outputs concise."
         .to_string()
 }
 

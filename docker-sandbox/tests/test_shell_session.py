@@ -94,3 +94,23 @@ def test_load_state_corrupt_returns_none(tmp_path):
     path = tmp_path / "s.json"
     path.write_text("{not json", encoding="utf-8")
     assert shell_session.load_state(str(path), 60) is None
+
+
+def test_compute_env_delta_drops_isolation_owned_keys():
+    base = {"HOME": "/session/home", "TMPDIR": "/session/tmp", "PATH": "/usr/bin"}
+    captured = {
+        "HOME": "/root",
+        "TMPDIR": "/tmp",
+        "TMP": "/tmp",
+        "TEMP": "/tmp",
+        "DOTNET_CLI_HOME": "/root",
+        "NUGET_PACKAGES": "/tmp/nuget",
+        "NUGET_HTTP_CACHE_PATH": "/tmp/nuget-http",
+        "NUGET_SCRATCH": "/tmp/nuget-scratch",
+        "XDG_CACHE_HOME": "/tmp/cache",
+        "XDG_CONFIG_HOME": "/tmp/config",
+        "XDG_DATA_HOME": "/tmp/data",
+        "PATH": "/usr/bin",
+        "CUSTOM": "1",
+    }
+    assert shell_session.compute_env_delta(base, captured) == {"CUSTOM": "1"}

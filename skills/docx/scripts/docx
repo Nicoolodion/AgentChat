@@ -10,6 +10,29 @@
 
 set -e
 
+# Keep dotnet/MSBuild isolated and non-resident, and pre-seed NuGet's first-run
+# migration completion marker so `dotnet` never takes the "NuGet-Migrations"
+# named mutex (which fails when a stale/foreign mutex entry exists).
+export DOTNET_CLI_TELEMETRY_OPTOUT="${DOTNET_CLI_TELEMETRY_OPTOUT:-1}"
+export DOTNET_NOLOGO="${DOTNET_NOLOGO:-1}"
+export DOTNET_SKIP_FIRST_TIME_EXPERIENCE="${DOTNET_SKIP_FIRST_TIME_EXPERIENCE:-1}"
+export MSBUILDDISABLENODEREUSE="${MSBUILDDISABLENODEREUSE:-1}"
+export DOTNET_CLI_USE_MSBUILD_SERVER="${DOTNET_CLI_USE_MSBUILD_SERVER:-0}"
+if [ -n "${XDG_DATA_HOME:-}" ]; then
+    NUGET_MIGRATIONS_DIR="$XDG_DATA_HOME/NuGet/Migrations"
+elif [ -n "${HOME:-}" ]; then
+    NUGET_MIGRATIONS_DIR="$HOME/.local/share/NuGet/Migrations"
+fi
+if [ -n "${NUGET_MIGRATIONS_DIR:-}" ]; then
+    mkdir -p "$NUGET_MIGRATIONS_DIR" 2>/dev/null || true
+    if [ -L "$NUGET_MIGRATIONS_DIR/1" ]; then
+        rm -f -- "$NUGET_MIGRATIONS_DIR/1" 2>/dev/null || true
+    fi
+    if [ ! -e "$NUGET_MIGRATIONS_DIR/1" ]; then
+        : > "$NUGET_MIGRATIONS_DIR/1" 2>/dev/null || true
+    fi
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_DIR="$(dirname "$SCRIPT_DIR")"
 
@@ -317,7 +340,7 @@ cmd_build() {
 
     echo "▶ Compiling..."
     local build_output
-    if ! build_output=$("$DOTNET" build "$WORK_DIR/Docx.csproj" --verbosity quiet 2>&1); then
+    if ! build_output=$("$DOTNET" build "$WORK_DIR/Docx.csproj" --verbosity quiet -p:UseSharedCompilation=false -nodeReuse:false 2>&1); then
         echo "❌ Compile failed"
         echo ""
         local found_cs_error=false

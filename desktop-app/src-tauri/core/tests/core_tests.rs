@@ -379,7 +379,16 @@ fn workspace_tools_confine_paths_and_manipulate_files() {
     assert!(res.ok);
     assert_eq!(res.output.trim(), "workspace");
     assert!(!res.output.contains(&root.canonicalize().unwrap().to_string_lossy().to_string()));
-    assert_eq!(local_tool_definitions().len(), 9);
+    assert_eq!(local_tool_definitions().len(), 12);
+    assert!(local_tool_definitions()
+        .iter()
+        .any(|d| d["function"]["name"] == "image_load"));
+    assert!(local_tool_definitions()
+        .iter()
+        .any(|d| d["function"]["name"] == "image_analyze"));
+    assert!(local_tool_definitions()
+        .iter()
+        .any(|d| d["function"]["name"] == "image_unload"));
     assert!(local_tool_definitions()
         .iter()
         .any(|d| d["function"]["name"] == "file_read"));
@@ -429,7 +438,7 @@ fn engine_runs_tool_loop_respects_permissions_and_emits_events() {
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::ok("computer")
         }
-        fn spawn_subagent(&self, prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, prompt: &str) -> Result<String, String> {
             Ok(format!("subagent:{prompt}"))
         }
     }
@@ -978,7 +987,7 @@ fn engine_tool_call_message_content_is_string_and_unicode_output_is_safely_trunc
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::ok("computer")
         }
-        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
             Ok("subagent".into())
         }
         fn should_abort(&self) -> bool {
@@ -1123,7 +1132,7 @@ fn engine_gateway_error_emits_error_without_done() {
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::err("unused", None)
         }
-        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
             Err("unused".into())
         }
     }
@@ -1483,7 +1492,7 @@ fn engine_returns_partial_streamed_outcome_on_gateway_error() {
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::err("unused", None)
         }
-        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
             Err("unused".into())
         }
     }
@@ -1569,7 +1578,7 @@ fn engine_builds_multimodal_messages_and_prunes_old_history_images() {
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::err("unused", None)
         }
-        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
             Err("unused".into())
         }
     }
@@ -1698,7 +1707,7 @@ fn engine_saves_computer_screenshot_and_sends_followup_user_image() {
         fn computer_use(&self, _args: &Value) -> ToolResult {
             ToolResult::err("unused", None)
         }
-        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
             Err("unused".into())
         }
     }
@@ -1791,4 +1800,116 @@ fn engine_saves_computer_screenshot_and_sends_followup_user_image() {
         .unwrap();
     assert!(!tool_output.contains("imageBase64"));
     assert!(tool_output.contains("temp/computer-screenshot-call_shot.png"));
+}
+
+#[test]
+fn engine_soft_budget_warns_then_finishes_without_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LoopGateway {
+        calls: AtomicUsize,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelGateway for LoopGateway {
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, String> {
+            self.requests.lock().unwrap().push(request.clone());
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < 30 {
+                Ok(ModelResponse {
+                    content: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![EngineToolCall {
+                        id: format!("call_{n}"),
+                        name: "file_list".into(),
+                        arguments: json!({"path": "."}).to_string(),
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                })
+            } else {
+                Ok(ModelResponse {
+                    content: "final wrap-up answer".into(),
+                    reasoning: None,
+                    tool_calls: vec![],
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                })
+            }
+        }
+    }
+    struct Host {
+        events: Mutex<Vec<EngineEvent>>,
+    }
+    impl EngineHost for Host {
+        fn emit(&self, event: EngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn request_approval(&self, _id: &str, _request: &ToolRequest) -> ApprovalDecision {
+            ApprovalDecision::AllowOnce
+        }
+        fn execute_cloud(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn computer_use(&self, _args: &Value) -> ToolResult {
+            ToolResult::err("unused", None)
+        }
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+
+    let root = temp_dir("engine-soft-budget");
+    let tools = LocalToolExecutor::new(Workspace::new(&root).unwrap());
+    let host = Host {
+        events: Mutex::new(Vec::new()),
+    };
+    let gateway = LoopGateway {
+        calls: AtomicUsize::new(0),
+        requests: Mutex::new(Vec::new()),
+    };
+    let mut policy = EffectivePolicy::new(PermissionMode::FullAccess, PolicyCeiling::default());
+    let outcome = run_turn(
+        &TurnInput {
+            chat_id: "c-soft".into(),
+            model: "test/model".into(),
+            user_message: "do work".into(),
+            prior_messages: vec![],
+            reasoning_effort: None,
+            max_iterations: 30,
+            system_prompt: Some("sys".into()),
+            workspace_manifest: None,
+            attachments: vec![],
+        },
+        &host,
+        &gateway,
+        &tools,
+        &mut policy,
+        None,
+    )
+    .unwrap();
+    assert!(outcome.content.contains("final wrap-up answer"));
+    let requests = gateway.requests.lock().unwrap();
+    assert_eq!(requests.len(), 31);
+    let first_has_notice = requests[0].messages.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .map(|s| s.contains("model turns left"))
+            .unwrap_or(false)
+    });
+    assert!(first_has_notice, "soft budget notice should be injected");
+    assert!(!requests[0].tools.is_empty());
+    assert!(requests[30].tools.is_empty(), "final turn must disable tools");
+    let final_has_notice = requests[30].messages.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .map(|s| s.contains("step budget"))
+            .unwrap_or(false)
+    });
+    assert!(final_has_notice);
+    assert!(host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Done { .. })));
 }

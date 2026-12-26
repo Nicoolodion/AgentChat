@@ -207,6 +207,15 @@ impl EffectivePolicy {
         if self.session_allowed.contains(&request.tool_name) {
             return PermissionOutcome::Allowed;
         }
+        // Computer use is a session-level takeover: once the user approves the
+        // first computer_use call (or enables computer-use consent), every
+        // later action in this run/session is allowed without prompting again.
+        if request.category == ToolCategory::ComputerUse
+            && self.computer_use_granted
+            && mode != PermissionMode::Plan
+        {
+            return PermissionOutcome::Allowed;
+        }
 
         match mode {
             PermissionMode::Plan => {

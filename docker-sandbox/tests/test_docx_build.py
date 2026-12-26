@@ -96,3 +96,70 @@ def test_docx_build_cleans_work_dir_on_failure(client, monkeypatch):
     )
     assert res.status_code == 500
     assert created and not created[0].exists()
+
+
+def test_docx_build_retries_once_after_nuget_migrations_failure(client, tmp_path, monkeypatch):
+    stale_mutex = tmp_path / SID / ".tmp" / ".dotnet" / "shm" / "NuGet-Migrations"
+    stale_mutex.parent.mkdir(parents=True, exist_ok=True)
+    stale_mutex.write_text("stale", encoding="utf-8")
+
+    calls = []
+    resets = []
+    original_reset = sandbox_server.reset_session_dotnet_state
+
+    def spy_reset(session_id):
+        resets.append(session_id)
+        original_reset(session_id)
+
+    monkeypatch.setattr(sandbox_server, "reset_session_dotnet_state", spy_reset)
+
+    def fake_run_as_alloc(session_id, cmd, env, cwd, timeout, **kwargs):
+        calls.append({"env": env, "kwargs": kwargs, "work_dir": Path(env["DOCX_WORK_DIR"])})
+        if len(calls) == 1:
+            return {
+                "stdout": "",
+                "stderr": (
+                    "System.IO.IOException: The system cannot open the device "
+                    "or file specified. : 'NuGet-Migrations'"
+                ),
+                "exit_code": 1,
+                "timed_out": False,
+                "error": None,
+            }
+        output = Path(cmd[-1])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"PK\x03\x04fake-docx")
+        return {
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "error": None,
+        }
+
+    monkeypatch.setattr(sandbox_server, "_run_as_alloc", fake_run_as_alloc)
+    res = client.post(
+        "/docx/build",
+        json={
+            "session_id": SID,
+            "output_path": "output/retry.docx",
+            "program_cs": "// build",
+        },
+        headers=AUTH,
+    )
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["success"] is True
+    assert len(calls) == 2
+    assert resets == [SID]
+    assert calls[0]["kwargs"].get("kill_group_on_exit") is True
+    assert calls[1]["kwargs"].get("kill_group_on_exit") is True
+    assert not stale_mutex.exists()
+    marker = tmp_path / SID / ".home" / ".local" / "share" / "NuGet" / "Migrations" / "1"
+    assert marker.is_file()
+    home = tmp_path / SID / ".home"
+    tmp = tmp_path / SID / ".tmp"
+    assert calls[1]["env"]["HOME"] == str(home)
+    assert calls[1]["env"]["TMPDIR"] == str(tmp)
+    for call in calls:
+        assert call["env"]["MSBUILDDISABLENODEREUSE"] == "1"
+        assert call["env"]["DOTNET_CLI_USE_MSBUILD_SERVER"] == "0"

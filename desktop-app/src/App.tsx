@@ -11,6 +11,8 @@ import {
 import { CopyButton } from "./components/CopyButton";
 import { Dropdown, type DropdownOption } from "./components/Dropdown";
 import { Markdown } from "./components/Markdown";
+import { PreviewProvider, usePreview, type PreviewTarget } from "./components/PreviewContext";
+import { PreviewModal } from "./components/PreviewModal";
 import {
   events,
   ipc,
@@ -27,6 +29,7 @@ import {
   type LocalChat,
   type LocalChatDetail,
   type LocalMessage,
+  type LocalSubagentRun,
   type LocalToolCall,
   type McpServerConfig,
   type MessageAttachment,
@@ -65,7 +68,7 @@ type OptimisticMessage = {
   id: string;
   chatId: string;
   content: string;
-  attachments: Array<{ fileName: string; size?: number; mimeType?: string }>;
+  attachments: Array<{ fileName: string; size?: number; mimeType?: string; path?: string }>;
   createdAt: string;
   error?: string;
 };
@@ -510,7 +513,11 @@ function resolveApprovalDetails(approval: PendingApproval, parts: MessagePart[])
       part.kind === "tool" && part.call.toolCallId === approval.toolCallId,
   );
   const args = approval.arguments ?? toolPart?.call.arguments;
-  const summary = approval.summary?.trim() || approval.description?.trim() || "";
+  const argSummary =
+    args && typeof args.summary === "string" && args.summary.trim().length > 0
+      ? args.summary.trim()
+      : "";
+  const summary = argSummary || approval.summary?.trim() || approval.description?.trim() || "";
   const commandArg = args
     ? typeof args.command === "string"
       ? args.command
@@ -528,7 +535,7 @@ function resolveApprovalDetails(approval: PendingApproval, parts: MessagePart[])
   const detail = approval.detail?.trim() ?? "";
   const command = commandArg;
   const path = pathArg;
-  const actionText = command || detail || path || (args ? JSON.stringify(args, null, 2) : "");
+  const actionText = detail || command || path || (args ? JSON.stringify(args, null, 2) : "");
   return { summary, command, path, detail, actionText, args };
 }
 
@@ -570,6 +577,12 @@ export default function App() {
   const [restoring, setRestoring] = useState(false);
   const [loading, setLoading] = useState(true);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [subagentRunsByChat, setSubagentRunsByChat] = useState<Record<string, LocalSubagentRun[]>>({});
+  const [subagentModalChatId, setSubagentModalChatId] = useState<string | null>(null);
+  const [subagentSelectedId, setSubagentSelectedId] = useState<string | null>(null);
+  const [confirmDeleteChatId, setConfirmDeleteChatId] = useState<string | null>(null);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
 
   const activeChatIdRef = useRef<string | null>(null);
   const activeChatRef = useRef<LocalChat | null>(null);
@@ -591,6 +604,9 @@ export default function App() {
   const tasksOpenRef = useRef(false);
   const signOutRef = useRef<() => void>(() => undefined);
   const toastSeq = useRef(1);
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const previewCacheRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     try {
@@ -613,6 +629,131 @@ export default function App() {
   );
   activeChatRef.current = activeChat;
   const liveRun = activeChatId ? liveRuns[activeChatId] : undefined;
+
+  const openPreview = useCallback((target: PreviewTarget) => {
+    const normalized = target.path
+      .replace(/^workspace[\\/]/i, "")
+      .replace(/^\.\//, "");
+    setPreviewTarget({
+      ...target,
+      path: normalized,
+      chatId: target.chatId ?? activeChatIdRef.current,
+    });
+  }, []);
+
+  const resolveLocalFileUrl = useCallback(async (rawPath: string) => {
+    const chatId = activeChatIdRef.current;
+    if (!chatId) return null;
+    const path = rawPath.replace(/^workspace[\\/]/i, "").replace(/^\.\//, "");
+    const key = `${chatId}:${path}`;
+    const cached = previewCacheRef.current.get(key);
+    if (cached) return cached;
+    try {
+      const res = await ipc.localWorkspaceFileRead(chatId, path);
+      const url = `data:${res.mimeType};base64,${res.base64}`;
+      previewCacheRef.current.set(key, url);
+      if (previewCacheRef.current.size > 60) {
+        const first = previewCacheRef.current.keys().next().value;
+        if (first) previewCacheRef.current.delete(first);
+      }
+      return url;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const previewContextValue = useMemo(
+    () => ({ openPreview, resolveLocalFileUrl }),
+    [openPreview, resolveLocalFileUrl],
+  );
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = transcriptRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleTranscriptScroll = useCallback(() => {
+    const el = transcriptRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollBtn(!nearBottom);
+  }, []);
+
+  const scrollSignal = useMemo(() => {
+    const partsSignal = (run: LiveRun | undefined) =>
+      run
+        ? run.parts
+            .map((part) =>
+              part.kind === "tool"
+                ? `t:${part.call.toolCallId}:${part.call.status}:${part.call.output?.length ?? 0}`
+                : `${part.kind}:${part.text.length}`,
+            )
+            .join("|")
+        : "";
+    const lastLocal = detail?.messages?.[detail.messages.length - 1];
+    const lastCloud = cloudMessages[cloudMessages.length - 1];
+    return [
+      activeChatId ?? "",
+      detail?.messages?.length ?? 0,
+      lastLocal ? `${String(lastLocal.content ?? "").length}:${lastLocal.toolCalls?.length ?? 0}` : "",
+      cloudMessages.length,
+      lastCloud ? String(lastCloud.content ?? "").length : "",
+      partsSignal(liveRun),
+      optimisticByChat[activeChatId ?? ""]?.content.length ?? 0,
+      checkpoints.length,
+    ].join(";");
+  }, [
+    activeChatId,
+    detail,
+    cloudMessages,
+    liveRun,
+    optimisticByChat,
+    checkpoints.length,
+  ]);
+
+  useEffect(() => {
+    if (!activeChatId) return;
+    stickToBottomRef.current = true;
+    setShowScrollBtn(false);
+    const raf = requestAnimationFrame(() => scrollToBottom(false));
+    return () => cancelAnimationFrame(raf);
+  }, [activeChatId, scrollToBottom]);
+
+  useEffect(() => {
+    if (!activeChatId) return;
+    if (!stickToBottomRef.current) return;
+    const raf = requestAnimationFrame(() => scrollToBottom(false));
+    return () => cancelAnimationFrame(raf);
+  }, [scrollSignal, activeChatId, scrollToBottom]);
+
+  const refreshSubagents = useCallback(async (chatId: string) => {
+    try {
+      const runs = await ipc.localSubagentList(chatId);
+      if (activeChatIdRef.current === chatId) {
+        setSubagentRunsByChat((prev) => ({ ...prev, [chatId]: runs.filter(Boolean) }));
+      }
+    } catch {
+      /* best effort */
+    }
+  }, []);
+
+  const openSubagentModal = useCallback(
+    (chatId: string, parentToolCallId?: string) => {
+      setSubagentModalChatId(chatId);
+      const runs = subagentRunsByChat[chatId] ?? [];
+      const found = parentToolCallId
+        ? runs.find((r) => r.parentToolCallId === parentToolCallId)
+        : runs[runs.length - 1];
+      setSubagentSelectedId(found?.id ?? null);
+    },
+    [subagentRunsByChat],
+  );
 
   const toast = useCallback((text: string, tone: Toast["tone"] = "ok") => {
     const id = toastSeq.current++;
@@ -794,9 +935,10 @@ export default function App() {
         setCloudMessagesChatId(null);
       }
       await refreshWorkspaceFiles(chatId);
+      await refreshSubagents(chatId);
       return d;
     },
-    [clearOptimisticIfPersisted, loadCloudDetail, refreshWorkspaceFiles],
+    [clearOptimisticIfPersisted, loadCloudDetail, refreshSubagents, refreshWorkspaceFiles],
   );
 
   const openChat = useCallback(
@@ -807,6 +949,10 @@ export default function App() {
       setInput("");
       setAttachments([]);
       setRestoreTarget(null);
+      setPreviewTarget(null);
+      setSubagentModalChatId(null);
+      setSubagentSelectedId(null);
+      previewCacheRef.current.clear();
       try {
         await loadDetail(chatId);
       } catch (err) {
@@ -1201,26 +1347,35 @@ export default function App() {
     [toast],
   );
 
-  const deleteActiveChat = useCallback(async () => {
-    const chatId = activeChatIdRef.current;
-    if (!chatId) return;
-    try {
-      await ipc.localChatDelete(chatId);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
-      return;
-    }
-    const list = await loadChats();
-    if (list.length > 0) await openChat(list[0]!.id);
-    else {
-      setActiveChatId(null);
-      activeChatIdRef.current = null;
-      setDetail(null);
-      setCheckpoints([]);
-      setCloudMessages([]);
-      setCloudMessagesChatId(null);
-    }
-  }, [loadChats, openChat, toast]);
+  const deleteChatById = useCallback(
+    async (chatId: string) => {
+      setConfirmDeleteChatId(null);
+      if (liveRunsRef.current[chatId]) {
+        toast("A run is active for this chat. Stop it before deleting.", "error");
+        return;
+      }
+      try {
+        await ipc.localChatDelete(chatId);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        return;
+      }
+      const list = await loadChats();
+      if (activeChatIdRef.current === chatId) {
+        if (list.length > 0) await openChat(list[0]!.id);
+        else {
+          setActiveChatId(null);
+          activeChatIdRef.current = null;
+          setDetail(null);
+          setCheckpoints([]);
+          setCloudMessages([]);
+          setCloudMessagesChatId(null);
+          setSubagentRunsByChat({});
+        }
+      }
+    },
+    [loadChats, openChat, toast],
+  );
 
   const attachFiles = useCallback(async () => {
     const chat = activeChatRef.current;
@@ -1364,6 +1519,7 @@ export default function App() {
         fileName: a.fileName,
         size: a.size,
         mimeType: a.mimeType,
+        path: a.path,
       })),
       createdAt: new Date().toISOString(),
     };
@@ -1936,13 +2092,58 @@ export default function App() {
     const setup = async () => {
       unlisteners.push(
         await events.onAgentEvent((payload) => {
-          const { chatId, event } = payload;
+          const { chatId, event, subagentId, parentToolCallId } = payload;
           if (payload.checkpoint) {
             const checkpointId = String(payload.checkpoint);
             setLiveCheckpoints((prev) => ({
               ...prev,
               [chatId]: { id: checkpointId, createdAt: new Date().toISOString() },
             }));
+          }
+          if (subagentId) {
+            setSubagentRunsByChat((prev) => {
+              const list = prev[chatId] ?? [];
+              const existing = list.find((r) => r.id === subagentId);
+              const parentTool = liveRunsRef.current[chatId]?.parts.find(
+                (part) => part.kind === "tool" && part.call.toolCallId === parentToolCallId,
+              );
+              const prompt =
+                existing?.prompt ??
+                (parentTool && parentTool.kind === "tool"
+                  ? String(parentTool.call.arguments?.prompt ?? "")
+                  : "");
+              const base: LocalSubagentRun =
+                existing ??
+                ({
+                  id: subagentId,
+                  chatId,
+                  parentToolCallId: parentToolCallId ?? "",
+                  prompt,
+                  status: "running",
+                  events: [],
+                  result: null,
+                  error: null,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                } satisfies LocalSubagentRun);
+              let status = base.status;
+              if (event.type === "done") status = "completed";
+              else if (event.type === "error") status = "error";
+              else if (event.type === "status") status = event.status;
+              const updated: LocalSubagentRun = {
+                ...base,
+                status,
+                events: [...base.events, event],
+                updatedAt: new Date().toISOString(),
+              };
+              return {
+                ...prev,
+                [chatId]: existing
+                  ? list.map((r) => (r.id === subagentId ? updated : r))
+                  : [...list, updated],
+              };
+            });
+            if (event.type !== "approval_request") return;
           }
           setLiveRuns((prev) => {
             const existing =
@@ -1957,6 +2158,10 @@ export default function App() {
             const next = applyEngineEvent(existing, event);
             return next === existing ? prev : { ...prev, [chatId]: next };
           });
+          if (event.type === "tool_done") {
+            void refreshWorkspaceFiles(chatId);
+            if (event.toolName === "spawn_subagent") void refreshSubagents(chatId);
+          }
         }),
       );
       unlisteners.push(
@@ -1989,6 +2194,8 @@ export default function App() {
             };
           });
           void loadChats();
+          void refreshWorkspaceFiles(chatId);
+          void refreshSubagents(chatId);
           const pending = pendingSendRef.current[chatId];
           void (async () => {
             let persistedMessages: Array<LocalMessage | CloudMessage> | null = null;
@@ -2200,6 +2407,7 @@ export default function App() {
   })();
 
   return (
+    <PreviewProvider value={previewContextValue}>
     <div className="app-shell">
       <aside className="sidebar">
         <div className="sidebar-head">
@@ -2226,23 +2434,55 @@ export default function App() {
               No local chats yet. Create one to get started.
             </p>
           )}
-          {chats.map((chat) => (
-            <button
-              key={chat.id}
-              className={`chat-item ${chat.id === activeChatId ? "active" : ""}`}
-              onClick={() => void openChat(chat.id)}
-            >
-              <div className="chat-item-title">
-                <span>{chat.title}</span>
-                {chat.ownerState === "on_cloud" && <span className="badge accent">cloud</span>}
+          {chats.map((chat) => {
+            const confirming = confirmDeleteChatId === chat.id;
+            const activeRun = Boolean(liveRuns[chat.id]);
+            return (
+              <div
+                key={chat.id}
+                className={`chat-item ${chat.id === activeChatId ? "active" : ""}`}
+              >
+                <button
+                  className="chat-item-main"
+                  onClick={() => void openChat(chat.id)}
+                >
+                  <div className="chat-item-title">
+                    <span>{chat.title}</span>
+                    {chat.ownerState === "on_cloud" && <span className="badge accent">cloud</span>}
+                  </div>
+                  <div className="chat-item-meta">
+                    <span className="badge">{chat.mode}</span>
+                    <span>{chat.permissionMode.replace("_", " ")}</span>
+                    <span>{shortDate(chat.updatedAt)}</span>
+                  </div>
+                </button>
+                <button
+                  className={`chat-item-delete ${confirming ? "confirm" : ""}`}
+                  title={
+                    activeRun
+                      ? "A run is active for this chat"
+                      : confirming
+                        ? "Click again to permanently delete this chat"
+                        : "Delete chat"
+                  }
+                  disabled={activeRun}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (confirming) {
+                      void deleteChatById(chat.id);
+                    } else {
+                      setConfirmDeleteChatId(chat.id);
+                      window.setTimeout(() => {
+                        setConfirmDeleteChatId((current) => (current === chat.id ? null : current));
+                      }, 3500);
+                    }
+                  }}
+                >
+                  {confirming ? "Delete?" : "🗑"}
+                </button>
               </div>
-              <div className="chat-item-meta">
-                <span className="badge">{chat.mode}</span>
-                <span>{chat.permissionMode.replace("_", " ")}</span>
-                <span>{shortDate(chat.updatedAt)}</span>
-              </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
         <div className="sidebar-foot">
           <div className="row" style={{ justifyContent: "space-between" }}>
@@ -2360,14 +2600,15 @@ export default function App() {
               >
                 Inspector
               </button>
-              <button
-                className="btn danger small"
-                disabled={busy || handoffBusy}
-                onClick={() => void deleteActiveChat()}
-                title="Delete local chat"
-              >
-                Delete
-              </button>
+              {activeChatId && (subagentRunsByChat[activeChatId]?.length ?? 0) > 0 && (
+                <button
+                  className="btn"
+                  onClick={() => openSubagentModal(activeChatId)}
+                  title="Open the subagent conversations for this chat"
+                >
+                  Subagents ({subagentRunsByChat[activeChatId]?.length ?? 0})
+                </button>
+              )}
             </header>
 
             {readOnly && (
@@ -2388,7 +2629,12 @@ export default function App() {
 
             <div className={`split ${inspectorOpen ? "" : "no-inspector"}`.trim()}>
               <div className="main" style={{ minHeight: 0 }}>
-                <div className="transcript">
+                <div className="transcript-wrap">
+                <div
+                  className="transcript"
+                  ref={transcriptRef}
+                  onScroll={handleTranscriptScroll}
+                >
                   {messages.length === 0 && !liveRun && !activeOptimistic && (
                     <div className="empty">
                       <h2 style={{ margin: 0 }}>Start a conversation</h2>
@@ -2413,6 +2659,9 @@ export default function App() {
                         message={m}
                         isNewest={index === messages.length - 1}
                         showReasoning={settings.showReasoning}
+                        onOpenSubagent={(toolCallId) =>
+                          activeChatId && openSubagentModal(activeChatId, toolCallId)
+                        }
                       />
                     </Fragment>
                   ))}
@@ -2445,7 +2694,29 @@ export default function App() {
                     />
                   )}
                   {activeOptimistic && <OptimisticMessageView message={activeOptimistic} />}
-                  {liveRun && <LiveRunView run={liveRun} showReasoning={settings.showReasoning} />}
+                  {liveRun && (
+                    <LiveRunView
+                      run={liveRun}
+                      showReasoning={settings.showReasoning}
+                      onOpenSubagent={(toolCallId) =>
+                        activeChatId && openSubagentModal(activeChatId, toolCallId)
+                      }
+                    />
+                  )}
+                </div>
+                {showScrollBtn && (
+                  <button
+                    className="scroll-bottom-btn"
+                    title="Scroll to bottom"
+                    onClick={() => {
+                      stickToBottomRef.current = true;
+                      setShowScrollBtn(false);
+                      scrollToBottom(true);
+                    }}
+                  >
+                    ↓
+                  </button>
+                )}
                 </div>
 
                 <div className="composer">
@@ -2454,17 +2725,28 @@ export default function App() {
                       {attachments.map((a) => (
                         <span
                           key={a.id}
-                          className="attach-chip"
+                          className={`attach-chip ${a.path ? "clickable" : ""}`}
                           title={a.path ?? a.absPath ?? a.fileName}
+                          onClick={() => {
+                            if (a.path) {
+                              openPreview({
+                                path: a.path,
+                                name: a.fileName,
+                                mimeType: a.mimeType,
+                                size: a.size,
+                              });
+                            }
+                          }}
                         >
                           {a.mimeType?.startsWith("image/") && <span className="badge">image</span>}
                           {a.fileName}
                           {a.size ? ` · ${prettyBytes(a.size)}` : ""}
                           <button
                             className="btn small ghost"
-                            onClick={() =>
-                              setAttachments((prev) => prev.filter((x) => x.id !== a.id))
-                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAttachments((prev) => prev.filter((x) => x.id !== a.id));
+                            }}
                             title="Remove"
                           >
                             ×
@@ -2557,14 +2839,54 @@ export default function App() {
                         {inspectorFiles.map((f) => (
                           <div
                             key={f.path}
-                            className="row"
+                            className="row workspace-file-row"
                             style={{ justifyContent: "space-between" }}
                           >
-                            <span className="mono" style={{ fontSize: 11 }}>
-                              {f.path}
-                            </span>
-                            <span className="muted mono" style={{ fontSize: 10 }}>
-                              {prettyBytes(f.size)}
+                            <button
+                              className="workspace-file-name"
+                              title={`Preview ${f.path}`}
+                              onClick={() =>
+                                openPreview({
+                                  path: f.path,
+                                  name: f.path.split("/").pop() ?? f.path,
+                                  size: f.size,
+                                })
+                              }
+                            >
+                              <span className="mono" style={{ fontSize: 11 }}>
+                                {f.path}
+                              </span>
+                            </button>
+                            <span className="row" style={{ gap: 4 }}>
+                              <span className="muted mono" style={{ fontSize: 10 }}>
+                                {prettyBytes(f.size)}
+                              </span>
+                              {activeChatId && (
+                                <>
+                                  <button
+                                    className="btn small ghost"
+                                    title="Open with default app"
+                                    onClick={() =>
+                                      void ipc
+                                        .localFileAction(activeChatId, f.path, "open")
+                                        .catch((err) => toast(String(err), "error"))
+                                    }
+                                  >
+                                    Open
+                                  </button>
+                                  <button
+                                    className="btn small ghost"
+                                    title="Show in file manager"
+                                    onClick={() =>
+                                      void ipc
+                                        .localFileAction(activeChatId, f.path, "reveal")
+                                        .catch((err) => toast(String(err), "error"))
+                                    }
+                                  >
+                                    Folder
+                                  </button>
+                                </>
+                              )}
                             </span>
                           </div>
                         ))}
@@ -2610,31 +2932,50 @@ export default function App() {
       </main>
 
       {/* Approval dialog */}
-      {liveRun?.pendingApproval && liveApproval && (
-        <div className="overlay" role="dialog" aria-modal="true">
-          <div className="dialog">
-            <h2>Approve tool call?</h2>
-            <p className="muted" style={{ margin: 0 }}>
-              The agent wants to run <span className="mono">{liveRun.pendingApproval.toolName}</span>.
-            </p>
-            {liveApproval.summary && <p className="approval-summary">{liveApproval.summary}</p>}
-            {liveApproval.actionText && (
-              <pre className="code approval-action">{liveApproval.actionText}</pre>
-            )}
-            <div className="dialog-actions">
-              <button className="btn danger" onClick={() => void handleApproval("deny")}>
-                Deny
-              </button>
-              <button className="btn" onClick={() => void handleApproval("allow_once")}>
-                Allow once
-              </button>
-              <button className="btn primary" onClick={() => void handleApproval("allow_session")}>
-                Allow for session
-              </button>
+      {liveRun?.pendingApproval && liveApproval && (() => {
+        const isComputerUse = liveRun.pendingApproval.toolName === "computer_use";
+        return (
+          <div className="overlay" role="dialog" aria-modal="true">
+            <div className="dialog">
+              <h2>{isComputerUse ? "Let the agent control your computer?" : "Approve tool call?"}</h2>
+              <p className="muted" style={{ margin: 0 }}>
+                The agent wants to run{" "}
+                <span className="mono">{liveRun.pendingApproval.toolName}</span>.
+              </p>
+              {isComputerUse && (
+                <p className="muted" style={{ margin: 0 }}>
+                  One approval takes over mouse, keyboard and screen for all upcoming computer_use
+                  actions in this session. You can stop the run at any time.
+                </p>
+              )}
+              {liveApproval.summary && <p className="approval-summary">{liveApproval.summary}</p>}
+              {liveApproval.actionText && (
+                <pre className="code approval-action">{liveApproval.actionText}</pre>
+              )}
+              {liveApproval.detail &&
+                liveApproval.detail.trim() &&
+                liveApproval.detail.trim() !== liveApproval.actionText.trim() && (
+                  <pre className="code" style={{ margin: 0, maxHeight: 120 }}>
+                    {liveApproval.detail}
+                  </pre>
+                )}
+              <div className="dialog-actions">
+                <button className="btn danger" onClick={() => void handleApproval("deny")}>
+                  Deny
+                </button>
+                {!isComputerUse && (
+                  <button className="btn" onClick={() => void handleApproval("allow_once")}>
+                    Allow once
+                  </button>
+                )}
+                <button className="btn primary" onClick={() => void handleApproval("allow_session")}>
+                  {isComputerUse ? "Allow computer control" : "Allow for session"}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {restoreTarget && (
         <div
@@ -2731,6 +3072,23 @@ export default function App() {
         />
       )}
 
+      {previewTarget && (
+        <PreviewModal
+          target={previewTarget}
+          chatId={activeChatId}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
+      {subagentModalChatId && (
+        <SubagentModal
+          runs={subagentRunsByChat[subagentModalChatId] ?? []}
+          selectedId={subagentSelectedId}
+          onSelect={(id) => setSubagentSelectedId(id)}
+          showReasoning={settings.showReasoning}
+          onClose={() => setSubagentModalChatId(null)}
+        />
+      )}
+
       <div className="toast-stack">
         {toasts.map((t) => (
           <div
@@ -2750,6 +3108,7 @@ export default function App() {
         ))}
       </div>
     </div>
+    </PreviewProvider>
   );
 }
 
@@ -2771,15 +3130,25 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
-function ReasoningBlock({ text, defaultOpen }: { text: string; defaultOpen: boolean }) {
-  const [open, setOpen] = useState(defaultOpen);
+function ReasoningBlock({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const preview = text.replace(/\s+/g, " ").trim();
   return (
     <details
       className="reasoning"
       open={open}
       onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
     >
-      <summary>Reasoning</summary>
+      <summary>
+        <span>Reasoning</span>
+        {preview && (
+          <span className="reasoning-preview">
+            {preview.slice(0, 90)}
+            {preview.length > 90 ? "…" : ""}
+          </span>
+        )}
+        <span className="muted mono reasoning-chars">{text.length} chars</span>
+      </summary>
       <div className="reasoning-body">{text}</div>
     </details>
   );
@@ -2789,45 +3158,191 @@ function PartsView({
   parts,
   showReasoning,
   streaming,
+  onOpenSubagent,
 }: {
   parts: MessagePart[];
   showReasoning: boolean;
   streaming?: boolean;
+  onOpenSubagent?: (toolCallId: string) => void;
 }) {
   return (
     <div className="parts">
       {parts.map((part, index) => {
         if (part.kind === "reasoning") {
           if (!showReasoning || !part.text.trim()) return null;
-          return (
-            <ReasoningBlock
-              key={`reasoning-${index}`}
-              text={part.text}
-              defaultOpen={Boolean(streaming)}
-            />
-          );
+          return <ReasoningBlock key={`reasoning-${index}`} text={part.text} />;
         }
         if (part.kind === "content") {
           if (!part.text) return null;
           return <Markdown key={`content-${index}`} text={part.text} className="msg-body" />;
         }
-        return <ToolCallView key={`tool-${part.call.toolCallId}-${index}`} call={part.call} />;
+        return (
+          <ToolCallView
+            key={`tool-${part.call.toolCallId}-${index}`}
+            call={part.call}
+            onOpenSubagent={onOpenSubagent}
+          />
+        );
       })}
     </div>
   );
 }
 
-function ToolCallView({ call }: { call: LocalToolCall }) {
+function toolCallLabel(call: LocalToolCall): string {
+  const args = call.arguments ?? {};
+  const summary = args.summary;
+  if (typeof summary === "string" && summary.trim().length > 0) {
+    return summary.trim().slice(0, 140);
+  }
+  const keys: Record<string, string> = {
+    file_read: "path",
+    file_write: "path",
+    file_edit: "path",
+    file_list: "path",
+    file_search: "query",
+    file_delete: "path",
+    shell: "command",
+    image_load: "paths",
+    image_unload: "paths",
+    computer_use: "action",
+    spawn_subagent: "prompt",
+    cloud_download_file: "path",
+    cloud_stage_files: "paths",
+    cloud_delete_file: "path",
+    cloud_list_files: "path",
+    cloud_create_task: "prompt",
+    cloud_image_analyze: "paths",
+    cloud_web_search: "query",
+    cloud_web_fetch: "url",
+    cloud_shell: "command",
+  };
+  const key = keys[call.toolName];
+  if (key) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 120);
+    if (Array.isArray(value) && value.length) return value.map(String).join(", ").slice(0, 120);
+  }
+  for (const value of Object.values(args)) {
+    if (value === args.summary) continue;
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 120);
+  }
+  return "";
+}
+
+function isPreviewablePath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^(data|blob):/i.test(trimmed)) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return false;
+  if (trimmed.startsWith("//") || trimmed.includes("\n")) return false;
+  return trimmed.endsWith("/") === false;
+}
+
+function collectPreviewPaths(call: LocalToolCall): string[] {
+  const out: string[] = [];
+  const add = (value: unknown) => {
+    if (Array.isArray(value)) {
+      for (const item of value) add(item);
+      return;
+    }
+    if (isPreviewablePath(value) && !out.includes(value)) out.push(value);
+  };
+  const args = call.arguments ?? {};
+  for (const key of ["path", "file", "output_path", "input_path", "template_path", "html_path"]) {
+    add(args[key]);
+  }
+  add(args.paths);
+  const output = call.output ?? "";
+  if (output.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(output) as Record<string, unknown>;
+      add(parsed.path);
+      add(parsed.dest);
+      add(parsed.loaded);
+      add(parsed.paths);
+      if (Array.isArray(parsed.downloaded)) {
+        for (const item of parsed.downloaded) {
+          if (item && typeof item === "object") {
+            add((item as Record<string, unknown>).dest);
+            add((item as Record<string, unknown>).path);
+          }
+        }
+      }
+    } catch {
+      /* not JSON */
+    }
+  }
+  return out.slice(0, 8);
+}
+
+function ToolCallView({
+  call,
+  onOpenSubagent,
+}: {
+  call: LocalToolCall;
+  onOpenSubagent?: (toolCallId: string) => void;
+}) {
+  const preview = usePreview();
   const tone = call.status === "success" ? "ok" : call.status === "error" ? "danger" : "agent";
+  const [showFull, setShowFull] = useState(false);
+  const label = toolCallLabel(call);
+  const previewPaths = collectPreviewPaths(call);
+  const output = call.output ?? "";
+  const isSubagent = call.toolName === "spawn_subagent";
   return (
     <details className="tool-call">
       <summary className="tool-call-head" style={{ cursor: "pointer" }}>
         <span className={`badge ${tone}`}>{call.status}</span>
         <span>{call.toolName}</span>
+        {label && (
+          <span className="tool-label" title={label}>
+            {label}
+          </span>
+        )}
         {call.durationMs !== undefined && <span className="muted">{call.durationMs} ms</span>}
+        {isSubagent && onOpenSubagent && call.toolCallId && (
+          <button
+            className="btn small"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenSubagent(call.toolCallId);
+            }}
+          >
+            View subagent
+          </button>
+        )}
       </summary>
+      {previewPaths.length > 0 && preview && (
+        <div className="tool-preview-row">
+          {previewPaths.map((path) => (
+            <button
+              key={path}
+              className="btn small ghost"
+              title={`Preview ${path}`}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                preview.openPreview({ path, name: path.split("/").pop() ?? path });
+              }}
+            >
+              Preview {path.split("/").pop() ?? path}
+            </button>
+          ))}
+        </div>
+      )}
       {call.arguments !== undefined && <pre>{JSON.stringify(call.arguments, null, 2)}</pre>}
-      {call.output && <pre>{call.output.slice(0, 4000)}</pre>}
+      {output && (
+        <div>
+          <pre>{showFull ? output : output.slice(0, 4000)}</pre>
+          {output.length > 4000 && (
+            <button className="btn small ghost" onClick={() => setShowFull((x) => !x)}>
+              {showFull ? "Show less" : "Show full output"}
+            </button>
+          )}
+        </div>
+      )}
       {call.error && <pre style={{ color: "var(--danger)" }}>{call.error}</pre>}
     </details>
   );
@@ -2861,20 +3376,49 @@ function localAttachmentsFromToolPayload(toolPayload: string | null | undefined)
 }
 
 function MessageAttachmentChips({ attachments }: { attachments: MessageAttachment[] }) {
+  const preview = usePreview();
   return (
     <div className="msg-attachments">
-      {attachments.map((attachment, index) => (
-        <span
-          key={`${attachment.id ?? attachment.path ?? attachment.fileName ?? index}-${index}`}
-          className="attach-chip"
-          title={attachment.path ?? attachment.fileName ?? attachment.name}
-        >
-          {attachmentLabel(attachment)}
-          {typeof attachment.size === "number" && attachment.size > 0
+      {attachments.map((attachment, index) => {
+        const label = attachmentLabel(attachment);
+        const meta =
+          typeof attachment.size === "number" && attachment.size > 0
             ? ` · ${prettyBytes(attachment.size)}`
-            : ""}
-        </span>
-      ))}
+            : "";
+        if (preview && (attachment.path || attachment.id)) {
+          return (
+            <button
+              key={`${attachment.id ?? attachment.path ?? label}-${index}`}
+              type="button"
+              className="attach-chip clickable"
+              title={attachment.path ? `Preview ${attachment.path}` : `Preview ${label}`}
+              onClick={() =>
+                preview.openPreview({
+                  path: attachment.path ?? attachment.fileName ?? label,
+                  name: label,
+                  mimeType: attachment.mimeType,
+                  size: attachment.size,
+                  cloudAttachmentId: attachment.path ? undefined : attachment.id,
+                })
+              }
+            >
+              {attachment.mimeType?.startsWith("image/") && <span className="badge">image</span>}
+              {label}
+              {meta}
+            </button>
+          );
+        }
+        return (
+          <span
+            key={`${attachment.id ?? attachment.path ?? label}-${index}`}
+            className="attach-chip"
+            title={attachment.path ?? label}
+          >
+            {label}
+            {meta}
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -2883,10 +3427,12 @@ function MessageView({
   message,
   isNewest,
   showReasoning,
+  onOpenSubagent,
 }: {
   message: LocalMessage | CloudMessage;
   isNewest: boolean;
   showReasoning: boolean;
+  onOpenSubagent?: (toolCallId: string) => void;
 }) {
   if ((message as LocalMessage).hidden || (message as CloudMessage).hidden) return null;
   const role = message.role;
@@ -2909,7 +3455,12 @@ function MessageView({
           <Markdown text={content} className="msg-body" breaks />
         ) : null
       ) : parts.length > 0 ? (
-        <PartsView parts={parts} showReasoning={showReasoning} streaming={false} />
+        <PartsView
+          parts={parts}
+          showReasoning={showReasoning}
+          streaming={false}
+          onOpenSubagent={onOpenSubagent}
+        />
       ) : content.trim().length > 0 ? (
         <Markdown text={content} className="msg-body" />
       ) : null}
@@ -2918,8 +3469,9 @@ function MessageView({
 }
 
 function OptimisticMessageView({ message }: { message: OptimisticMessage }) {
+  const preview = usePreview();
   return (
-    <div className="msg user optimistic">
+    <div className="msg user">
       <div className="msg-meta">
         <span>You</span>
         <span>{shortDate(message.createdAt)}</span>
@@ -2928,14 +3480,39 @@ function OptimisticMessageView({ message }: { message: OptimisticMessage }) {
       </div>
       {message.attachments.length > 0 && (
         <div className="msg-attachments">
-          {message.attachments.map((attachment, index) => (
-            <span key={`${attachment.fileName}-${index}`} className="attach-chip" title={attachment.fileName}>
-              {attachment.fileName}
-              {typeof attachment.size === "number" && attachment.size > 0
+          {message.attachments.map((attachment, index) => {
+            const meta =
+              typeof attachment.size === "number" && attachment.size > 0
                 ? ` · ${prettyBytes(attachment.size)}`
-                : ""}
-            </span>
-          ))}
+                : "";
+            if (attachment.path && preview) {
+              return (
+                <button
+                  key={`${attachment.fileName}-${index}`}
+                  type="button"
+                  className="attach-chip clickable"
+                  title={`Preview ${attachment.path}`}
+                  onClick={() =>
+                    preview.openPreview({
+                      path: attachment.path!,
+                      name: attachment.fileName,
+                      mimeType: attachment.mimeType,
+                      size: attachment.size,
+                    })
+                  }
+                >
+                  {attachment.fileName}
+                  {meta}
+                </button>
+              );
+            }
+            return (
+              <span key={`${attachment.fileName}-${index}`} className="attach-chip" title={attachment.fileName}>
+                {attachment.fileName}
+                {meta}
+              </span>
+            );
+          })}
         </div>
       )}
       {message.content.trim().length > 0 && (
@@ -2950,7 +3527,15 @@ function OptimisticMessageView({ message }: { message: OptimisticMessage }) {
   );
 }
 
-function LiveRunView({ run, showReasoning }: { run: LiveRun; showReasoning: boolean }) {
+function LiveRunView({
+  run,
+  showReasoning,
+  onOpenSubagent,
+}: {
+  run: LiveRun;
+  showReasoning: boolean;
+  onOpenSubagent?: (toolCallId: string) => void;
+}) {
   const approval = run.pendingApproval
     ? resolveApprovalDetails(run.pendingApproval, run.parts)
     : null;
@@ -2974,7 +3559,12 @@ function LiveRunView({ run, showReasoning }: { run: LiveRun; showReasoning: bool
         {terminal && <CopyButton text={content} className="copy-btn" />}
       </div>
       {run.parts.length > 0 && (
-        <PartsView parts={run.parts} showReasoning={showReasoning} streaming={streaming} />
+        <PartsView
+          parts={run.parts}
+          showReasoning={showReasoning}
+          streaming={streaming}
+          onOpenSubagent={onOpenSubagent}
+        />
       )}
       {!hasContentParts && !run.error && run.parts.length === 0 && (
         <div className="msg-body live-placeholder">…</div>
@@ -2999,6 +3589,157 @@ function LiveRunView({ run, showReasoning }: { run: LiveRun; showReasoning: bool
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function subagentLiveRun(run: LocalSubagentRun): LiveRun {
+  const mappedStatus =
+    run.status === "completed"
+      ? "completed"
+      : run.status === "failed"
+        ? "error"
+        : run.status === "cancelled"
+          ? "stopped"
+          : run.status === "running"
+            ? "thinking"
+            : run.status;
+  let live: LiveRun = {
+    chatId: run.chatId,
+    token: run.id,
+    parts: [],
+    status: mappedStatus,
+    source: "local",
+  };
+  for (const ev of run.events ?? []) {
+    live = applyEngineEvent(live, ev);
+  }
+  if (!live.parts.some((part) => part.kind === "content" && part.text.trim().length > 0) && run.result) {
+    live = { ...live, parts: [...live.parts, { kind: "content", text: run.result }] };
+  }
+  if (run.error) live = { ...live, error: run.error, status: "error" };
+  if (run.status === "completed") live = { ...live, status: "completed" };
+  if (run.status === "failed") live = { ...live, status: "error" };
+  if (run.status === "cancelled") live = { ...live, status: "stopped" };
+  return live;
+}
+
+function SubagentModal({
+  runs,
+  selectedId,
+  onSelect,
+  showReasoning,
+  onClose,
+}: {
+  runs: LocalSubagentRun[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  showReasoning: boolean;
+  onClose: () => void;
+}) {
+  const selected = runs.find((r) => r.id === selectedId) ?? runs[0] ?? null;
+  const live = selected ? subagentLiveRun(selected) : null;
+  const terminal =
+    !live || live.status === "completed" || live.status === "error" || live.status === "stopped";
+  return (
+    <div
+      className="overlay"
+      role="dialog"
+      aria-modal="true"
+      onClick={onClose}
+      style={{ alignItems: "center", justifyContent: "center", zIndex: 55 }}
+    >
+      <div
+        className="dialog subagent-dialog"
+        onClick={(e) => e.stopPropagation()}
+        role="document"
+      >
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>Subagents</h2>
+          <button className="btn ghost small" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        {runs.length === 0 ? (
+          <p className="muted">No subagents have run in this chat yet.</p>
+        ) : (
+          <div className="subagent-layout">
+            <div className="subagent-list">
+              {runs.map((run) => {
+                const snippet = run.prompt.replace(/\s+/g, " ").trim();
+                return (
+                  <button
+                    key={run.id}
+                    className={`subagent-list-item ${selected?.id === run.id ? "active" : ""}`}
+                    onClick={() => onSelect(run.id)}
+                  >
+                    <div className="row" style={{ justifyContent: "space-between", gap: 6 }}>
+                      <span className="mono" style={{ fontSize: 10 }}>
+                        {run.createdAt ? shortDate(run.createdAt) : run.id}
+                      </span>
+                      <span
+                        className={`badge ${
+                          run.status === "completed"
+                            ? "ok"
+                            : run.status === "failed"
+                              ? "danger"
+                              : "agent"
+                        }`}
+                      >
+                        {run.status}
+                      </span>
+                    </div>
+                    <div className="subagent-snippet">
+                      {snippet.slice(0, 110)}
+                      {snippet.length > 110 ? "…" : ""}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="subagent-chat">
+              {selected && live ? (
+                <>
+                  <div className="msg user">
+                    <div className="msg-meta">
+                      <span>Subagent prompt</span>
+                      <span>{shortDate(selected.createdAt)}</span>
+                    </div>
+                    <Markdown text={selected.prompt} className="msg-body" breaks />
+                  </div>
+                  <div
+                    className={`msg assistant ${terminal ? "" : "live"}`}
+                    style={{ marginTop: 10 }}
+                  >
+                    <div className="msg-meta">
+                      <span>Subagent · {selected.id}</span>
+                      <StatusBadge
+                        status={live.status === "thinking" ? "thinking" : live.status}
+                      />
+                    </div>
+                    {live.parts.length > 0 ? (
+                      <PartsView
+                        parts={live.parts}
+                        showReasoning={showReasoning}
+                        streaming={!terminal}
+                      />
+                    ) : (
+                      <div className="msg-body muted">Waiting for the subagent…</div>
+                    )}
+                    {live.error && (
+                      <div className="banner error" style={{ margin: "8px 0 0" }}>
+                        {live.error}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="muted">Select a subagent.</div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

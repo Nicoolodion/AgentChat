@@ -26,12 +26,37 @@ export HOME=/tmp/.root-home
 export TMPDIR=/tmp/.root-tmp
 export TMP="$TMPDIR"
 export TEMP="$TMPDIR"
-install -d -m 0700 "$HOME" "$TMPDIR"
-# Remove a stale root-owned /tmp/.dotnet left by an older entrypoint/probe;
-# never touch entries owned by another uid. Sessions use their own TMPDIR.
-if [ -d /tmp/.dotnet ] && [ ! -L /tmp/.dotnet ] \
-    && [ "$(stat -c '%u' /tmp/.dotnet 2>/dev/null || echo x)" = "0" ]; then
-  rm -rf -- /tmp/.dotnet || true
+# Force root-private dotnet/NuGet/XDG state too (not only HOME/TMPDIR): the
+# entrypoint probes below run as root and must never create shared/foreign
+# entries that dropped session uids later trip over.
+export DOTNET_CLI_HOME="$HOME"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_HOME="$HOME/.local/share"
+export NUGET_PACKAGES="$HOME/nuget/packages"
+export NUGET_HTTP_CACHE_PATH="$HOME/nuget/http-cache"
+export NUGET_SCRATCH="$HOME/nuget/scratch"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+export MSBUILDDISABLENODEREUSE=1
+export DOTNET_CLI_USE_MSBUILD_SERVER=0
+install -d -m 0700 \
+  "$HOME" "$TMPDIR" "$HOME/.cache" "$HOME/.config" "$HOME/.local/share" \
+  "$NUGET_PACKAGES" "$NUGET_HTTP_CACHE_PATH" "$NUGET_SCRATCH" "$HOME/.dotnet" \
+  "$HOME/.local/share/NuGet/Migrations"
+# Pre-seed NuGet's migration completion marker (file "1" under
+# $XDG_DATA_HOME/NuGet/Migrations) so root `dotnet --version` never takes the
+# NuGet-Migrations named mutex.
+install -m 0600 /dev/null "$HOME/.local/share/NuGet/Migrations/1"
+# Robustly remove the legacy shared /tmp/.dotnet (file, directory or symlink,
+# any owner): sessions use their private TMPDIR, never /tmp. Never follow a
+# symlink here.
+if [ -L /tmp/.dotnet ]; then
+  rm -f -- /tmp/.dotnet 2>/dev/null || true
+elif [ -e /tmp/.dotnet ]; then
+  chmod -R u+rwX -- /tmp/.dotnet 2>/dev/null || true
+  rm -rf -- /tmp/.dotnet 2>/dev/null || true
 fi
 
 echo "=========================================="

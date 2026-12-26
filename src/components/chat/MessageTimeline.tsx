@@ -712,6 +712,10 @@ export function buildSteps(
  */
 function toolCallLabel(toolName: string, args?: Record<string, unknown>): string {
   if (!args) return "";
+  const summary = args.summary;
+  if (typeof summary === "string" && summary.trim().length > 0) {
+    return summary.trim().slice(0, 140);
+  }
   // Tools that operate on a single primary target — use that argument.
   const singleArgTools: Record<string, string> = {
     file_read: "path",

@@ -486,24 +486,37 @@ pub struct LocalEngineHost {
     pub model: String,
     pub depth: u32,
     pub computer: Arc<dyn ComputerUseBackend>,
+    pub subagent_id: Option<String>,
+    pub parent_tool_call_id: Option<String>,
+    pub subagent_events: Option<Arc<Mutex<Vec<Value>>>>,
 }
 
 impl LocalEngineHost {
     fn emit_wrapped(&self, event: &EngineEvent) {
-        let _ = self.app.emit(
-            "agent://event",
-            json!({"chatId": self.chat_id, "event": event}),
-        );
+        let mut payload = json!({"chatId": self.chat_id, "event": event});
+        if let Some(id) = &self.subagent_id {
+            payload["subagentId"] = json!(id);
+        }
+        if let Some(parent) = &self.parent_tool_call_id {
+            payload["parentToolCallId"] = json!(parent);
+        }
+        if let Some(buffer) = &self.subagent_events {
+            if let Ok(mut events) = buffer.lock() {
+                if let Ok(value) = serde_json::to_value(event) {
+                    events.push(value);
+                }
+            }
+        }
+        let _ = self.app.emit("agent://event", payload);
     }
 }
 
 impl EngineHost for LocalEngineHost {
     fn emit(&self, event: EngineEvent) {
-        // Child subagent streams are internal: don't interleave their content
-        // into the parent chat's live bubble, but still surface approvals.
-        if self.depth == 0 || matches!(&event, EngineEvent::ApprovalRequest { .. }) {
-            self.emit_wrapped(&event);
-        }
+        // Root events and child-subagent events both reach the renderer; child
+        // events carry subagentId/parentToolCallId metadata so the UI can keep
+        // them out of the parent bubble and show them in the Subagents modal.
+        self.emit_wrapped(&event);
     }
 
     fn request_approval(&self, tool_call_id: &str, _request: &ToolRequest) -> ApprovalDecision {
@@ -630,47 +643,98 @@ impl EngineHost for LocalEngineHost {
                 Ok(json!({"result": json!(uploaded).to_string()}))
             }
             "cloud_download_file" => {
-                let rel = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing path")?;
-                let auth = blocking_current_auth(&self.state)?;
-                let url = format!(
-                    "{}/api/native/v1/cloud/workspaces/{}/files/download?path={}",
-                    trim_base(&auth.base_url),
-                    urlencode_path(&self.chat_id),
-                    urlencode_path(rel)
-                );
-                let res = blocking_stream_client()?
-                    .get(url)
-                    .header(NATIVE_PROTOCOL_HEADER, NATIVE_PROTOCOL_VERSION.to_string())
-                    .bearer_auth(&auth.access_token)
-                    .send()
-                    .map_err(|e| format!("download failed: {e}"))?;
-                if !res.status().is_success() {
-                    return Err(format!("download failed ({})", res.status().as_u16()));
+                let mut paths: Vec<String> = args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() {
+                    if let Some(single) = args.get("path").and_then(|v| v.as_str()) {
+                        let trimmed = single.trim();
+                        if !trimmed.is_empty() {
+                            paths.push(trimmed.to_string());
+                        }
+                    }
                 }
-                let bytes = res.bytes().map_err(|e| e.to_string())?;
+                if paths.is_empty() {
+                    return Err("missing path or paths".into());
+                }
+                let auth = blocking_current_auth(&self.state)?;
                 let workspace = Workspace::new(self.state.workspace_dir(&self.chat_id))?;
-                let dest_rel = args
+                let dest_arg = args
                     .get("dest")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(rel);
-                let dest = workspace.resolve_for_write(dest_rel)?;
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut downloaded = Vec::new();
+                for rel in &paths {
+                    let url = format!(
+                        "{}/api/native/v1/cloud/workspaces/{}/files/download?path={}",
+                        trim_base(&auth.base_url),
+                        urlencode_path(&self.chat_id),
+                        urlencode_path(rel)
+                    );
+                    let res = blocking_stream_client()?
+                        .get(url)
+                        .header(NATIVE_PROTOCOL_HEADER, NATIVE_PROTOCOL_VERSION.to_string())
+                        .bearer_auth(&auth.access_token)
+                        .send()
+                        .map_err(|e| format!("download {rel} failed: {e}"))?;
+                    if !res.status().is_success() {
+                        return Err(format!(
+                            "download {rel} failed ({})",
+                            res.status().as_u16()
+                        ));
+                    }
+                    let bytes = res.bytes().map_err(|e| e.to_string())?;
+                    let dest_rel = match dest_arg {
+                        Some(dest) if paths.len() == 1 => dest.to_string(),
+                        Some(dest) => {
+                            let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
+                            format!("{}/{}", dest.trim_matches('/'), base)
+                        }
+                        None => rel.clone(),
+                    };
+                    let dest = workspace.resolve_for_write(&dest_rel)?;
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let tmp = dest.with_file_name(format!(
+                        ".{}.{}.part",
+                        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+                        uuid::Uuid::new_v4()
+                    ));
+                    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+                    if let Err(e) = std::fs::rename(&tmp, &dest) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.to_string());
+                    }
+                    downloaded.push(json!({
+                        "path": rel,
+                        "dest": dest_rel,
+                        "bytes": bytes.len(),
+                    }));
                 }
-                let tmp = dest.with_file_name(format!(
-                    ".{}.{}.part",
-                    dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-                    uuid::Uuid::new_v4()
-                ));
-                std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-                if let Err(e) = std::fs::rename(&tmp, &dest) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e.to_string());
-                }
-                Ok(json!({"result": format!("downloaded {} bytes to {dest_rel}", bytes.len())}))
+                let summary = if downloaded.len() == 1 {
+                    let d = &downloaded[0];
+                    format!(
+                        "downloaded {} bytes from {} to {}",
+                        d["bytes"].as_u64().unwrap_or(0),
+                        d["path"].as_str().unwrap_or(""),
+                        d["dest"].as_str().unwrap_or("")
+                    )
+                } else {
+                    json!(downloaded).to_string()
+                };
+                Ok(json!({"result": summary, "downloaded": downloaded}))
             }
             "cloud_list_files" => {
                 let auth = blocking_current_auth(&self.state)?;
@@ -803,7 +867,7 @@ impl EngineHost for LocalEngineHost {
         agentchat_core::computer::execute_computer_action(self.computer.as_ref(), args)
     }
 
-    fn spawn_subagent(&self, prompt: &str) -> Result<String, String> {
+    fn spawn_subagent(&self, tool_call_id: &str, prompt: &str) -> Result<String, String> {
         if self.depth >= 2 {
             return Err("Subagent depth limit reached (2).".into());
         }
@@ -819,6 +883,17 @@ impl EngineHost for LocalEngineHost {
         if max == 0 {
             return Err("Subagents are disabled by policy.".into());
         }
+        let subagent_id = format!("sub-{}", uuid::Uuid::new_v4().simple());
+        {
+            let store = self.state.store.lock().unwrap();
+            let _ = store.create_subagent_run(
+                &subagent_id,
+                &self.chat_id,
+                tool_call_id,
+                prompt,
+            );
+        }
+        let events_buffer: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let child_host = LocalEngineHost {
             app: self.app.clone(),
             chat_id: self.chat_id.clone(),
@@ -832,6 +907,9 @@ impl EngineHost for LocalEngineHost {
             model: self.model.clone(),
             depth: self.depth + 1,
             computer: self.computer.clone(),
+            subagent_id: Some(subagent_id.clone()),
+            parent_tool_call_id: Some(tool_call_id.to_string()),
+            subagent_events: Some(events_buffer.clone()),
         };
         let ceiling = self
             .state
@@ -853,7 +931,7 @@ impl EngineHost for LocalEngineHost {
                 user_message: prompt.to_string(),
                 prior_messages: Vec::new(),
                 reasoning_effort: None,
-                max_iterations: 6,
+                max_iterations: 250,
                 system_prompt: None,
                 workspace_manifest: manifest,
                 attachments: Vec::new(),
@@ -863,9 +941,57 @@ impl EngineHost for LocalEngineHost {
             &tools,
             &mut policy,
             Some(self.computer.as_ref()),
-        )
-        .map_err(|failure| failure.message)?;
-        Ok(outcome.content)
+        );
+        let events = events_buffer
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        match outcome {
+            Ok(outcome) => {
+                {
+                    let store = self.state.store.lock().unwrap();
+                    let _ = store.finish_subagent_run(
+                        &subagent_id,
+                        "completed",
+                        &events,
+                        Some(&outcome.content),
+                        None,
+                    );
+                }
+                Ok(outcome.content)
+            }
+            Err(failure) => {
+                {
+                    let store = self.state.store.lock().unwrap();
+                    let _ = store.finish_subagent_run(
+                        &subagent_id,
+                        if failure.cancelled { "cancelled" } else { "failed" },
+                        &events,
+                        None,
+                        Some(&failure.message),
+                    );
+                }
+                Err(failure.message)
+            }
+        }
+    }
+
+    fn loaded_images(&self) -> Vec<String> {
+        let key = format!("loaded_images:{}", self.chat_id);
+        let store = self.state.store.lock().unwrap();
+        store
+            .kv_get(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_loaded_images(&self, paths: &[String]) -> Result<(), String> {
+        let key = format!("loaded_images:{}", self.chat_id);
+        let raw = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string());
+        let store = self.state.store.lock().unwrap();
+        store.kv_set(&key, &raw)
     }
 }
 
@@ -942,20 +1068,29 @@ fn build_extra_tools(
             }
         }
         // Local-side bridge tools for staging files and spawning cloud tasks.
+        let summary = json!({
+            "type": "string",
+            "description": "One short present-tense sentence (max ~100 chars) describing this call for the user; shown in the timeline and approval prompt."
+        });
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "cloud_stage_files",
-                "description": "Upload local workspace files (relative paths) into the cloud staging workspace so cloud_* tools can read them.",
-                "parameters": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}}}, "required": ["paths"]}
+                "description": "Upload local workspace files (relative paths) into the cloud staging workspace so cloud_* tools can read them. Batch all needed paths in one call.",
+                "parameters": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}}, "summary": summary}, "required": ["paths"]}
             }
         }));
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "cloud_download_file",
-                "description": "Download a file from the cloud staging workspace into the local workspace.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "dest": {"type": "string"}}, "required": ["path"]}
+                "description": "Download one or more files from the cloud staging workspace into the local workspace. Batch multiple paths in one call with paths (dest is optional; for multiple files dest is treated as a destination directory).",
+                "parameters": {"type": "object", "properties": {
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "path": {"type": "string", "description": "Single file path (alias for paths)."},
+                    "dest": {"type": "string"},
+                    "summary": summary
+                }}
             }
         }));
         defs.push(json!({
@@ -963,7 +1098,7 @@ fn build_extra_tools(
             "function": {
                 "name": "cloud_list_files",
                 "description": "List files currently in the cloud staging workspace.",
-                "parameters": {"type": "object", "properties": {}}
+                "parameters": {"type": "object", "properties": {"summary": summary}}
             }
         }));
         defs.push(json!({
@@ -971,7 +1106,7 @@ fn build_extra_tools(
             "function": {
                 "name": "cloud_delete_file",
                 "description": "Delete a file from the cloud staging workspace.",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "summary": summary}, "required": ["path"]}
             }
         }));
         if allow_cloud_tasks {
@@ -980,7 +1115,7 @@ fn build_extra_tools(
                 "function": {
                     "name": "cloud_create_task",
                     "description": "Start a headless cloud task for work that should keep running on the server (e.g. long research or document pipelines). Completion wakes this chat later.",
-                    "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "title": {"type": "string"}, "wakeOnComplete": {"type": "boolean"}}, "required": ["prompt"]}
+                    "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "title": {"type": "string"}, "wakeOnComplete": {"type": "boolean"}, "summary": summary}, "required": ["prompt"]}
                 }
             }));
         }
@@ -1361,6 +1496,9 @@ fn run_local_turn_blocking(
         model: model.clone(),
         depth: 0,
         computer: Arc::new(X11CommandBackend),
+        subagent_id: None,
+        parent_tool_call_id: None,
+        subagent_events: None,
     };
 
     let reasoning_effort = chat
@@ -1403,7 +1541,7 @@ fn run_local_turn_blocking(
             user_message: prompt.clone(),
             prior_messages,
             reasoning_effort: Some(reasoning_effort),
-            max_iterations: 12,
+            max_iterations: 250,
             system_prompt: None,
             workspace_manifest: manifest,
             attachments: turn_attachments,

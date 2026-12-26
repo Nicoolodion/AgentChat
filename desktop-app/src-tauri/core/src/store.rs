@@ -124,6 +124,21 @@ pub struct LocalCloudTaskRecord {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSubagentRun {
+    pub id: String,
+    pub chat_id: String,
+    pub parent_tool_call_id: String,
+    pub prompt: String,
+    pub status: String,
+    pub events: Vec<serde_json::Value>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 pub struct LocalStore {
     conn: Connection,
     pub path: Option<PathBuf>,
@@ -216,6 +231,19 @@ impl LocalStore {
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS subagent_runs (
+                    id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                    parent_tool_call_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    events_json TEXT,
+                    result TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_subagent_runs_chat ON subagent_runs(chat_id, created_at);
                 "#,
             )
             .map_err(|e| format!("migrate: {e}"))
@@ -807,6 +835,76 @@ impl LocalStore {
             )
             .map_err(|e| format!("consume_kv: {e}"))?;
         Ok(changed > 0)
+    }
+
+    pub fn create_subagent_run(
+        &self,
+        id: &str,
+        chat_id: &str,
+        parent_tool_call_id: &str,
+        prompt: &str,
+    ) -> Result<(), String> {
+        let now = now_iso();
+        self.conn
+            .execute(
+                "INSERT INTO subagent_runs(id, chat_id, parent_tool_call_id, prompt, status, events_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'running', '[]', ?5, ?5)",
+                params![id, chat_id, parent_tool_call_id, prompt, now],
+            )
+            .map_err(|e| format!("create_subagent_run: {e}"))?;
+        Ok(())
+    }
+
+    pub fn finish_subagent_run(
+        &self,
+        id: &str,
+        status: &str,
+        events: &[serde_json::Value],
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let events_json = serde_json::to_string(events).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "UPDATE subagent_runs SET status=?2, events_json=?3, result=?4, error=?5, updated_at=?6 WHERE id=?1",
+                params![id, status, events_json, result, error, now_iso()],
+            )
+            .map_err(|e| format!("finish_subagent_run: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_subagent_runs(&self, chat_id: &str) -> Result<Vec<LocalSubagentRun>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, chat_id, parent_tool_call_id, prompt, status, events_json, result, error, created_at, updated_at
+                 FROM subagent_runs WHERE chat_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| format!("list_subagent_runs: {e}"))?;
+        let rows = stmt
+            .query_map(params![chat_id], |row| {
+                let events_json: Option<String> = row.get(5)?;
+                Ok(LocalSubagentRun {
+                    id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    parent_tool_call_id: row.get(2)?,
+                    prompt: row.get(3)?,
+                    status: row.get(4)?,
+                    events: events_json
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
+                    result: row.get(6)?,
+                    error: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("list_subagent_runs: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 

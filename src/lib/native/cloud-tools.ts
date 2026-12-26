@@ -125,9 +125,6 @@ function adaptDescription(toolName: string, description: string | undefined): st
   const note =
     "Runs in the SERVER cloud workspace (upload/, output/, temp/ are remote). " +
     "Only files explicitly staged to this workspace are visible here.";
-  if (toolName === "send_email") {
-    return `${base}\n\n${note} Sends a real email from the server account — requires user approval.`;
-  }
   return `${base}\n\n${note}`;
 }
 

@@ -312,3 +312,248 @@ def test_run_python_prepares_session_and_exports_nuget_env(tmp_path, monkeypatch
     assert Path(env["NUGET_HTTP_CACHE_PATH"]).is_dir()
     assert Path(env["NUGET_SCRATCH"]).is_dir()
     assert Path(env["TMPDIR"]) == tmp_path / sid / ".tmp"
+
+
+# ── NuGet/dotnet first-run seeding, reset, and env pinning ───────────────────
+
+def test_prepare_session_runtime_seeds_nuget_migration_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    sid = "marker-seed-session"
+    home, tmp = isolation.prepare_session_runtime(sid)
+    marker = home / ".local" / "share" / "NuGet" / "Migrations" / "1"
+    assert marker.is_file()
+    assert marker.read_text(encoding="utf-8") == ""
+    assert (home / ".dotnet").is_dir()
+    assert (tmp / ".dotnet").is_dir()
+    if os.geteuid() == 0:
+        auid, agid = isolation.alloc_ids(sid)
+        for p in (
+            home,
+            tmp,
+            home / ".local" / "share" / "NuGet" / "Migrations",
+            marker,
+            home / ".dotnet",
+            tmp / ".dotnet",
+        ):
+            st = p.stat()
+            assert (st.st_uid, st.st_gid) == (auid, agid), p
+    if os.geteuid() == 0:
+        assert isolation.verify_alloc_ownership(sid, [home, tmp]) == []
+
+
+def test_reset_session_dotnet_state_clears_mutex_and_reseeds_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    sid = "reset-dotnet-session"
+    home, tmp = isolation.prepare_session_runtime(sid)
+    mutex = tmp / ".dotnet" / "shm" / "NuGet-Migrations"
+    mutex.parent.mkdir(parents=True, exist_ok=True)
+    mutex.write_text("stale", encoding="utf-8")
+    marker = home / ".local" / "share" / "NuGet" / "Migrations" / "1"
+    marker.write_text("stale", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    link = tmp / ".dotnet" / "outside-link"
+    link.symlink_to(outside, target_is_directory=True)
+
+    isolation.reset_session_dotnet_state(sid)
+
+    assert not mutex.exists()
+    assert not link.exists() and not link.is_symlink()
+    assert keep.exists()
+    assert (tmp / ".dotnet").is_dir() and not (tmp / ".dotnet").is_symlink()
+    assert (tmp / ".dotnet" / "shm").is_dir()
+    assert marker.is_file()
+    assert marker.read_text(encoding="utf-8") == ""
+    if os.geteuid() == 0:
+        auid, agid = isolation.alloc_ids(sid)
+        for p in (home, tmp, marker, tmp / ".dotnet"):
+            st = p.stat()
+            assert (st.st_uid, st.st_gid) == (auid, agid), p
+
+
+def test_reset_session_dotnet_state_replaces_symlinked_dotnet_dir(tmp_path, monkeypatch):
+    import shutil  # noqa: PLC0415
+
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    sid = "reset-symlink-session"
+    _home, tmp = isolation.prepare_session_runtime(sid)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    shutil.rmtree(tmp / ".dotnet")
+    (tmp / ".dotnet").symlink_to(outside, target_is_directory=True)
+
+    isolation.reset_session_dotnet_state(sid)
+
+    assert not (tmp / ".dotnet").is_symlink()
+    assert (tmp / ".dotnet").is_dir()
+    assert keep.exists()
+
+
+def test_verify_alloc_ownership_reports_missing_and_foreign(tmp_path, monkeypatch):
+    import pytest  # noqa: PLC0415
+
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    sid = "verify-owner-session"
+    current = os.geteuid()
+    other = 1 if current == 0 else current + 1
+    monkeypatch.setattr(isolation, "alloc_ids", lambda _sid: (other, other))
+    present = tmp_path / "present"
+    present.mkdir()
+    missing = tmp_path / "missing"
+    bad = isolation.verify_alloc_ownership(sid, [present, missing])
+    assert present in bad
+    assert missing in bad
+    with pytest.raises(PermissionError):
+        isolation.assert_session_runtime_ownership(sid, [present])
+
+
+def test_clean_shared_tmp_dotnet_removes_symlink_without_following(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    keep = target / "keep.txt"
+    keep.write_text("x", encoding="utf-8")
+    link = tmp_path / ".dotnet"
+    link.symlink_to(target, target_is_directory=True)
+
+    assert isolation.clean_shared_tmp_dotnet(link) is True
+    assert not link.exists() and not link.is_symlink()
+    assert keep.read_text(encoding="utf-8") == "x"
+    assert isolation.clean_shared_tmp_dotnet(link) is False
+
+
+def test_alloc_run_env_pins_dotnet_msbuild_isolation(tmp_path, monkeypatch):
+    import pytest  # noqa: PLC0415
+
+    try:
+        import sandbox_server  # noqa: PLC0415
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"sandbox_server not importable here: {exc}")
+
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(sandbox_server, "WORKSPACE_ROOT", tmp_path)
+    env = sandbox_server._alloc_run_env("msbuild-env-session")
+    assert env["MSBUILDDISABLENODEREUSE"] == "1"
+    assert env["DOTNET_CLI_USE_MSBUILD_SERVER"] == "0"
+    assert env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] == "1"
+    home = Path(env["HOME"])
+    marker = home / ".local" / "share" / "NuGet" / "Migrations" / "1"
+    assert marker.is_file()
+
+
+def test_shell_session_env_pins_isolation_vars_after_persisted_overlay(tmp_path, monkeypatch):
+    import contextlib  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    import pytest  # noqa: PLC0415
+
+    try:
+        import sandbox_server  # noqa: PLC0415
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"sandbox_server not importable here: {exc}")
+
+    sid = "shell-env-session-1"
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(sandbox_server, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(sandbox_server, "SHELL_STATE_DIR", tmp_path / ".shell_sessions")
+    monkeypatch.setattr(sandbox_server, "SANDBOX_AUTH_TOKEN", "test-token")
+    monkeypatch.setattr(
+        sandbox_server,
+        "as_session_uid",
+        lambda _sid: contextlib.nullcontext(),
+    )
+
+    stale_env = {key: f"/stale/{key}" for key in isolation.ISOLATION_ENV_KEYS}
+    stale_env["KEEP_ME"] = "custom"
+    sandbox_server._write_shell_state(
+        sid,
+        {
+            "session_id": sid,
+            "cwd": ".",
+            "env": stale_env,
+            "started_at": time.time(),
+            "updated_at": time.time(),
+        },
+    )
+
+    captured = {}
+
+    def fake_run_as_alloc(session_id, argv, env, cwd, timeout, **kwargs):
+        captured["env"] = env
+        return {
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "timed_out": False,
+            "error": None,
+        }
+
+    monkeypatch.setattr(sandbox_server, "_run_as_alloc", fake_run_as_alloc)
+    sandbox_server.app.config.update(TESTING=True)
+    with sandbox_server.app.test_client() as client:
+        res = client.post(
+            "/shell/session",
+            json={"session_id": sid, "command": "echo hi", "timeout": 5},
+            headers={"Authorization": "Bearer test-token"},
+        )
+    assert res.status_code == 200, res.get_json()
+    env = captured["env"]
+    home = tmp_path / sid / ".home"
+    tmp = tmp_path / sid / ".tmp"
+    expected = {
+        "HOME": str(home),
+        "TMPDIR": str(tmp),
+        "TMP": str(tmp),
+        "TEMP": str(tmp),
+        "DOTNET_CLI_HOME": str(home),
+        "NUGET_PACKAGES": str(home / "nuget" / "packages"),
+        "NUGET_HTTP_CACHE_PATH": str(home / "nuget" / "http-cache"),
+        "NUGET_SCRATCH": str(home / "nuget" / "scratch"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+    }
+    for key, value in expected.items():
+        assert env[key] == value, (key, env.get(key))
+    assert env["KEEP_ME"] == "custom"
+    assert env["MSBUILDDISABLENODEREUSE"] == "1"
+    assert env["DOTNET_CLI_USE_MSBUILD_SERVER"] == "0"
+
+
+def test_probe_env_forces_private_dotnet_xdg_and_seeds_marker(tmp_path, monkeypatch):
+    import pytest  # noqa: PLC0415
+
+    try:
+        import sandbox_server  # noqa: PLC0415
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"sandbox_server not importable here: {exc}")
+
+    probe_root = tmp_path / ".sb-probe"
+    monkeypatch.setattr(sandbox_server, "_PROBE_ROOT", probe_root)
+    monkeypatch.setattr(
+        sandbox_server, "clean_shared_tmp_dotnet", lambda *a, **k: False
+    )
+    env = sandbox_server._probe_env()
+    home = probe_root / "home"
+    tmp = probe_root / "tmp"
+    assert env["HOME"] == str(home)
+    assert env["TMPDIR"] == str(tmp)
+    assert env["TMP"] == str(tmp)
+    assert env["TEMP"] == str(tmp)
+    for key in (
+        "DOTNET_CLI_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "NUGET_PACKAGES",
+        "NUGET_HTTP_CACHE_PATH",
+        "NUGET_SCRATCH",
+    ):
+        assert Path(env[key]).is_relative_to(home), key
+        assert Path(env[key]).is_dir(), key
+    marker = home / ".local" / "share" / "NuGet" / "Migrations" / "1"
+    assert marker.is_file()
+    assert env["MSBUILDDISABLENODEREUSE"] == "1"
+    assert env["DOTNET_CLI_USE_MSBUILD_SERVER"] == "0"

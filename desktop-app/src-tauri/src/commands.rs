@@ -407,6 +407,176 @@ pub async fn local_workspace_files(
     .map_err(|e| format!("workspace scan failed: {e}"))?
 }
 
+fn preview_mime_for(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "md" | "mdx" => "text/markdown",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" | "aac" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => "text/javascript",
+        "py" => "text/x-python",
+        "css" => "text/css",
+        "sh" | "bash" => "text/x-shellscript",
+        "yaml" | "yml" => "text/yaml",
+        "toml" => "application/toml",
+        "ini" | "conf" | "cfg" => "text/plain",
+        "sql" => "application/sql",
+        _ => "",
+    };
+    if !mime.is_empty() {
+        return mime.to_string();
+    }
+    guess_mime(path).unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn local_workspace_file_read(
+    state: State<'_, AppState>,
+    chat_id: String,
+    path: String,
+) -> Result<Value, String> {
+    {
+        let store = state.store.lock().unwrap();
+        if store.get_chat(&chat_id)?.is_none() {
+            return Err("Chat not found".into());
+        }
+    }
+    let workspace_dir = state.workspace_dir(&chat_id);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
+        let workspace = Workspace::new(workspace_dir)?;
+        let full = workspace.resolve_existing(&path)?;
+        if !full.is_file() {
+            return Err(format!("{path} is not a file"));
+        }
+        let meta = std::fs::metadata(&full).map_err(|e| format!("stat {path}: {e}"))?;
+        if meta.len() as usize > MAX_PREVIEW_BYTES {
+            return Err(format!(
+                "{path} is too large to preview ({} bytes > {} bytes)",
+                meta.len(),
+                MAX_PREVIEW_BYTES
+            ));
+        }
+        let bytes = std::fs::read(&full).map_err(|e| format!("read {path}: {e}"))?;
+        let mime = preview_mime_for(&full);
+        let name = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        Ok(json!({
+            "path": path,
+            "name": name,
+            "mimeType": mime,
+            "size": bytes.len(),
+            "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        }))
+    })
+    .await
+    .map_err(|e| format!("preview task failed: {e}"))?
+}
+
+fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{program}: {e}"))
+}
+
+#[tauri::command]
+pub fn localÜerfect_file_action(
+    state: State<'_, AppState>,
+    chat_id: String,
+    path: String,
+    action: String,
+) -> Result<(), String> {
+    {
+        let store = state.store.lock().unwrap();
+        if store.get_chat(&chat_id)?.is_none() {
+            return Err("Chat not found".into());
+        }
+    }
+    let workspace = Workspace::new(state.workspace_dir(&chat_id))?;
+    let full = workspace.resolve_existing(&path)?;
+    let full_str = full.to_string_lossy().to_string();
+    match action.as_str() {
+        "open" => {
+            #[cfg(target_os = "macos")]
+            {
+                return spawn_detached("open", &[full_str]);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return spawn_detached(
+                    "cmd",
+                    &[
+                        "/C".to_string(),
+                        "start".to_string(),
+                        String::new(),
+                        full_str.clone(),
+                    ],
+                );
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                spawn_detached("xdg-open", &[full_str])
+            }
+        }
+        "reveal" => {
+            #[cfg(target_os = "macos")]
+            {
+                return spawn_detached("open", &["-R".to_string(), full_str]);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return spawn_detached("explorer", &[format!("/select,{full_str}")]);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                for program in ["dolphin", "nautilus", "nemo"] {
+                    let flag = "--select";
+                    if spawn_detached(program, &[flag.into(), full_str.clone()]).is_ok() {
+                        return Ok(());
+                    }
+                }
+                let parent = full
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or(full_str);
+                spawn_detached("xdg-open", &[parent])
+            }
+        }
+        other => Err(format!("unsupported file action: {other}")),
+    }
+}
+
+#[tauri::command]
+pub fn local_subagent_list(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<agentchat_core::store::LocalSubagentRun>, String> {
+    let store = state.store.lock().unwrap();
+    if store.get_chat(&chat_id)?.is_none() {
+        return Err("Chat not found".into());
+    }
+    store.list_subagent_runs(&chat_id)
+}
+
 #[tauri::command]
 pub fn checkpoint_list(
     state: State<'_, AppState>,

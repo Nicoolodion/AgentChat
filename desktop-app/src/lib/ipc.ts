@@ -119,6 +119,27 @@ export type LocalMessage = {
   createdAt: string;
 };
 
+export type LocalSubagentRun = {
+  id: string;
+  chatId: string;
+  parentToolCallId: string;
+  prompt: string;
+  status: string;
+  events: EngineEvent[];
+  result?: string | null;
+  error?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type LocalWorkspaceFileRead = {
+  path: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  base64: string;
+};
+
 export type CheckpointInfo = {
   id: string;
   createdAt: string;
@@ -260,6 +281,8 @@ export const ipc = {
     invoke<CloudAttachmentRecord[]>("cloud_attachment_upload", { filePaths }),
   cloudAttachmentUploadWorkspace: (chatId: string, filePaths: string[]) =>
     invoke<CloudAttachmentRecord[]>("cloud_attachment_upload_workspace", { chatId, filePaths }),
+  cloudAttachmentRead: (attachmentId: string) =>
+    invoke<{ id: string; mimeType: string; size: number; base64: string }>("cloud_attachment_read", { attachmentId }),
   cloudAttachmentDownload: (attachmentId: string, destPath: string) =>
     invoke<string>("cloud_attachment_download", { attachmentId, destPath }),
   cloudDownloadFile: (path: string, destPath: string) =>
@@ -297,6 +320,12 @@ export const ipc = {
     invoke<LocalAttachmentRecord[]>("local_attach_bytes", { chatId, files }),
   localWorkspaceFiles: (chatId: string) =>
     invoke<Record<string, unknown>>("local_workspace_files", { chatId }),
+  localWorkspaceFileRead: (chatId: string, path: string) =>
+    invoke<LocalWorkspaceFileRead>("local_workspace_file_read", { chatId, path }),
+  localFileAction: (chatId: string, path: string, action: "open" | "reveal") =>
+    invoke<void>("local_file_action", { chatId, path, action }),
+  localSubagentList: (chatId: string) =>
+    invoke<LocalSubagentRun[]>("local_subagent_list", { chatId }),
   localChatSend: (chatId: string, prompt: string, attachments?: string[] | null) =>
     invoke<Record<string, unknown>>("local_chat_send", {
       chatId,
@@ -334,8 +363,22 @@ export const ipc = {
 };
 
 export const events = {
-  onAgentEvent: (cb: (payload: { chatId: string; event: EngineEvent; checkpoint?: string }) => void) =>
-    listen<{ chatId: string; event: EngineEvent; checkpoint?: string }>("agent://event", (e) => cb(e.payload)),
+  onAgentEvent: (
+    cb: (payload: {
+      chatId: string;
+      event: EngineEvent;
+      checkpoint?: string;
+      subagentId?: string;
+      parentToolCallId?: string;
+    }) => void,
+  ) =>
+    listen<{
+      chatId: string;
+      event: EngineEvent;
+      checkpoint?: string;
+      subagentId?: string;
+      parentToolCallId?: string;
+    }>("agent://event", (e) => cb(e.payload)),
   onAgentComplete: (cb: (payload: AgentCompletePayload) => void) =>
     listen("agent://complete", (e) => cb(e.payload as AgentCompletePayload)),
   onCloudSse: (cb: (payload: SsePayload) => void) =>

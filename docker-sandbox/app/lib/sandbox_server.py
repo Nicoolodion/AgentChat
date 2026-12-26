@@ -44,14 +44,21 @@ from python_exec import (
 )
 from shell_policy import RESTRICTED_PATH, is_shell_blacklisted
 from isolation import (
+    ISOLATION_ENV_KEYS,
     alloc_ids,
+    apply_session_env,
     as_session_uid,
+    assert_session_runtime_ownership,
+    clean_shared_tmp_dotnet,
     drop_to_session,
     prepare_session_runtime,
     prepare_session_with_migration,
     repair_tree_ownership,
+    reset_session_dotnet_state,
+    seed_dotnet_first_run_state,
     session_home,
     session_tmp_dir,
+    verify_alloc_ownership,
 )
 import ocr as ocr_engine
 import audio as audio_engine
@@ -106,6 +113,7 @@ def _run_as_alloc(
     timeout: int,
     on_chunk: Optional[Callable[[str, str], None]] = None,
     kill_group_on_exit: bool = False,
+    isolation_env_overrides: Optional[dict[str, str]] = None,
 ) -> dict:
     """Run ``argv`` as the session's dedicated uid with a process-group timeout.
 
@@ -115,11 +123,23 @@ def _run_as_alloc(
     normal completion too. The persistent-shell route uses it so a command that
     spawned a background job (``foo &``) cannot leave a process running past the
     call — the session model is state-on-disk, not a resident daemon.
+
+    Isolation-owned env vars are re-pinned on a copy immediately before launch
+    (after any persisted shell overlay) so stale state cannot override them.
+    ``isolation_env_overrides`` allows an explicit alloc-owned override (e.g.
+    pptx's throwaway LibreOffice profile) for those keys only.
     """
+    launch_env = dict(env)
+    apply_session_env(
+        launch_env,
+        session_id,
+        repair=False,
+        overrides=isolation_env_overrides,
+    )
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
-        env=env,
+        env=launch_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -468,25 +488,13 @@ def _alloc_run_env(session_id: str, *, base: Optional[dict] = None) -> dict:
     probe (`dotnet --version`) creates /tmp/.dotnet/shm/NuGet-Migrations
     root-owned 0600 and every session build then fails with
     "The system cannot open the device or file specified. : 'NuGet-Migrations'".
+
+    The per-session NuGet migration completion marker is pre-seeded so NuGet
+    skips the migration/mutex path entirely, and MSBuild/dotnet side processes
+    are disabled so no daemon holds locks past the command.
     """
-    home, tmp = prepare_session_runtime(session_id)
     env = build_sanitized_env(base)
-    env["HOME"] = str(home)
-    env["XDG_CACHE_HOME"] = str(home / ".cache")
-    env["XDG_CONFIG_HOME"] = str(home / ".config")
-    env["XDG_DATA_HOME"] = str(home / ".local" / "share")
-    env["DOTNET_CLI_HOME"] = str(home)
-    # Keep dotnet's first-run/setup work (which is what creates the
-    # NuGet-Migrations mutex) minimal and confined to the session tree.
-    env["DOTNET_CLI_TELEMETRY_OPTOUT"] = env.get("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env["DOTNET_NOLOGO"] = "1"
-    env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1"
-    env["NUGET_PACKAGES"] = str(home / "nuget" / "packages")
-    env["NUGET_HTTP_CACHE_PATH"] = str(home / "nuget" / "http-cache")
-    env["NUGET_SCRATCH"] = str(home / "nuget" / "scratch")
-    env["TMPDIR"] = str(tmp)
-    env["TMP"] = str(tmp)
-    env["TEMP"] = str(tmp)
+    apply_session_env(env, session_id)
     return env
 
 
@@ -535,17 +543,50 @@ _PROBE_ROOT = Path("/tmp/.sb-probe")
 
 def _probe_env() -> dict:
     env = dict(os.environ)
-    for sub in ("tmp", "home"):
+    home = _PROBE_ROOT / "home"
+    tmp = _PROBE_ROOT / "tmp"
+    for d in (
+        tmp,
+        home,
+        home / ".cache",
+        home / ".config",
+        home / ".local" / "share",
+        home / ".local" / "share" / "NuGet" / "Migrations",
+        home / ".dotnet",
+        home / "nuget" / "packages",
+        home / "nuget" / "http-cache",
+        home / "nuget" / "scratch",
+    ):
         try:
-            d = _PROBE_ROOT / sub
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(d, 0o700)
         except OSError:
             pass
-    env["TMPDIR"] = str(_PROBE_ROOT / "tmp")
+    # Never let a root health probe inherit or reuse the legacy shared
+    # /tmp/.dotnet (foreign-owned/symlink included): sessions must use their own
+    # per-session TMPDIR. Also pre-seed the root probe's NuGet marker so
+    # `dotnet --version` skips the migration mutex.
+    clean_shared_tmp_dotnet()
+    try:
+        seed_dotnet_first_run_state(home, os.geteuid(), os.getegid())
+    except OSError:
+        pass
+    env["TMPDIR"] = str(tmp)
     env["TMP"] = env["TMPDIR"]
     env["TEMP"] = env["TMPDIR"]
-    env["HOME"] = str(_PROBE_ROOT / "home")
+    env["HOME"] = str(home)
+    env["DOTNET_CLI_HOME"] = str(home)
+    env["XDG_CACHE_HOME"] = str(home / ".cache")
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+    env["NUGET_PACKAGES"] = str(home / "nuget" / "packages")
+    env["NUGET_HTTP_CACHE_PATH"] = str(home / "nuget" / "http-cache")
+    env["NUGET_SCRATCH"] = str(home / "nuget" / "scratch")
+    env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
+    env["DOTNET_NOLOGO"] = "1"
+    env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1"
+    env["MSBUILDDISABLENODEREUSE"] = "1"
+    env["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0"
     return env
 
 
@@ -939,8 +980,14 @@ def shell_session_exec() -> Response:
 
     run_env = dict(base_env)
     for k, v in persisted_env.items():
-        if isinstance(k, str) and isinstance(v, str):
-            run_env[k] = v
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        # Scrub isolation-owned keys from persisted state, then re-pin below so
+        # stale HOME/TMPDIR/dotnet/NuGet/XDG values can never win.
+        if k in ISOLATION_ENV_KEYS:
+            continue
+        run_env[k] = v
+    apply_session_env(run_env, session_id, repair=False)
 
     # Capture files live in /tmp (mode 1777): the dropped alloc uid can create
     # them, and root can read them back. Unpredictable names avoid collisions.
@@ -4085,6 +4132,13 @@ def _add_markdown_blocks(doc, content: str) -> None:
 # DOCX Build (C# + OpenXML SDK creation route)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _is_nuget_migrations_failure(jr: dict) -> bool:
+    text = "\n".join(
+        str(jr.get(key) or "") for key in ("stderr", "stdout", "error")
+    )
+    return "nuget-migrations" in text.lower()
+
+
 @app.route("/docx/build", methods=["POST"])
 def docx_build() -> Response:
     """Build a DOCX file using the docx skill's C# + OpenXML SDK pipeline."""
@@ -4122,17 +4176,10 @@ def docx_build() -> Response:
 
     cmd = ["bash", str(docx_script), "build", abs_output]
 
-    start = time.time()
-    try:
-        work_dir.mkdir(parents=True, exist_ok=True)
-        _fix_alloc_ownership(session_id, work_dir_rel)
-
-        env = _alloc_run_env(session_id)
-        env["DOCX_WORK_DIR"] = str(work_dir)
-
-        # Surface-level setup (mkdir of parent + template copies) runs under
-        # the session's alloc uid so the dotnet subprocess (which drops to the
-        # same uid) can read/write these files.
+    def prepare_work_dir() -> None:
+        # Create/write everything under the session's alloc uid so the root
+        # server never leaves a root-owned work dir behind. A root-side repair
+        # also heals any foreign-owned leftovers from an older attempt/version.
         with as_session_uid(session_id):
             out_file.parent.mkdir(parents=True, exist_ok=True)
             work_dir.mkdir(parents=True, exist_ok=True)
@@ -4148,13 +4195,71 @@ def docx_build() -> Response:
                 if program_src.exists() and not program_dst.exists():
                     program_dst.write_text(program_src.read_text(encoding="utf-8"), encoding="utf-8")
                 program_dst.write_text(program_cs, encoding="utf-8")
+        _fix_alloc_ownership(session_id, work_dir_rel)
+        if work_dir.exists():
+            repair_tree_ownership(
+                session_id, work_dir, dir_mode=0o700, ensure_file_owner_rw=True
+            )
 
-        jr = _run_as_alloc(session_id, cmd, env, str(work_dir), 300)
+    def build_env() -> dict:
+        env = _alloc_run_env(session_id)
+        env["DOCX_WORK_DIR"] = str(work_dir)
+        if os.geteuid() == 0:
+            try:
+                assert_session_runtime_ownership(session_id)
+            except PermissionError as exc:
+                logger.warning("[docx] %s", exc)
+        return env
+
+    start = time.time()
+    try:
+        prepare_work_dir()
+        env = build_env()
+        jr: dict = {}
+        for attempt in range(2):
+            jr = _run_as_alloc(
+                session_id,
+                cmd,
+                env,
+                str(work_dir),
+                300,
+                kill_group_on_exit=True,
+            )
+            if jr.get("timed_out") or jr.get("exit_code") == 0:
+                break
+            if attempt == 0 and _is_nuget_migrations_failure(jr):
+                logger.warning(
+                    "[docx] NuGet-Migrations failure for session=%s; "
+                    "resetting session dotnet/NuGet state and retrying once",
+                    session_id,
+                )
+                try:
+                    reset_session_dotnet_state(session_id)
+                except Exception as exc:
+                    logger.warning(
+                        "[docx] session dotnet state reset failed: %s", exc
+                    )
+                # Drop stale build intermediates so the retry doesn't reuse a
+                # half-written obj/bin from the failed dotnet invocation.
+                try:
+                    with as_session_uid(session_id):
+                        for name in ("obj", "bin"):
+                            stale = work_dir / name
+                            if stale.is_symlink() or stale.is_file():
+                                stale.unlink()
+                            elif stale.is_dir():
+                                shutil.rmtree(stale, ignore_errors=True)
+                except Exception:
+                    pass
+                _fix_alloc_ownership(session_id, work_dir_rel)
+                env = build_env()
+                continue
+            break
         duration_ms = int((time.time() - start) * 1000)
 
         if jr.get("timed_out"):
             return _capture_failure("DOCX build timed out", jr)
-        if jr["exit_code"] != 0:
+        if jr.get("exit_code") != 0:
             return _capture_failure("DOCX build failed", jr)
 
         with as_session_uid(session_id):
@@ -4927,9 +5032,28 @@ def pptx_run() -> Response:
         return make_error(str(e), status)
 
     argv = _pptx_argv(binary, action, in_file, argv_tail, py_module)
+    env_overrides = None
+    if lo_profile is not None:
+        env_overrides = {
+            k: env[k]
+            for k in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+            )
+            if k in env
+        }
     start = time.time()
     try:
-        jr = _run_as_alloc(session_id, argv, env, str(in_file.parent), 300)
+        jr = _run_as_alloc(
+            session_id,
+            argv,
+            env,
+            str(in_file.parent),
+            300,
+            isolation_env_overrides=env_overrides,
+        )
         duration_ms = int((time.time() - start) * 1000)
         result = _build_pptx_result(session_id, action, in_file, _out_file, jr, duration_ms)
         # Non-zero exit / timeout are returned as a structured success (HTTP 200)
@@ -4981,6 +5105,18 @@ def pptx_run_stream():
         return make_error(str(e), status)
 
     argv = _pptx_argv(binary, action, in_file, argv_tail, py_module)
+    env_overrides = None
+    if lo_profile is not None:
+        env_overrides = {
+            k: env[k]
+            for k in (
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+            )
+            if k in env
+        }
 
     def generate():
         import queue as _q
@@ -4993,7 +5129,15 @@ def pptx_run_stream():
             try:
                 def cb(stream, text):
                     out_q.put({"t": stream, "s": text})
-                jr = _run_as_alloc(session_id, argv, env, str(in_file.parent), 300, on_chunk=cb)
+                jr = _run_as_alloc(
+                    session_id,
+                    argv,
+                    env,
+                    str(in_file.parent),
+                    300,
+                    on_chunk=cb,
+                    isolation_env_overrides=env_overrides,
+                )
                 duration_ms = int((time.time() - start) * 1000)
                 result = _build_pptx_result(session_id, action, in_file, _out_file, jr, duration_ms)
                 out_q.put({"t": "result", "data": result})

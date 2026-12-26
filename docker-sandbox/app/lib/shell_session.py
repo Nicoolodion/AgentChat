@@ -22,6 +22,8 @@ import os
 import time
 from typing import Any, Optional
 
+from isolation import ISOLATION_ENV_KEYS
+
 # Environment variables that change on their own and must never be persisted
 # (they would pin stale values or leak process internals).
 VOLATILE_ENV_KEYS = {
@@ -69,6 +71,10 @@ def compute_env_delta(
     delta: dict[str, str] = {}
     for key, value in captured.items():
         if key in VOLATILE_ENV_KEYS:
+            continue
+        # Isolation-owned variables are pinned by the server on every launch;
+        # never persist a stale/user override (e.g. HOME=/root, TMPDIR=/tmp).
+        if key in ISOLATION_ENV_KEYS:
             continue
         if base.get(key) == value:
             continue

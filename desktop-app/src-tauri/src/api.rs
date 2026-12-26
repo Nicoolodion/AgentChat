@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -702,6 +703,47 @@ pub async fn cloud_attachment_upload(
         files.push((file_name, mime, bytes));
     }
     upload_attachments(&state, files).await
+}
+
+#[tauri::command]
+pub async fn cloud_attachment_read(
+    state: State<'_, AppState>,
+    attachment_id: String,
+) -> Result<Value, String> {
+    if attachment_id.is_empty()
+        || !attachment_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid attachment id".into());
+    }
+    let auth = current_auth(&state).await?;
+    let url = format!(
+        "{}{}",
+        trim_base(&auth.base_url),
+        format!("/api/native/v1/attachments/{attachment_id}/download")
+    );
+    let res = with_protocol(streaming_http_client()?.get(url).bearer_auth(&auth.access_token))
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("download failed ({})", res.status().as_u16()));
+    }
+    let mime = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let bytes = res.bytes().await.map_err(|e| format!("read attachment: {e}"))?;
+    Ok(json!({
+        "id": attachment_id,
+        "mimeType": mime,
+        "size": bytes.len(),
+        "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    }))
 }
 
 #[tauri::command]

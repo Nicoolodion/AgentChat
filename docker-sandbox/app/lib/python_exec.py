@@ -885,9 +885,9 @@ def run_python(
     the child's pipes.
     """
     from isolation import (  # local import to avoid cycle
+        apply_session_env,
         drop_to_session,
         alloc_ids,
-        prepare_session_runtime,
         prepare_session_with_migration,
     )
 
@@ -926,25 +926,9 @@ def run_python(
 
     wrapper = _build_wrapper(code, session_workspace)
     env = build_sanitized_env(os.environ.copy(), session_workspace=session_workspace)
-    _home, _tmp = prepare_session_runtime(session_id)
-    env["HOME"] = str(_home)
-    env["DOTNET_CLI_HOME"] = str(_home)
-    env["XDG_CACHE_HOME"] = str(_home / ".cache")
-    env["XDG_CONFIG_HOME"] = str(_home / ".config")
-    env["XDG_DATA_HOME"] = str(_home / ".local" / "share")
-    env["DOTNET_CLI_TELEMETRY_OPTOUT"] = env.get("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-    env["DOTNET_NOLOGO"] = "1"
-    env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] = "1"
-    env["NUGET_PACKAGES"] = str(_home / "nuget" / "packages")
-    env["NUGET_HTTP_CACHE_PATH"] = str(_home / "nuget" / "http-cache")
-    env["NUGET_SCRATCH"] = str(_home / "nuget" / "scratch")
-    # Per-session TMPDIR: dotnet (and friends) create fixed-name entries under
-    # $TMPDIR that must be owned by the calling uid; /tmp is shared with root
-    # and other sessions, so a root probe could poison them (see
-    # isolation.session_tmp_dir). This also keeps scratch files in-session.
-    env["TMPDIR"] = str(_tmp)
-    env["TMP"] = str(_tmp)
-    env["TEMP"] = str(_tmp)
+    # Pin isolation-owned HOME/TMPDIR/dotnet/NuGet/XDG vars and pre-seed the
+    # per-session NuGet migration marker (see isolation.apply_session_env).
+    apply_session_env(env, session_id)
     env["MPLBACKEND"] = env.get("MPLBACKEND") or "Agg"
     cmd = [sys.executable, "-u", "-c", wrapper]
 

@@ -226,7 +226,8 @@ describe("cloud tool catalog", () => {
     expect(read!.parameters).toHaveProperty("type");
     const email = catalog.find((t) => t.toolName === "send_email");
     expect(email?.sideEffects).toBe(true);
-    expect(email?.description).toContain("Sends a real email");
+    expect(email?.description).toContain("Runs in the SERVER cloud workspace");
+    expect(email?.description).not.toContain("requires user approval");
     expect(catalog.every((t) => t.name.startsWith("cloud_"))).toBe(true);
   });
 

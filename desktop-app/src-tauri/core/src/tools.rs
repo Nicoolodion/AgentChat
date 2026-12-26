@@ -234,113 +234,187 @@ impl ToolResult {
 }
 
 pub fn local_tool_specs() -> Vec<ToolSpec> {
+    let summary = json!({
+        "type": "string",
+        "description": "One short present-tense sentence (max ~100 chars) describing this call for the user; shown in the timeline and approval prompt."
+    });
+    let mut read_path = json!({"type": "object"});
+    read_path["properties"] = json!({
+        "path": {"type": "string"},
+        "start_line": {"type": "integer"},
+        "line_count": {"type": "integer"},
+        "summary": summary
+    });
+    read_path["required"] = json!(["path"]);
+    let mut write_path = json!({"type": "object"});
+    write_path["properties"] = json!({
+        "path": {"type": "string"},
+        "content": {"type": "string"},
+        "summary": summary
+    });
+    write_path["required"] = json!(["path", "content"]);
+    let mut edit_path = json!({"type": "object"});
+    edit_path["properties"] = json!({
+        "path": {"type": "string"},
+        "old_text": {"type": "string"},
+        "new_text": {"type": "string"},
+        "summary": summary
+    });
+    edit_path["required"] = json!(["path", "old_text", "new_text"]);
+    let mut list_params = json!({"type": "object"});
+    list_params["properties"] = json!({"path": {"type": "string"}, "summary": summary});
+    let mut search_params = json!({"type": "object"});
+    search_params["properties"] = json!({
+        "query": {"type": "string"},
+        "path": {"type": "string"},
+        "summary": summary
+    });
+    search_params["required"] = json!(["query"]);
+    let mut delete_params = json!({"type": "object"});
+    delete_params["properties"] = json!({"path": {"type": "string"}, "summary": summary});
+    delete_params["required"] = json!(["path"]);
+    let mut shell_params = json!({"type": "object"});
+    shell_params["properties"] = json!({
+        "command": {"type": "string"},
+        "cwd": {"type": "string"},
+        "summary": summary
+    });
+    shell_params["required"] = json!(["command"]);
+    let mut image_load_params = json!({"type": "object"});
+    image_load_params["properties"] = json!({
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace-relative image paths (png/jpeg/webp/gif), up to 6."},
+        "path": {"type": "string", "description": "Single image path (alias for paths)."},
+        "summary": summary
+    });
+    let mut image_analyze_params = json!({"type": "object"});
+    image_analyze_params["properties"] = json!({
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace-relative image paths (png/jpeg/webp/gif), up to 6."},
+        "path": {"type": "string", "description": "Single image path (alias for paths)."},
+        "prompt": {"type": "string", "description": "Optional reminder of what to inspect; the images are loaded into your own context for you to reason about directly."},
+        "summary": summary
+    });
+    let mut image_unload_params = json!({"type": "object"});
+    image_unload_params["properties"] = json!({
+        "paths": {"type": "array", "items": {"type": "string"}},
+        "path": {"type": "string"},
+        "all": {"type": "boolean"},
+        "summary": summary
+    });
+    let mut subagent_params = json!({"type": "object"});
+    subagent_params["properties"] = json!({
+        "prompt": {"type": "string"},
+        "summary": summary
+    });
+    subagent_params["required"] = json!(["prompt"]);
+    let mut computer_params = json!({"type": "object"});
+    computer_params["properties"] = json!({
+        "action": {"type": "string", "enum": [
+            "screenshot", "click", "double_click", "right_click", "move", "move_relative",
+            "drag", "type", "key", "key_down", "key_up", "scroll", "wait",
+            "clipboard_set", "clipboard_get", "paste", "cursor_position", "screen_size", "launch", "batch"
+        ]},
+        "actions": {"type": "array", "items": {"type": "object"}, "description": "Batch: array of action objects executed sequentially in one call. The last screenshot (if any) is attached to the conversation."},
+        "x": {"type": "integer"},
+        "y": {"type": "integer"},
+        "x1": {"type": "integer"},
+        "y1": {"type": "integer"},
+        "x2": {"type": "integer"},
+        "y2": {"type": "integer"},
+        "from_x": {"type": "integer"},
+        "from_y": {"type": "integer"},
+        "to_x": {"type": "integer"},
+        "to_y": {"type": "integer"},
+        "dx": {"type": "integer"},
+        "dy": {"type": "integer"},
+        "button": {"type": "string", "enum": ["left", "middle", "right"]},
+        "count": {"type": "integer"},
+        "clicks": {"type": "integer"},
+        "modifiers": {"type": "array", "items": {"type": "string"}},
+        "text": {"type": "string"},
+        "delay": {"type": "integer"},
+        "keys": {"type": "string"},
+        "amount": {"type": "integer"},
+        "h_amount": {"type": "integer"},
+        "seconds": {"type": "number"},
+        "duration": {"type": "number"},
+        "steps": {"type": "integer"},
+        "region": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}},
+        "command": {"type": "string"},
+        "summary": summary
+    });
+    computer_params["required"] = json!(["action"]);
+
     vec![
         ToolSpec {
             name: "file_read".into(),
             description: "Read a UTF-8 text file from the chat workspace (upload/, output/, temp/).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "start_line": {"type": "integer"},
-                    "line_count": {"type": "integer"}
-                },
-                "required": ["path"]
-            }),
+            parameters: read_path,
             category: ToolCategory::ReadOnly,
         },
         ToolSpec {
             name: "file_write".into(),
             description: "Create or overwrite a file in the chat workspace.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                "required": ["path", "content"]
-            }),
+            parameters: write_path,
             category: ToolCategory::WorkspaceWrite,
         },
         ToolSpec {
             name: "file_edit".into(),
             description: "Replace an exact text block in a workspace file.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"}
-                },
-                "required": ["path", "old_text", "new_text"]
-            }),
+            parameters: edit_path,
             category: ToolCategory::WorkspaceWrite,
         },
         ToolSpec {
             name: "file_list".into(),
             description: "List files in a workspace directory (default /).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"path": {"type": "string"}}
-            }),
+            parameters: list_params,
             category: ToolCategory::ReadOnly,
         },
         ToolSpec {
             name: "file_search".into(),
             description: "Search workspace text files for a literal substring.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "path": {"type": "string"}
-                },
-                "required": ["query"]
-            }),
+            parameters: search_params,
             category: ToolCategory::ReadOnly,
         },
         ToolSpec {
             name: "file_delete".into(),
             description: "Delete a file or directory inside the workspace.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"]
-            }),
+            parameters: delete_params,
             category: ToolCategory::WorkspaceWrite,
         },
         ToolSpec {
             name: "shell".into(),
-            description: "Run a shell command in the chat workspace (requires approval unless Full Access).".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}},
-                "required": ["command"]
-            }),
+            description: "Run a shell command in the chat workspace.".into(),
+            parameters: shell_params,
             category: ToolCategory::Shell,
         },
         ToolSpec {
+            name: "image_load".into(),
+            description: "Load one or more workspace images (png/jpeg/webp/gif) into your own context so you can see them directly. Batched paths are loaded together. Loaded images stay visible on later turns in this chat until image_unload removes them. Use this instead of repeatedly describing/cropping images through a vision helper when you need to reason about the image yourself.".into(),
+            parameters: image_load_params,
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
+            name: "image_analyze".into(),
+            description: "Load one or more workspace images directly into your own context so the main model sees them and answers from them (this is a local alias of image_load, not a separate sub-model). Batched paths are loaded together; loaded images stay visible on later turns until image_unload removes them. For a separate fresh-eye cloud vision pass in mixed mode, stage the files and use cloud_image_analyze instead.".into(),
+            parameters: image_analyze_params,
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
+            name: "image_unload".into(),
+            description: "Remove one or more loaded images from your context (paths list, a single path, or all=true).".into(),
+            parameters: image_unload_params,
+            category: ToolCategory::ReadOnly,
+        },
+        ToolSpec {
             name: "computer_use".into(),
-            description: "Control the user's screen and input: screenshot, click, move, type, key or scroll. Requires an explicit grant when the server policy requires one.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["screenshot", "click", "move", "type", "key", "scroll"]},
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
-                    "button": {"type": "string", "enum": ["left", "middle", "right"]},
-                    "text": {"type": "string"},
-                    "keys": {"type": "string"},
-                    "amount": {"type": "integer"}
-                },
-                "required": ["action"]
-            }),
+            description: "Control the user's screen and input. Prefer batch mode (actions array) to perform a sequence of actions in one call; add a final screenshot action when you need to see the result. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch.".into(),
+            parameters: computer_params,
             category: ToolCategory::ComputerUse,
         },
         ToolSpec {
             name: "spawn_subagent".into(),
-            description: "Run a focused subagent turn in the same workspace and return its final answer.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {"prompt": {"type": "string"}},
-                "required": ["prompt"]
-            }),
+            description: "Run a focused subagent turn in the same workspace and return its final answer. The subagent's work is visible in the chat's Subagents view.".into(),
+            parameters: subagent_params,
             category: ToolCategory::Subagent,
         },
     ]
@@ -425,7 +499,39 @@ pub fn approval_detail(tool_name: &str, args: &Value) -> String {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
             format!("query: {query}\npath: {path}")
         }
+        "image_load" | "image_analyze" | "image_unload" => {
+            let paths = args
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|v| !v.is_empty())
+                .or_else(|| args.get("path").and_then(|v| v.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if paths.is_empty() {
+                compact_args()
+            } else {
+                format!("paths: {}", truncate_chars(&paths, 400))
+            }
+        }
         "computer_use" => {
+            if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                let names: Vec<String> = actions
+                    .iter()
+                    .map(|a| {
+                        a.get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string()
+                    })
+                    .collect();
+                return format!("actions: {}", names.join(" -> "));
+            }
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let mut parts = vec![format!("action: {action}")];
             if let Some(x) = args.get("x").and_then(|v| v.as_i64()) {
