@@ -219,7 +219,7 @@ jobs:
             type=sha,format=short
 
       - name: Build & push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -282,7 +282,7 @@ jobs:
             type=sha,format=short
 
       - name: Build & push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: docker-sandbox
           file: docker-sandbox/Dockerfile.base
@@ -341,7 +341,7 @@ jobs:
             type=sha,format=short
 
       - name: Build & push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: docker-sandbox
           file: docker-sandbox/Dockerfile
@@ -395,7 +395,7 @@ jobs:
             type=sha,format=short
 
       - name: Build & push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: deploy
           file: deploy/Dockerfile
