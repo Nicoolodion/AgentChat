@@ -37,6 +37,13 @@ export type ProviderConfig = {
   /** Extra HTTP headers sent with every request (e.g. x-cmd-zdr for CommandCode). */
   headers?: Record<string, string>;
   /**
+   * Global enable switch. `false` deactivates the provider for everyone,
+   * including admins: it is hidden from every model picker, excluded from
+   * catalog fetching/routing/default-namespace logic, and rejected at runtime.
+   * Omitted/true keeps the provider active (subject to having an API key).
+   */
+  enabled?: boolean;
+  /**
    * Restrict this provider to the configured admin account. Admin-only
    * providers and their models are hidden from every other user's model picker
    * and rejected by the user-facing completion/agent routes.
@@ -87,7 +94,9 @@ export function getProviderBehaviors(type: string | undefined): ProviderTypeBeha
 /** A provider config joined with its derived behavior flags + active state. */
 export type ResolvedProvider = {
   config: ProviderConfig;
-  /** apiKey resolved (incl. apiKeyEnv) and non-empty. */
+  /** Global enable switch (default true; explicit `enabled: false` deactivates). */
+  enabled: boolean;
+  /** apiKey resolved (incl. apiKeyEnv) and non-empty. Key presence only — independent of `enabled`. */
   active: boolean;
   behaviors: ProviderTypeBehaviors;
 };

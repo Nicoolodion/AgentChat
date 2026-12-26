@@ -1,21 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { env } from "@/lib/env";
 
 import {
   buildResolvedProviders,
   createAnthropicCompatClient,
   defaultNamespaceProviderFor,
   describeCompletionError,
+  fetchAllModels,
   fetchProviderModels,
   getOpenAIClientForModel,
   getProviderBehaviors,
   hasModelBehaviorWith,
   isAuthError,
   isModelAllowedForViewerWith,
+  isProviderAllowedForViewer,
   isZdrNoProvidersError,
   listProviders,
   matchModelFormatOverride,
   normalizeDefaultModel,
   normalizeModelIdFor,
+  requireProviderForModel,
   resolveApiModelIdFor,
   resolveProviderWireFormat,
   resolveProviderWith,
@@ -39,6 +47,7 @@ function makeProvider(
   };
   return {
     config,
+    enabled: config.enabled !== false,
     active: Boolean(config.apiKey),
     behaviors: getProviderBehaviors(config.type),
   };
@@ -138,6 +147,19 @@ describe("buildResolvedProviders", () => {
     );
     expect(missing[0].active).toBe(false);
   });
+
+  it("defaults enabled to true and keeps active as key presence when disabled", () => {
+    const resolved = buildResolvedProviders(
+      [
+        { ...nanogptSeed(), enabled: false },
+        neuralwattSeed(),
+      ],
+      [],
+    );
+    expect(resolved[0].enabled).toBe(false);
+    expect(resolved[0].active).toBe(true);
+    expect(resolved[1].enabled).toBe(true);
+  });
 });
 
 describe("normalizeModelIdFor (legacy normalizeDefaultModel contract)", () => {
@@ -173,6 +195,19 @@ describe("normalizeModelIdFor (legacy normalizeDefaultModel contract)", () => {
   it("leaves bare ids untouched when nothing is active", () => {
     const providers = [{ ...makeProvider(neuralwattSeed()), active: false }];
     expect(normalizeModelIdFor(providers, "kimi")).toBe("kimi");
+  });
+
+  it("excludes globally disabled providers from single-provider auto-prefixing", () => {
+    const disabledOnly = [
+      makeProvider({ ...neuralwattSeed(), enabled: false }),
+    ];
+    expect(normalizeModelIdFor(disabledOnly, "kimi")).toBe("kimi");
+
+    const oneEnabled = [
+      makeProvider({ ...neuralwattSeed(), enabled: false }),
+      makeProvider(commandcodeSeed()),
+    ];
+    expect(normalizeModelIdFor(oneEnabled, "deepseek")).toBe("cmd:deepseek");
   });
 });
 
@@ -222,6 +257,19 @@ describe("resolveProviderWith / resolveApiModelIdFor", () => {
 
   it("prefers the prefix-less provider as default namespace among several", () => {
     expect(defaultNamespaceProviderFor(providers)?.config.id).toBe("nanogpt");
+  });
+
+  it("ignores globally disabled providers as default namespace", () => {
+    const disabledDefault = [
+      makeProvider({ ...nanogptSeed(), enabled: false }),
+      makeProvider(neuralwattSeed()),
+    ];
+    expect(defaultNamespaceProviderFor(disabledDefault)?.config.id).toBe("neuralwatt");
+    expect(
+      defaultNamespaceProviderFor([
+        makeProvider({ ...nanogptSeed(), enabled: false }),
+      ]),
+    ).toBeNull();
   });
 });
 
@@ -277,6 +325,15 @@ describe("listProviders", () => {
     expect(listProviders(true).map((p) => p.id)).toEqual(["nanogpt", "neuralwatt"]);
     expect(listProviders(false).map((p) => p.id)).toEqual(["neuralwatt"]);
   });
+
+  it("hides globally disabled providers from admins and non-admins", () => {
+    setProvidersForTests([
+      makeProvider({ ...nanogptSeed(), enabled: false }),
+      makeProvider(neuralwattSeed()),
+    ]);
+    expect(listProviders(true).map((p) => p.id)).toEqual(["neuralwatt"]);
+    expect(listProviders(false).map((p) => p.id)).toEqual(["neuralwatt"]);
+  });
 });
 
 describe("admin-only provider visibility", () => {
@@ -301,6 +358,52 @@ describe("admin-only provider visibility", () => {
 
   it("allows models from shared providers", () => {
     expect(isModelAllowedForViewerWith(providers, "gpt-4o", false)).toBe(true);
+  });
+});
+
+describe("global provider deactivation", () => {
+  it("rejects disabled provider routes for admins and non-admins", () => {
+    const providers = [
+      makeProvider({ ...nanogptSeed(), enabled: false }),
+      makeProvider(commandcodeSeed()),
+    ];
+    expect(
+      isModelAllowedForViewerWith(providers, "cmd:deepseek/deepseek-v4-flash", true),
+    ).toBe(true);
+    const disabledCmd = [
+      makeProvider(nanogptSeed()),
+      makeProvider({ ...commandcodeSeed(), enabled: false }),
+    ];
+    expect(
+      isModelAllowedForViewerWith(disabledCmd, "cmd:deepseek/deepseek-v4-flash", true),
+    ).toBe(false);
+    expect(
+      isModelAllowedForViewerWith(disabledCmd, "cmd:deepseek/deepseek-v4-flash", false),
+    ).toBe(false);
+  });
+
+  it("keeps unknown/unroutable model ids allowed for backwards compatibility", () => {
+    const disabledOnly = [
+      makeProvider({ ...nanogptSeed(), enabled: false }),
+    ];
+    expect(isModelAllowedForViewerWith(disabledOnly, "some-bare-model", true)).toBe(true);
+    expect(isModelAllowedForViewerWith(disabledOnly, "some-bare-model", false)).toBe(true);
+  });
+
+  it("isProviderAllowedForViewer treats disabled as unusable for admins", () => {
+    expect(
+      isProviderAllowedForViewer(makeProvider({ ...nanogptSeed(), enabled: false }), true),
+    ).toBe(false);
+    expect(isProviderAllowedForViewer(makeProvider(nanogptSeed()), true)).toBe(true);
+  });
+
+  it("requires an enabled provider even when an API key exists", () => {
+    setProvidersForTests([
+      makeProvider({ ...commandcodeSeed(), enabled: false }),
+    ]);
+    expect(() => requireProviderForModel("cmd:model")).toThrow(/disabled/i);
+    expect(() => getOpenAIClientForModel("cmd:model")).toThrow(/disabled/i);
+    setProvidersForTests([]);
   });
 });
 
@@ -355,6 +458,52 @@ describe("fetchProviderModels", () => {
     ));
     const models = await fetchProviderModels(makeProvider(nanogptSeed()));
     expect(models.map((m) => m.id)).toEqual(["gpt-4o"]);
+  });
+
+  it("returns an empty list for a globally disabled provider without fetching", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const models = await fetchProviderModels(
+      makeProvider({ ...commandcodeSeed(), enabled: false }),
+    );
+    expect(models).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("fetchAllModels default fallback guard", () => {
+  afterEach(() => {
+    setProvidersForTests([]);
+    vi.unstubAllGlobals();
+  });
+
+  it("does not leak a disabled provider's configured default as a placeholder", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "providers-test-"));
+    const file = join(dir, "providers.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        providers: [
+          {
+            id: "nanogpt",
+            displayName: "NanoGPT",
+            baseUrl: "https://nano-gpt.test/v1",
+            apiKey: "ng-key",
+            enabled: false,
+          },
+        ],
+      }),
+    );
+    const previous = env.PROVIDERS_CONFIG_PATH;
+    env.PROVIDERS_CONFIG_PATH = file;
+    try {
+      await expect(fetchAllModels(undefined, { isAdmin: true })).resolves.toEqual([]);
+      await expect(fetchAllModels(undefined, { isAdmin: false })).resolves.toEqual([]);
+    } finally {
+      if (previous === undefined) delete env.PROVIDERS_CONFIG_PATH;
+      else env.PROVIDERS_CONFIG_PATH = previous;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -448,6 +597,23 @@ describe("validateProviderEntries (admin save path)", () => {
     expect(shared.ok).toBe(true);
     if (!shared.ok) return;
     expect(shared.entries[0].adminOnly).toBeUndefined();
+  });
+
+  it("persists enabled:false compactly and omits the default/true value", () => {
+    const disabled = validateProviderEntries([{ ...base, enabled: false }]);
+    expect(disabled.ok).toBe(true);
+    if (!disabled.ok) return;
+    expect(disabled.entries[0].enabled).toBe(false);
+
+    const enabled = validateProviderEntries([{ ...base, enabled: true }]);
+    expect(enabled.ok).toBe(true);
+    if (!enabled.ok) return;
+    expect(enabled.entries[0].enabled).toBeUndefined();
+
+    const omitted = validateProviderEntries([base]);
+    expect(omitted.ok).toBe(true);
+    if (!omitted.ok) return;
+    expect(omitted.entries[0].enabled).toBeUndefined();
   });
 });
 

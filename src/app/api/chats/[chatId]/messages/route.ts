@@ -38,6 +38,7 @@ import { runAgentExecution } from "@/lib/agent/orchestrator";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { toClientSession } from "@/lib/agent/session-view";
 import { sandboxCreateWorkspace, sandboxFileWrite } from "@/lib/agent/sandbox";
+import { createHostWorkspace } from "@/lib/agent/workspace";
 import { activeAgents, agentSignals, claimAgentSessionForRun, clearGracefulStop } from "@/lib/agent/runner-store";
 import { endLiveRun } from "@/lib/agent/live-state";
 
@@ -614,6 +615,13 @@ export async function POST(
 
 // ── Agent Mode Handler ───────────────────────────────────────────────────────
 
+class AgentAttachmentStageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentAttachmentStageError";
+  }
+}
+
 async function handleAgentMessage(input: {
   request: Request;
   auth: { userId: string; userKey: Buffer };
@@ -655,13 +663,13 @@ async function handleAgentMessage(input: {
 
   try {
     // Find or create/reset agent session (upsert avoids unique constraint violation on chatId)
-    const agentSession = await prisma.agentSession.upsert({
+    let agentSession = await prisma.agentSession.upsert({
       where: { chatId },
       create: {
         chatId,
         userId: auth.userId,
         status: "idle",
-        workspacePath: `/workspace/${chatId}`,
+        workspacePath: "",
       },
       // Do NOT write `status: "idle"` here — a concurrent/live run may already
       // be thinking/executing and this upsert must not clobber it. The atomic
@@ -687,6 +695,15 @@ async function handleAgentMessage(input: {
     }
 
     const sessionId = agentSession.id;
+
+    // Ensure the host workspace exists keyed by the agent session id, and keep
+    // the stored workspacePath consistent with every read/write helper.
+    const hostWorkspacePath = await createHostWorkspace(sessionId).catch(() => "");
+    if (hostWorkspacePath && agentSession.workspacePath !== hostWorkspacePath) {
+      agentSession = await prisma.agentSession
+        .update({ where: { id: sessionId }, data: { workspacePath: hostWorkspacePath } })
+        .catch(() => ({ ...agentSession, workspacePath: hostWorkspacePath }));
+    }
 
     // Ensure workspace directories exist in sandbox
     try {
@@ -742,7 +759,10 @@ async function handleAgentMessage(input: {
           kind: meta.kind,
         });
       } catch (err) {
-        console.warn("[Agent] Failed to copy attachment to workspace:", attachmentId, err);
+        console.error("[Agent] Failed to copy attachment to workspace:", attachmentId, err);
+        throw new AgentAttachmentStageError(
+          "Failed to stage an attached file in the session workspace. Please retry.",
+        );
       }
     }
 
@@ -808,7 +828,15 @@ async function handleAgentMessage(input: {
         .update({ where: { id: sessionId }, data: { status: "idle" } })
         .catch(() => undefined);
       agentLaunchLock.delete(chatId);
-      return NextResponse.json({ error: "Failed to start agent run." }, { status: 500 });
+      return NextResponse.json(
+        {
+          error:
+            setupErr instanceof AgentAttachmentStageError
+              ? setupErr.message
+              : "Failed to start agent run.",
+        },
+        { status: 500 },
+      );
     }
 
     const stream = new ReadableStream({
@@ -971,7 +999,7 @@ async function handleAgentMessage(input: {
         });
 
         sendSseEvent(controller, "done", {
-          session: updatedSession,
+          session: updatedSession ? toClientSession(updatedSession) : null,
           artifacts: artifacts.map((a) => ({
             id: a.id,
             sessionId: a.sessionId,
@@ -1053,7 +1081,9 @@ async function handleAgentMessage(input: {
             .catch(() => null);
           sendSseEvent(controller, "error", { message: "Stopped by user" });
           sendSseEvent(controller, "done", {
-            session: finalSession ?? { ...agentSession!, status: "idle" },
+            session: finalSession
+              ? toClientSession(finalSession)
+              : toClientSession({ ...agentSession!, status: "idle" }),
             artifacts: artifactsPayload,
             meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
           });
@@ -1069,7 +1099,9 @@ async function handleAgentMessage(input: {
             .catch(() => null);
           sendSseEvent(controller, "error", { message: "Agent execution failed" });
           sendSseEvent(controller, "done", {
-            session: finalSession ?? { ...agentSession!, status: "error" },
+            session: finalSession
+              ? toClientSession(finalSession)
+              : toClientSession({ ...agentSession!, status: "error" }),
             artifacts: artifactsPayload,
             meta: { totalToolCalls: completionResult?.toolCallsCount ?? 0, totalDurationMs: completionResult?.runDurationMs ?? 0 },
           });

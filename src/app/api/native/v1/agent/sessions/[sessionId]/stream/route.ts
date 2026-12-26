@@ -1,7 +1,12 @@
 import { prisma } from "@/lib/prisma";
+import { getChatDetailForUser } from "@/lib/chat-store";
 import { getLiveSnapshot, subscribeLiveRun } from "@/lib/agent/live-state";
 import { getChatWriteBlock } from "@/lib/native/ownership";
-import { toNativeArtifact, toNativeSessionInfo } from "@/lib/native/cloud-mode";
+import {
+  toNativeArtifact,
+  toNativeSessionInfo,
+  toNativeTranscriptMessage,
+} from "@/lib/native/cloud-mode";
 import { nativeError, requireNativeRequest } from "@/lib/native/http";
 import { safeCloseStream, sseResponseHeaders, writeSseSync } from "@/lib/native/sse";
 
@@ -41,7 +46,9 @@ export async function GET(
     const stream = new ReadableStream({
       start(controller) {
         let closed = false;
-        let lastSeenToolTs = new Date(0);
+        const replayedStarts = new Set<string>();
+        const replayedOutputs = new Set<string>();
+        const replayedDone = new Set<string>();
         let lastVersion = -1;
         let lastStatus = "";
         const subscription: { current?: () => void } = {};
@@ -63,13 +70,15 @@ export async function GET(
         };
 
         const emitNewToolCalls = async () => {
+          // Deterministic replay: createdAt + id order, and each call's
+          // start/output/done is emitted at most once even when several rows
+          // share a millisecond timestamp or finish out of order.
           const calls = await prisma.agentToolCall.findMany({
-            where: { sessionId, createdAt: { gt: lastSeenToolTs } },
-            orderBy: { createdAt: "asc" },
-            take: 200,
+            where: { sessionId },
+            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            take: 1000,
           });
           for (const call of calls) {
-            lastSeenToolTs = call.createdAt;
             let args: Record<string, unknown> = {};
             try {
               const parsed = JSON.parse(call.arguments || "{}");
@@ -77,20 +86,29 @@ export async function GET(
             } catch {
               args = {};
             }
-            emit("replay_tool_start", {
-              toolCallId: call.id,
-              toolName: call.toolName,
-              arguments: args,
-              timestamp: call.createdAt.getTime(),
-            });
-            if (call.result) {
-              emit("replay_tool_output", {
+            if (!replayedStarts.has(call.id)) {
+              replayedStarts.add(call.id);
+              emit("replay_tool_start", {
                 toolCallId: call.id,
-                output: call.result,
+                toolName: call.toolName,
+                arguments: args,
                 timestamp: call.createdAt.getTime(),
               });
             }
-            if (call.status !== "running" && call.status !== "pending") {
+            if (call.result && !replayedOutputs.has(call.id)) {
+              replayedOutputs.add(call.id);
+              emit("replay_tool_output", {
+                toolCallId: call.id,
+                output: call.result,
+                timestamp: (call.completedAt ?? call.createdAt).getTime(),
+              });
+            }
+            if (
+              call.status !== "running" &&
+              call.status !== "pending" &&
+              !replayedDone.has(call.id)
+            ) {
+              replayedDone.add(call.id);
               emit("replay_tool_done", {
                 toolCallId: call.id,
                 toolName: call.toolName,
@@ -116,10 +134,26 @@ export async function GET(
           if (ACTIVE.includes(cur.status)) return false;
           await emitNewToolCalls();
           const toolCount = await prisma.agentToolCall.count({ where: { sessionId } });
+          const detail = await getChatDetailForUser(
+            ctx.auth.userId,
+            cur.chatId,
+            ctx.auth.userKey,
+          ).catch(() => null);
+          let assistantMessage;
+          if (detail) {
+            for (let i = detail.messages.length - 1; i >= 0; i--) {
+              const msg = detail.messages[i];
+              if (msg?.role === "assistant") {
+                assistantMessage = toNativeTranscriptMessage(msg);
+                break;
+              }
+            }
+          }
           emit("done", {
             session: toNativeSessionInfo(cur, cur.chatId),
             artifacts: cur.artifacts.map(toNativeArtifact),
             meta: { totalToolCalls: toolCount, totalDurationMs: 0 },
+            ...(assistantMessage ? { assistantMessage } : {}),
           });
           close();
           return true;

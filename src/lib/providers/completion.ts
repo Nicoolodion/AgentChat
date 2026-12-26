@@ -162,6 +162,11 @@ export async function createWithZdrFallback<T>(
   run: (client: OpenAI) => Promise<T>,
   opts?: { wireFormat?: WireFormat },
 ): Promise<{ result: T; zdrFallback: boolean }> {
+  if (provider.enabled === false) {
+    throw new Error(
+      `Provider "${provider.config.displayName}" is disabled in the provider config — enable it to use its models.`,
+    );
+  }
   try {
     return { result: await run(getClientFor(provider, { wireFormat: opts?.wireFormat })), zdrFallback: false };
   } catch (error) {
@@ -301,10 +306,15 @@ export async function streamCompletionWithCallbacks(
   // Normalize at the routing boundary so bare model ids stored before
   // normalization (or configured without a prefix) still route correctly.
   const resolvedModel = normalizeDefaultModel(input.model);
+  const route = resolveProviderForModel(resolvedModel);
+  if (route?.provider.enabled === false) {
+    throw new Error(
+      `Provider "${route.provider.config.displayName}" is disabled in the provider config — enable it to use model "${resolvedModel}".`,
+    );
+  }
   if (input.viewerIsAdmin === false && !isModelAllowedForViewer(resolvedModel, false)) {
     throw new Error(`Model "${resolvedModel}" is not available to your account.`);
   }
-  const route = resolveProviderForModel(resolvedModel);
   if (!route || !route.provider.active) {
     throw new Error(
       `No active provider configured for model "${resolvedModel}" — check data/providers.json or the provider API-key env vars.`,
@@ -600,7 +610,7 @@ export async function generateChatTitle({
   for (const titleModel of candidates) {
     if (viewerIsAdmin === false && !isModelAllowedForViewer(titleModel, false)) continue;
     const route = resolveProviderForModel(titleModel);
-    if (!route || !route.provider.active) continue;
+    if (!route || route.provider.enabled === false || !route.provider.active) continue;
 
     const apiModel = route.apiModelId;
     const wireFormat = await resolveWireFormatForModel(titleModel);

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { agentSignals, requestGracefulStop } from "@/lib/agent/runner-store";
 import { nativeError, nativeJson, requireNativeRequest, toNativeErrorResponse } from "@/lib/native/http";
 import { getChatWriteBlock } from "@/lib/native/ownership";
+import { cancelHandoffContinuationsForChat } from "@/lib/native/handoffs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -39,7 +40,12 @@ export async function POST(
         requestGracefulStop(sessionId);
         return nativeJson({ stopped: true, graceful: true }, 200);
       }
-      return nativeJson({ stopped: false, graceful: true }, 200);
+      // No live run yet, but a pending auto-continuation may still be queued.
+      const cancelled = await cancelHandoffContinuationsForChat(session.chatId).catch(() => 0);
+      return nativeJson(
+        { stopped: cancelled > 0, graceful: true, ...(cancelled > 0 ? { continuationCancelled: true } : {}) },
+        200,
+      );
     }
 
     const ac = agentSignals.get(sessionId);
@@ -50,7 +56,13 @@ export async function POST(
         data: { status: "error", error: "Cancelled (session stopped)" },
       })
       .catch(() => undefined);
-    return nativeJson({ stopped: true }, 200);
+    // Durable stop: cancel any pending/started handoff continuation for this
+    // chat so the sweeper/retry path can never resume it after the user stop.
+    const cancelled = await cancelHandoffContinuationsForChat(session.chatId).catch(() => 0);
+    return nativeJson(
+      { stopped: true, ...(cancelled > 0 ? { continuationCancelled: true } : {}) },
+      200,
+    );
   } catch (error) {
     return toNativeErrorResponse(error, "native-agent-stop");
   }

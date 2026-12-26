@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use reqwest::blocking::Client as BlockingClient;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -16,7 +17,7 @@ use agentchat_core::checkpoint::CheckpointStore;
 use agentchat_core::computer::{X11CommandBackend, ComputerUseBackend};
 use agentchat_core::engine::{
     run_turn, EngineEvent, EngineHost, ModelDelta, ModelGateway, ModelRequest, ModelResponse,
-    TurnInput,
+    TurnAttachment, TurnFailure, TurnInput,
 };
 use agentchat_core::mcp::{McpClient, McpServerConfig};
 use agentchat_core::permissions::{
@@ -25,6 +26,9 @@ use agentchat_core::permissions::{
 use agentchat_core::protocol::{TranscriptUsage, NATIVE_PROTOCOL_HEADER, NATIVE_PROTOCOL_VERSION};
 use agentchat_core::store::now_iso;
 use agentchat_core::tools::{LocalToolExecutor, ToolResult, Workspace};
+
+const MAX_ATTACHMENT_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_ATTACHMENT_TOTAL_IMAGE_BYTES: usize = 14 * 1024 * 1024;
 
 use crate::api::api_call;
 use crate::state::{AppState, RunControl, StoredAuth};
@@ -202,22 +206,40 @@ fn send_inference_request(
     payload: &Value,
 ) -> Result<reqwest::blocking::Response, String> {
     let mut auth = blocking_current_auth(state)?;
-    for attempt in 0..2 {
+    let mut refreshed = false;
+    let mut transport_attempts = 0u32;
+    loop {
         if abort.load(Ordering::Relaxed) {
             return Err("Run cancelled by user.".into());
         }
         let url = format!("{}/api/native/v1/inference/chat", trim_base(&auth.base_url));
-        let res = blocking_stream_client()?
+        let sent = blocking_stream_client()?
             .post(url)
             .header(NATIVE_PROTOCOL_HEADER, NATIVE_PROTOCOL_VERSION.to_string())
             .header("Accept", "text/event-stream")
             .header("x-session-id", chat_id)
             .bearer_auth(&auth.access_token)
             .json(payload)
-            .send()
-            .map_err(|e| format!("inference request failed: {e}"))?;
+            .send();
+        let res = match sent {
+            Ok(res) => res,
+            Err(e) => {
+                if abort.load(Ordering::Relaxed) {
+                    return Err("Run cancelled by user.".into());
+                }
+                transport_attempts += 1;
+                if transport_attempts < 3 {
+                    std::thread::sleep(Duration::from_millis(400 * u64::from(transport_attempts)));
+                    continue;
+                }
+                return Err(format!(
+                    "inference request failed after {transport_attempts} attempts: {e}. Check the server URL/network and that the native API is enabled."
+                ));
+            }
+        };
         let status = res.status().as_u16();
-        if status == 401 && attempt == 0 {
+        if status == 401 && !refreshed {
+            refreshed = true;
             let body: Value = res.json().unwrap_or(Value::Null);
             let code = body
                 .pointer("/error/code")
@@ -243,9 +265,7 @@ fn send_inference_request(
         }
         return Ok(res);
     }
-    Err("Inference request failed after token refresh".into())
 }
-
 impl ModelGateway for GatewayModelGateway {
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, String> {
         let mut stream = |_: ModelDelta| {};
@@ -715,7 +735,7 @@ impl EngineHost for LocalEngineHost {
                 let mut payload = json!({
                     "parentLocalChatId": self.chat_id,
                     "prompt": prompt,
-                    "wakeOnComplete": args.get("wakeOnComplete").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "wakeOnComplete": args.get("wakeOnComplete").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
                 if let Some(title) = args.get("title").and_then(|v| v.as_str()) {
                     if !title.trim().is_empty() {
@@ -824,7 +844,8 @@ impl EngineHost for LocalEngineHost {
             .unwrap_or_default();
         let mut policy = EffectivePolicy::new(PermissionMode::AcceptEdits, ceiling);
         let workspace = Workspace::new(self.state.workspace_dir(&self.chat_id))?;
-        let tools = LocalToolExecutor::new(Workspace::new(self.state.workspace_dir(&self.chat_id))?);
+        let tools = LocalToolExecutor::new(workspace.clone());
+        let manifest = build_workspace_manifest(&workspace);
         let outcome = run_turn(
             &TurnInput {
                 chat_id: format!("{}#sub", self.chat_id),
@@ -834,15 +855,16 @@ impl EngineHost for LocalEngineHost {
                 reasoning_effort: None,
                 max_iterations: 6,
                 system_prompt: None,
-                workspace_manifest: None,
+                workspace_manifest: manifest,
+                attachments: Vec::new(),
             },
             &child_host,
             self.gateway.as_ref(),
             &tools,
             &mut policy,
             Some(self.computer.as_ref()),
-        )?;
-        let _ = workspace;
+        )
+        .map_err(|failure| failure.message)?;
         Ok(outcome.content)
     }
 }
@@ -968,23 +990,218 @@ fn build_extra_tools(
 }
 
 fn build_workspace_manifest(workspace: &Workspace) -> Option<String> {
-    let upload = workspace.root.join("upload");
-    let entries = std::fs::read_dir(&upload).ok()?;
-    let mut lines = Vec::new();
-    for entry in entries.flatten() {
-        if entry.path().is_file() {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            lines.push(format!("- upload/{} ({} bytes)", entry.file_name().to_string_lossy(), size));
+    let mut out = String::from(
+        "Workspace directories (use these relative paths only): upload/ (user-provided files), \
+output/ (deliverables), temp/ (scratch).",
+    );
+    let mut listed_any = false;
+    for dir_name in ["upload", "output", "temp"] {
+        let dir = workspace.root.join(dir_name);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        let mut lines = Vec::new();
+        for entry in items {
+            let path = entry.path();
+            if path.is_file() {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                lines.push(format!(
+                    "- {dir_name}/{} ({size} bytes)",
+                    entry.file_name().to_string_lossy()
+                ));
+            } else if path.is_dir() {
+                lines.push(format!(
+                    "- {dir_name}/{}/",
+                    entry.file_name().to_string_lossy()
+                ));
+            }
+            if lines.len() >= 100 {
+                lines.push("- …".into());
+                break;
+            }
+        }
+        if !lines.is_empty() {
+            listed_any = true;
+            out.push_str(&format!("\n{dir_name}/:\n{}", lines.join("\n")));
         }
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "Files currently in the workspace upload/ directory:\n{}",
-            lines.join("\n")
-        ))
+    if !listed_any {
+        out.push_str("\nNo files are currently present in upload/, output/ or temp/.");
     }
+    Some(out)
+}
+
+fn attachment_image_mime(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn is_supported_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+fn load_local_attachments(
+    workspace: &Workspace,
+    attachments: &[String],
+) -> (Vec<TurnAttachment>, Vec<Value>) {
+    let mut turn_attachments = Vec::new();
+    let mut refs = Vec::new();
+    let mut total_image_bytes = 0usize;
+    for rel in attachments {
+        let Ok(full) = workspace.resolve_existing(rel) else {
+            continue;
+        };
+        if !full.is_file() {
+            continue;
+        }
+        let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+        let name = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime = attachment_image_mime(rel)
+            .map(|m| m.to_string())
+            .or_else(|| agentchat_core::sync::guess_mime(&full))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let mut data_url = None;
+        if is_supported_image_mime(&mime)
+            && size <= MAX_ATTACHMENT_IMAGE_BYTES
+            && total_image_bytes.saturating_add(size as usize) <= MAX_ATTACHMENT_TOTAL_IMAGE_BYTES
+        {
+            if let Ok(bytes) = std::fs::read(&full) {
+                data_url = Some(format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                ));
+                total_image_bytes += bytes.len();
+            }
+        }
+        refs.push(json!({
+            "name": name.clone(),
+            "path": rel.clone(),
+            "mimeType": mime.clone(),
+            "size": size,
+        }));
+        turn_attachments.push(TurnAttachment {
+            name,
+            path: rel.clone(),
+            mime_type: mime,
+            size,
+            data_url,
+        });
+    }
+    (turn_attachments, refs)
+}
+
+fn is_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || trimmed == "New chat"
+}
+
+fn maybe_generate_title(
+    state: &AppState,
+    chat_id: &str,
+    prompt: &str,
+    assistant_content: &str,
+    attachment_refs: &[Value],
+    hidden_prompt: bool,
+) -> Option<String> {
+    if hidden_prompt {
+        return None;
+    }
+    let settings = state.settings_snapshot();
+    if !settings.auto_title {
+        return None;
+    }
+    {
+        let store = state.store.lock().unwrap();
+        let chat = store.get_chat(chat_id).ok().flatten()?;
+        if !is_placeholder_title(&chat.title) {
+            return None;
+        }
+    }
+    let user_message = if attachment_refs.is_empty() {
+        prompt.to_string()
+    } else {
+        let names: Vec<String> = attachment_refs
+            .iter()
+            .filter_map(|a| a.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect();
+        if names.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{prompt}\n\nAttached files: {}", names.join(", "))
+        }
+    };
+    let user_message = user_message.chars().take(20_000).collect::<String>();
+    let assistant_message = assistant_content
+        .trim()
+        .chars()
+        .take(40_000)
+        .collect::<String>();
+    let mut title: Option<String> = None;
+    if !user_message.trim().is_empty() && !assistant_message.is_empty() {
+        let mut body = json!({
+            "userMessage": user_message,
+            "assistantMessage": assistant_message,
+        });
+        let title_model = state
+            .bootstrap
+            .lock()
+            .unwrap()
+            .title_model
+            .clone()
+            .filter(|m| !m.trim().is_empty());
+        if let Some(model) = title_model {
+            body["model"] = json!(model);
+        }
+        if let Ok(resp) = blocking_api(
+            state,
+            Method::POST,
+            "/api/native/v1/inference/title",
+            Some(&body),
+        ) {
+            if let Some(generated) = resp.get("title").and_then(|v| v.as_str()) {
+                let generated = generated.trim();
+                if !generated.is_empty() {
+                    title = Some(generated.chars().take(80).collect());
+                }
+            }
+        }
+    }
+    if title.is_none() {
+        let fallback: String = prompt.trim().chars().take(60).collect();
+        if !fallback.is_empty() {
+            title = Some(fallback);
+        }
+    }
+    let title = title?;
+    let store = state.store.lock().unwrap();
+    let chat = store.get_chat(chat_id).ok().flatten()?;
+    if !is_placeholder_title(&chat.title) {
+        return None;
+    }
+    store
+        .update_chat(chat_id, Some(&title), None, None, None, None, None, None)
+        .ok()
+        .flatten()
+        .map(|c| c.title)
 }
 
 fn connect_mcp_servers(
@@ -1034,6 +1251,7 @@ fn run_local_turn_blocking(
     chat_id: String,
     prompt: String,
     hidden_prompt: bool,
+    attachments: Vec<String>,
     abort: Arc<AtomicBool>,
     approvals: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<ApprovalDecision>>>>,
 ) -> Result<Value, String> {
@@ -1054,12 +1272,42 @@ fn run_local_turn_blocking(
         .unwrap_or_default();
     let allow_cloud_tasks = ceiling.allow_cloud_tasks;
     let allow_mcp = ceiling.allow_mcp;
+    let model = if chat.model.trim().is_empty() {
+        let cached_default = state
+            .bootstrap
+            .lock()
+            .unwrap()
+            .default_model
+            .clone()
+            .filter(|m| !m.trim().is_empty());
+        cached_default.unwrap_or_else(|| settings.default_model.clone())
+    } else {
+        chat.model.clone()
+    };
+    if model.trim().is_empty() {
+        return Err(
+            "No model is selected for this chat. Choose a model or set a default model in settings."
+                .into(),
+        );
+    }
     let _ = blocking_current_auth(&state)?;
     let workspace_dir = state.workspace_dir(&chat_id);
     let workspace = Workspace::new(&workspace_dir)?;
-    let tools = LocalToolExecutor::new(Workspace::new(&workspace_dir)?);
+    let tools = LocalToolExecutor::new(workspace.clone());
+    let (turn_attachments, attachment_refs) = load_local_attachments(&workspace, &attachments);
+    let tool_payload = if attachment_refs.is_empty() {
+        None
+    } else {
+        Some(json!({ "attachments": attachment_refs }).to_string())
+    };
     let checkpoints = CheckpointStore::new(state.data_dir.join("checkpoints"))?;
-    let checkpoint = checkpoints.create(&chat_id, &workspace).ok();
+    let checkpoint_messages = {
+        let store = state.store.lock().unwrap();
+        store.list_messages(&chat_id)?
+    };
+    let checkpoint = checkpoints
+        .create(&chat_id, &workspace, &checkpoint_messages)
+        .ok();
     let _ = app.emit(
         "agent://event",
         json!({"chatId": chat_id, "event": {"type": "status", "status": "thinking"}, "checkpoint": checkpoint}),
@@ -1071,12 +1319,17 @@ fn run_local_turn_blocking(
     {
         let store = state.store.lock().unwrap();
         store.append_message(
-            &chat_id, "user", &prompt, None, &[], &[], None, &[], None, hidden_prompt,
+            &chat_id,
+            "user",
+            &prompt,
+            None,
+            &[],
+            &[],
+            tool_payload.as_deref(),
+            &[],
+            None,
+            hidden_prompt,
         )?;
-        if !hidden_prompt && (chat.title == "New chat" || chat.title.trim().is_empty()) {
-            let title: String = prompt.chars().take(60).collect();
-            let _ = store.update_chat(&chat_id, Some(&title), None, None, None, None, None, None);
-        }
     }
 
     let gateway = Arc::new(GatewayModelGateway {
@@ -1095,17 +1348,6 @@ fn run_local_turn_blocking(
         }
     }
 
-    let model = if chat.model.trim().is_empty() {
-        state
-            .bootstrap
-            .lock()
-            .unwrap()
-            .default_model
-            .clone()
-            .unwrap_or(settings.default_model.clone())
-    } else {
-        chat.model.clone()
-    };
     let host = LocalEngineHost {
         app: app.clone(),
         chat_id: chat_id.clone(),
@@ -1141,7 +1383,15 @@ fn run_local_turn_blocking(
         }
         msgs.into_iter()
             .filter(|m| m.role == "user" || m.role == "assistant")
-            .map(|m| json!({"role": m.role, "content": m.content}))
+            .map(|m| {
+                let mut value = json!({"role": m.role, "content": m.content});
+                if let Some(payload) = m.tool_payload {
+                    if !payload.trim().is_empty() {
+                        value["tool_payload"] = json!(payload);
+                    }
+                }
+                value
+            })
             .collect::<Vec<Value>>()
     };
 
@@ -1149,13 +1399,14 @@ fn run_local_turn_blocking(
     let result = run_turn(
         &TurnInput {
             chat_id: chat_id.clone(),
-            model,
+            model: model.clone(),
             user_message: prompt.clone(),
             prior_messages,
             reasoning_effort: Some(reasoning_effort),
             max_iterations: 12,
             system_prompt: None,
             workspace_manifest: manifest,
+            attachments: turn_attachments,
         },
         &host,
         gateway.as_ref(),
@@ -1170,22 +1421,46 @@ fn run_local_turn_blocking(
     );
     state.mcp.lock().unwrap().clear();
 
+    let title = match &result {
+        Ok(outcome) => maybe_generate_title(
+            &state,
+            &chat_id,
+            &prompt,
+            &outcome.content,
+            &attachment_refs,
+            hidden_prompt,
+        ),
+        Err(failure) if failure.cancelled && !failure.partial.content.trim().is_empty() => {
+            maybe_generate_title(
+                &state,
+                &chat_id,
+                &prompt,
+                &failure.partial.content,
+                &attachment_refs,
+                hidden_prompt,
+            )
+        }
+        Err(_) => None,
+    };
+
     match result {
         Ok(outcome) => {
             let tool_calls = outcome.tool_calls.clone();
-            let store = state.store.lock().unwrap();
-            store.append_message(
-                &chat_id,
-                "assistant",
-                &outcome.content,
-                outcome.reasoning.as_deref(),
-                &outcome.content_segments,
-                &outcome.reasoning_segments,
-                None,
-                &tool_calls,
-                outcome.usage.as_ref(),
-                false,
-            )?;
+            {
+                let store = state.store.lock().unwrap();
+                store.append_message(
+                    &chat_id,
+                    "assistant",
+                    &outcome.content,
+                    outcome.reasoning.as_deref(),
+                    &outcome.reasoning_segments,
+                    &outcome.content_segments,
+                    None,
+                    &tool_calls,
+                    outcome.usage.as_ref(),
+                    false,
+                )?;
+            }
             let _ = app.emit(
                 "agent://complete",
                 json!({
@@ -1195,17 +1470,62 @@ fn run_local_turn_blocking(
                     "reasoning": outcome.reasoning,
                     "toolCalls": tool_calls,
                     "usage": outcome.usage,
-                    "durationMs": outcome.duration_ms
+                    "durationMs": outcome.duration_ms,
+                    "title": title
                 }),
             );
-            Ok(json!({"ok": true, "content": outcome.content}))
+            Ok(json!({"ok": true, "content": outcome.content, "title": title}))
         }
-        Err(error) => {
+        Err(failure) => {
+            let TurnFailure {
+                message,
+                cancelled,
+                partial,
+            } = failure;
+            let has_reasoning = partial
+                .reasoning
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || !partial.reasoning_segments.is_empty();
+            let has_content =
+                !partial.content.trim().is_empty() || !partial.content_segments.is_empty();
+            if has_content || has_reasoning || !partial.tool_calls.is_empty() {
+                let store = state.store.lock().unwrap();
+                store.append_message(
+                    &chat_id,
+                    "assistant",
+                    &partial.content,
+                    partial.reasoning.as_deref(),
+                    &partial.reasoning_segments,
+                    &partial.content_segments,
+                    None,
+                    &partial.tool_calls,
+                    partial.usage.as_ref(),
+                    false,
+                )?;
+            }
             let _ = app.emit(
                 "agent://complete",
-                json!({"chatId": chat_id, "ok": false, "error": error}),
+                json!({
+                    "chatId": chat_id,
+                    "ok": false,
+                    "error": message,
+                    "cancelled": cancelled,
+                    "content": partial.content,
+                    "reasoning": partial.reasoning,
+                    "toolCalls": partial.tool_calls,
+                    "usage": partial.usage,
+                    "durationMs": partial.duration_ms,
+                    "title": title
+                }),
             );
-            Ok(json!({"ok": false, "error": error}))
+            Ok(json!({
+                "ok": false,
+                "error": message,
+                "cancelled": cancelled,
+                "title": title
+            }))
         }
     }
 }
@@ -1224,12 +1544,26 @@ fn app_state_from(state: &AppState) -> Arc<AppState> {
     })
 }
 
+fn cleanup_run(
+    runs: &Arc<Mutex<HashMap<String, RunControl>>>,
+    chat_id: &str,
+    abort: &Arc<AtomicBool>,
+) {
+    let mut guard = runs.lock().unwrap();
+    if let Some(control) = guard.get(chat_id) {
+        if Arc::ptr_eq(&control.abort, abort) {
+            guard.remove(chat_id);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn local_chat_send(
     app: AppHandle,
     state: State<'_, AppState>,
     chat_id: String,
     prompt: String,
+    attachments: Option<Vec<String>>,
 ) -> Result<Value, String> {
     if prompt.trim().is_empty() {
         return Err("Message cannot be empty.".into());
@@ -1253,13 +1587,24 @@ pub async fn local_chat_send(
     let app_state = app_state_from(&state);
     let runs_cleanup = state.runs.clone();
     let cleanup_chat = chat_id.clone();
+    let cleanup_abort = abort.clone();
+    let attachments = attachments.unwrap_or_default();
     let joined = tauri::async_runtime::spawn_blocking(
         move || -> Result<Value, String> {
-            run_local_turn_blocking(app, app_state, chat_id, prompt, false, abort, approvals)
+            run_local_turn_blocking(
+                app,
+                app_state,
+                chat_id,
+                prompt,
+                false,
+                attachments,
+                abort,
+                approvals,
+            )
         },
     )
     .await;
-    runs_cleanup.lock().unwrap().remove(&cleanup_chat);
+    cleanup_run(&runs_cleanup, &cleanup_chat, &cleanup_abort);
     joined.map_err(|e| format!("run task failed: {e}"))?
 }
 
@@ -1279,6 +1624,34 @@ pub async fn local_task_wake(
             .any(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
     {
         return Err("Invalid task id".into());
+    }
+    {
+        let store = state.store.lock().unwrap();
+        let chat = store
+            .get_chat(&chat_id)?
+            .ok_or_else(|| "Chat not found".to_string())?;
+        if !matches!(chat.mode.as_str(), "local" | "mixed") {
+            return Err("Task wake is only available for local or mixed chats.".into());
+        }
+        if chat.owner_state != "local" {
+            return Err("Chat is not owned locally.".into());
+        }
+        if store.is_chat_archived(&chat_id)? {
+            return Err("Chat is archived.".into());
+        }
+        let tasks = store.list_cloud_tasks().unwrap_or_default();
+        if let Some(task) = tasks.into_iter().find(|t| t.task_id == task_id) {
+            if task.parent_local_chat_id != chat_id {
+                return Err("Cloud task does not belong to this chat.".into());
+            }
+        }
+    }
+    let wake_key = format!("task_wake:{task_id}");
+    {
+        let store = state.store.lock().unwrap();
+        if store.kv_get(&wake_key)?.is_some() {
+            return Ok(json!({"woken": false, "alreadyConsumed": true}));
+        }
     }
     if state.runs.lock().unwrap().contains_key(&chat_id) {
         return Err("A local run is already active for this chat.".into());
@@ -1315,6 +1688,13 @@ pub async fn local_task_wake(
         .filter_map(|a| a.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
     if !wake_on_complete {
+        let claimed = {
+            let store = state.store.lock().unwrap();
+            store.consume_kv(&wake_key, &now_iso())?
+        };
+        if !claimed {
+            return Ok(json!({"woken": false, "alreadyConsumed": true}));
+        }
         let _ = app.emit(
             "cloud-task://completed",
             json!({"chatId": chat_id, "taskId": task_id, "result": res.body}),
@@ -1334,6 +1714,13 @@ pub async fn local_task_wake(
         if runs.contains_key(&chat_id) {
             return Err("A local run is already active for this chat.".into());
         }
+        let claimed = {
+            let store = state.store.lock().unwrap();
+            store.consume_kv(&wake_key, &now_iso())?
+        };
+        if !claimed {
+            return Ok(json!({"woken": false, "alreadyConsumed": true}));
+        }
         runs.insert(
             chat_id.clone(),
             RunControl {
@@ -1345,13 +1732,23 @@ pub async fn local_task_wake(
     let app_state = app_state_from(&state);
     let runs_cleanup = state.runs.clone();
     let cleanup_chat = chat_id.clone();
+    let cleanup_abort = abort.clone();
     let result = tauri::async_runtime::spawn_blocking(
         move || -> Result<Value, String> {
-            run_local_turn_blocking(app, app_state, chat_id, prompt, true, abort, approvals)
+            run_local_turn_blocking(
+                app,
+                app_state,
+                chat_id,
+                prompt,
+                true,
+                Vec::new(),
+                abort,
+                approvals,
+            )
         },
     )
     .await;
-    runs_cleanup.lock().unwrap().remove(&cleanup_chat);
+    cleanup_run(&runs_cleanup, &cleanup_chat, &cleanup_abort);
     result.map_err(|e| format!("wake task failed: {e}"))?
 }
 
@@ -1396,4 +1793,69 @@ pub fn local_cancel(state: State<'_, AppState>, chat_id: String) -> Result<(), S
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_loader_builds_data_urls_and_keeps_non_image_refs() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-runtime-attach-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = Workspace::new(&dir).unwrap();
+        std::fs::write(dir.join("upload/pic.png"), b"PNGDATA").unwrap();
+        std::fs::write(dir.join("upload/note.txt"), b"hello").unwrap();
+        let (turn_attachments, refs) = load_local_attachments(
+            &ws,
+            &[
+                "upload/pic.png".into(),
+                "upload/note.txt".into(),
+                "../escape.png".into(),
+                "upload/missing.png".into(),
+            ],
+        );
+        assert_eq!(turn_attachments.len(), 2);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["name"], "pic.png");
+        assert_eq!(refs[0]["path"], "upload/pic.png");
+        assert_eq!(refs[0]["mimeType"], "image/png");
+        assert_eq!(refs[0]["size"], 7);
+        assert!(turn_attachments[0]
+            .data_url
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(refs[1]["mimeType"], "text/plain");
+        assert!(turn_attachments[1].data_url.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_manifest_lists_relative_paths_and_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-runtime-manifest-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = Workspace::new(&dir).unwrap();
+        std::fs::write(dir.join("upload/a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("output/result.txt"), b"r").unwrap();
+        let manifest = build_workspace_manifest(&ws).unwrap();
+        assert!(manifest.contains("upload/"));
+        assert!(manifest.contains("output/"));
+        assert!(manifest.contains("temp/"));
+        assert!(manifest.contains("- upload/a.txt"));
+        assert!(manifest.contains("- output/result.txt"));
+        assert!(!manifest.contains(&dir.canonicalize().unwrap().to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placeholder_title_detection_matches_default_and_blank() {
+        assert!(is_placeholder_title("New chat"));
+        assert!(is_placeholder_title("  "));
+        assert!(!is_placeholder_title("Real title"));
+    }
 }

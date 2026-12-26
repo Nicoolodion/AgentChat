@@ -9,7 +9,7 @@ import {
   type TranscriptMessage,
   type TranscriptToolCall,
 } from "@native-protocol";
-import type { ChatDetail, ChatListItem, ChatMessage, ChatToolCall } from "@/lib/chat-types";
+import { decodeUserAttachmentsPayload, type ChatDetail, type ChatListItem, type ChatMessage, type ChatToolCall } from "@/lib/chat-types";
 import { getAppSettings } from "@/lib/app-settings";
 import {
   isModelAllowedForViewer,
@@ -59,6 +59,9 @@ export function toNativeTranscriptMessage(message: ChatMessage): TranscriptMessa
     message.energyJoules !== undefined ||
     message.energyKwh !== undefined ||
     message.energyDurationSeconds !== undefined;
+  const attachments = message.toolPayload
+    ? decodeUserAttachmentsPayload(message.toolPayload)
+    : [];
   return {
     id: message.id,
     role: message.role,
@@ -67,6 +70,7 @@ export function toNativeTranscriptMessage(message: ChatMessage): TranscriptMessa
     ...(message.reasoningSegments ? { reasoningSegments: message.reasoningSegments } : {}),
     ...(message.contentSegments ? { contentSegments: message.contentSegments } : {}),
     ...(message.toolPayload !== undefined ? { toolPayload: message.toolPayload } : {}),
+    ...(attachments.length ? { attachments } : {}),
     ...(message.toolCalls ? { toolCalls: message.toolCalls.map(mapToolCall) } : {}),
     ...(usagePresent
       ? {
@@ -96,7 +100,7 @@ export function toNativeTranscriptMessage(message: ChatMessage): TranscriptMessa
     ...(message.avgTokensPerSecond !== undefined
       ? { avgTokensPerSecond: message.avgTokensPerSecond }
       : {}),
-    createdAt: message.createdAt,
+    createdAt: message.createdAt ?? new Date().toISOString(),
   };
 }
 
@@ -181,6 +185,16 @@ export function toNativeArtifact(artifact: ArtifactLike): NativeArtifactInfo {
  * Normalize an orchestrator SSE event to the shared native protocol union.
  * Event names are identical; only `done`/`artifact` payloads need projecting.
  */
+function toNativeTranscriptMessageSafe(value: unknown): TranscriptMessage | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = value as ChatMessage & { createdAt?: string };
+  if (typeof raw.role !== "string" || typeof raw.content !== "string") return undefined;
+  return toNativeTranscriptMessage({
+    ...raw,
+    createdAt: raw.createdAt ?? new Date().toISOString(),
+  });
+}
+
 export function normalizeNativeAgentEvent(
   event: string,
   data: unknown,
@@ -192,15 +206,35 @@ export function normalizeNativeAgentEvent(
       artifacts?: ArtifactLike[];
       meta?: { totalToolCalls: number; totalDurationMs: number };
       assistantMessage?: unknown;
+      userMessage?: unknown;
+      usage?: unknown;
+      finishReason?: string;
+      zdrFallback?: boolean;
     };
+    const assistantMessage = toNativeTranscriptMessageSafe(d.assistantMessage);
+    const userMessage = toNativeTranscriptMessageSafe(d.userMessage);
     return {
       type: "done",
       data: {
         session: d.session ? toNativeSessionInfo(d.session, fallbackChatId) : null,
         artifacts: (d.artifacts ?? []).map(toNativeArtifact),
         ...(d.meta ? { meta: d.meta } : {}),
+        ...(assistantMessage ? { assistantMessage } : {}),
+        ...(userMessage ? { userMessage } : {}),
+        ...(d.usage !== undefined ? { usage: d.usage as import("@native-protocol").NativeUsage } : {}),
+        ...(d.finishReason !== undefined ? { finishReason: d.finishReason } : {}),
+        ...(d.zdrFallback !== undefined ? { zdrFallback: d.zdrFallback } : {}),
       },
     };
+  }
+  if (event === "session") {
+    const d = (data ?? {}) as { session?: SessionLike | null };
+    if (d.session) {
+      return {
+        type: "session",
+        data: { session: toNativeSessionInfo(d.session, fallbackChatId) },
+      };
+    }
   }
   if (event === "artifact") {
     const d = (data ?? {}) as { artifact?: ArtifactLike };
@@ -216,6 +250,13 @@ export function normalizeNativeAgentEvent(
     return {
       type: "error",
       data: { message: d.message ?? "Agent error", ...(d.code ? { code: d.code } : {}) },
+    };
+  }
+  if (event === "title") {
+    const d = (data ?? {}) as { title?: unknown };
+    return {
+      type: "title",
+      data: { title: typeof d.title === "string" ? d.title : "" },
     };
   }
   return { type: event, data } as NativeAgentSseEvent;

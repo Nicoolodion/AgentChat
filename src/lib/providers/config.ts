@@ -34,6 +34,7 @@ const providerSchema = z.object({
   prefix: z.string().min(1).optional(),
   type: z.string().min(1).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  enabled: z.boolean().optional(),
   adminOnly: z.boolean().optional(),
   format: z.enum(["openai", "anthropic"]).optional(),
   modelFormats: z.record(z.string(), z.enum(["openai", "anthropic"])).optional(),
@@ -92,12 +93,13 @@ export function buildResolvedProviders(
     const config: ProviderConfig = { ...entry, apiKey: resolveApiKey(entry) };
     resolved.push({
       config,
+      enabled: entry.enabled !== false,
       active: Boolean(config.apiKey),
       behaviors: getProviderBehaviors(config.type),
     });
   }
 
-  const active = resolved.filter((p) => p.active);
+  const active = resolved.filter((p) => p.enabled && p.active);
   if (active.length > 1 && !active.some((p) => !p.config.prefix)) {
     console.warn(
       `[Providers] No prefix-less provider is active; bare model ids route to "${active[0].config.displayName}". ` +
@@ -138,6 +140,7 @@ async function readProviderEntries(file: string): Promise<ProviderConfig[]> {
       prefix: e.prefix ? normalizePrefix(e.prefix) : undefined,
       type: e.type,
       headers: e.headers,
+      enabled: e.enabled === false ? false : undefined,
       adminOnly: e.adminOnly === true ? true : undefined,
       format: e.format ?? "openai",
       modelFormats:
@@ -219,6 +222,7 @@ export function validateProviderEntries(raw: unknown): ProviderValidationResult 
       prefix,
       type: e.type?.trim() || undefined,
       headers: e.headers && Object.keys(e.headers).length > 0 ? e.headers : undefined,
+      enabled: e.enabled === false ? false : undefined,
       adminOnly: e.adminOnly === true ? true : undefined,
       format: e.format ?? "openai",
       modelFormats: Object.keys(modelFormats).length > 0 ? modelFormats : undefined,
@@ -246,6 +250,7 @@ export async function saveProviderConfigFile(entries: ProviderConfig[]): Promise
       ...(entry.prefix ? { prefix: entry.prefix } : {}),
       ...(entry.type ? { type: entry.type } : {}),
       ...(entry.headers && Object.keys(entry.headers).length > 0 ? { headers: entry.headers } : {}),
+      ...(entry.enabled === false ? { enabled: false } : {}),
       ...(entry.adminOnly ? { adminOnly: true } : {}),
       ...(entry.format ? { format: entry.format } : {}),
       ...(entry.modelFormats && Object.keys(entry.modelFormats).length > 0

@@ -10,16 +10,29 @@ SANDBOX_HOST="${SANDBOX_HOST:-0.0.0.0}"
 SANDBOX_LOG_LEVEL="${SANDBOX_LOG_LEVEL:-info}"
 SANDBOX_WORKERS="${SANDBOX_WORKERS:-2}"
 
-# Per-session subprocesses get their own alloc-owned HOME (see
-# isolation.session_home). The root server's own HOME must NOT be /tmp: under
-# umask 077, root-side tools (e.g. the `libreoffice --version` probe below)
-# would create /tmp/.cache owned by root (mode 0700) and every alloc uid would
-# then be blocked from it — the cause of LibreOffice/dconf fatal errors. So the
-# root process gets a private root-owned HOME, and /tmp stays clean (mode 1777)
-# for per-session scratch (TMPDIR only).
+# Per-session subprocesses get their own alloc-owned HOME/TMPDIR (see
+# isolation.session_home / session_tmp_dir). The root server's own HOME and
+# TMPDIR must NOT be /tmp: under umask 077, root-side tools (e.g. the
+# `libreoffice --version` / `dotnet --version` probes below) would create
+# /tmp/.cache or /tmp/.dotnet owned by root (mode 0700) and every alloc uid
+# would then be blocked from it — the cause of LibreOffice/dconf fatal errors
+# and dotnet's "NuGet-Migrations" mutex failure. So the root process gets
+# private root-owned HOME/TMPDIR, and /tmp stays clean (mode 1777) for
+# per-session scratch.
 export HOME=/tmp/.root-home
-export TMPDIR=/tmp
-install -d -m 0700 "$HOME"
+# Keep root-owned tool caches (notably dotnet's $TMPDIR/.dotnet named-mutex
+# files) out of the shared /tmp, so a root startup probe cannot poison the
+# sessions' fixed-name entries.
+export TMPDIR=/tmp/.root-tmp
+export TMP="$TMPDIR"
+export TEMP="$TMPDIR"
+install -d -m 0700 "$HOME" "$TMPDIR"
+# Remove a stale root-owned /tmp/.dotnet left by an older entrypoint/probe;
+# never touch entries owned by another uid. Sessions use their own TMPDIR.
+if [ -d /tmp/.dotnet ] && [ ! -L /tmp/.dotnet ] \
+    && [ "$(stat -c '%u' /tmp/.dotnet 2>/dev/null || echo x)" = "0" ]; then
+  rm -rf -- /tmp/.dotnet || true
+fi
 
 echo "=========================================="
 echo "Chatinterface Agent Sandbox"

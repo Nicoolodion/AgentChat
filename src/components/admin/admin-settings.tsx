@@ -55,6 +55,7 @@ type AdminProviderView = {
   modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
+  enabled: boolean;
   adminOnly: boolean;
   hasApiKey: boolean;
   active: boolean;

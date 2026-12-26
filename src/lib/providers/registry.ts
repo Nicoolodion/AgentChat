@@ -21,11 +21,16 @@ import type { ProviderMeta } from "@/lib/chat-types";
 
 export type ProviderRouting = { provider: ResolvedProvider; apiModelId: string };
 
+/** Whether a provider is globally enabled and has a usable API key. */
+function isProviderUsable(provider: ResolvedProvider): boolean {
+  return provider.enabled !== false && provider.active;
+}
+
 /** The provider that owns bare (prefix-less) model ids, or null. */
 export function defaultNamespaceProviderFor(
   providers: ResolvedProvider[],
 ): ResolvedProvider | null {
-  const active = providers.filter((p) => p.active);
+  const active = providers.filter(isProviderUsable);
   // A lone provider is the default namespace even if it carries a prefix —
   // this reproduces the legacy "only Neuralwatt configured" auto-prefixing.
   if (active.length === 1) return active[0];
@@ -37,23 +42,28 @@ export function isProviderAllowedForViewer(
   provider: ResolvedProvider,
   isAdmin: boolean,
 ): boolean {
-  return isAdmin || provider.config.adminOnly !== true;
+  return (
+    provider.enabled !== false &&
+    (isAdmin || provider.config.adminOnly !== true)
+  );
 }
 
 /**
  * Whether a model id resolves to a provider the viewer is allowed to use.
- * This is the server-side access check behind the admin-only provider toggle:
- * a model that routes to an admin-only provider is false for non-admins.
- * Unknown/unroutable ids stay true so the completion layer can report its own
- * descriptive "no provider configured" error.
+ * Global `enabled: false` wins over the admin bypass (a disabled provider's
+ * models are rejected for everyone, admins included). The admin-only toggle
+ * is viewer-scoped: a model that routes to an admin-only provider is false for
+ * non-admins. Unknown/unroutable ids stay true so the completion layer can
+ * report its own descriptive "no provider configured" error.
  */
 export function isModelAllowedForViewerWith(
   providers: ResolvedProvider[],
   modelId: string,
   isAdmin: boolean,
 ): boolean {
-  if (isAdmin) return true;
   const route = resolveProviderWith(providers, normalizeModelIdFor(providers, modelId));
+  if (route && route.provider.enabled === false) return false;
+  if (isAdmin) return true;
   return !route || route.provider.config.adminOnly !== true;
 }
 
@@ -106,7 +116,7 @@ export function normalizeModelIdFor(providers: ResolvedProvider[], modelId: stri
   const id = (modelId ?? "").trim();
   if (!id) return id;
   if (prefixedProviderFor(providers, id)) return id;
-  const active = providers.filter((p) => p.active);
+  const active = providers.filter(isProviderUsable);
   if (active.length === 1) {
     const prefix = active[0].config.prefix;
     if (prefix) return `${prefix}${id}`;
@@ -144,6 +154,11 @@ export function getClientFor(
   provider: ResolvedProvider,
   opts?: { omitHeaders?: string[]; wireFormat?: WireFormat },
 ): OpenAI {
+  if (provider.enabled === false) {
+    throw new Error(
+      `Provider "${provider.config.displayName}" is disabled in the provider config — enable it to use its models.`,
+    );
+  }
   const wireFormat = opts?.wireFormat ?? providerDefaultWireFormat(provider);
   const headers = opts?.omitHeaders?.length
     ? Object.fromEntries(
@@ -184,6 +199,11 @@ export function requireProviderForModel(modelId: string): ResolvedProvider {
   if (!route) {
     throw new Error(
       `No provider is configured for model "${modelId}". Add one to data/providers.json or set the provider API-key env vars.`,
+    );
+  }
+  if (route.provider.enabled === false) {
+    throw new Error(
+      `Provider "${route.provider.config.displayName}" is disabled in the provider config — enable it to use its models.`,
     );
   }
   if (!route.provider.active) {
@@ -229,6 +249,7 @@ export function listProviders(isAdmin = true): ProviderMeta[] {
   const providers = getProvidersSnapshot().filter(
     (p) => p.active && isProviderAllowedForViewer(p, isAdmin),
   );
+
   const def = defaultNamespaceProviderFor(providers);
   return providers.map((p) => ({
     id: p.config.id,

@@ -419,12 +419,12 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "docx_create",
-      description: "Create a Word document using python-docx. The working directory is already set to your session workspace. Use RELATIVE paths (e.g. 'output/file.docx'). The output/ directory exists. You can also use the WORKSPACE_DIR variable for absolute paths.",
+      description: "Create a Word document using python-docx. The working directory is already set to your session workspace. Use RELATIVE paths (e.g. 'output/file.docx'). The output/ directory exists. Never use or print absolute host/session paths.",
       parameters: {
         type: "object",
         properties: {
           output_path: { type: "string", description: "Relative path for output DOCX (e.g. 'output/report.docx')" },
-          python_code: { type: "string", description: "Python code using python-docx to build the document. Use relative paths or WORKSPACE_DIR for absolute paths." },
+          python_code: { type: "string", description: "Python code using python-docx to build the document. Use workspace-relative paths only; never hardcode absolute host/session paths." },
         },
         required: ["output_path", "python_code"],
       },
@@ -450,12 +450,12 @@ export const AGENT_TOOL_SCHEMAS: ChatCompletionTool[] = [
     type: "function",
     function: {
       name: "xlsx_create",
-      description: "Create an Excel spreadsheet using openpyxl. The working directory is already set to your session workspace. Use RELATIVE paths (e.g. 'output/file.xlsx'). The output/ directory exists. You can also use the WORKSPACE_DIR variable for absolute paths.",
+      description: "Create an Excel spreadsheet using openpyxl. The working directory is already set to your session workspace. Use RELATIVE paths (e.g. 'output/file.xlsx'). The output/ directory exists. Never use or print absolute host/session paths.",
       parameters: {
         type: "object",
         properties: {
           output_path: { type: "string", description: "Relative path for output XLSX (e.g. 'output/data.xlsx')" },
-          python_code: { type: "string", description: "Python code using openpyxl to build the spreadsheet. Use relative paths or WORKSPACE_DIR for absolute paths." },
+          python_code: { type: "string", description: "Python code using openpyxl to build the spreadsheet. Use workspace-relative paths only; never hardcode absolute host/session paths." },
         },
         required: ["output_path", "python_code"],
       },
@@ -950,7 +950,7 @@ You have a persistent workspace. The current working directory is already set to
 - output/ — generated artifacts (place final deliverables here)
 - temp/ — scratch space
 
-IMPORTANT: Use RELATIVE paths in your Python code (e.g. 'output/report.docx', 'temp/data.csv'). The working directory is already set to your workspace root. If you need the absolute path, use the WORKSPACE_DIR environment variable.
+IMPORTANT: Use RELATIVE paths in your Python code (e.g. 'output/report.docx', 'temp/data.csv'). The working directory is already set to your workspace root. Never print, hardcode, or expose absolute host or session paths in code, answers, files, or logs — always use workspace-relative paths.
 
 ## ReAct Loop
 Think step-by-step. When you need to act, use a tool. After receiving tool results, decide the next step. Always explain your reasoning.

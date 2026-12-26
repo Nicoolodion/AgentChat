@@ -143,19 +143,33 @@ export async function streamNativeInference(
   if (!resolvedModel) {
     throw new NativeApiError("invalid_request", "A model id is required.", 400);
   }
+  const route = resolveProviderForModel(resolvedModel);
+  if (!route) {
+    throw new NativeApiError(
+      "provider_error",
+      `No active provider configured for model "${resolvedModel}".`,
+      503,
+    );
+  }
+  if (route.provider.enabled === false) {
+    throw new NativeApiError(
+      "provider_error",
+      `Provider "${route.provider.config.displayName}" is disabled in the provider config — enable it to use model "${resolvedModel}".`,
+      503,
+    );
+  }
+  if (!route.provider.active) {
+    throw new NativeApiError(
+      "provider_error",
+      `No active provider configured for model "${resolvedModel}".`,
+      503,
+    );
+  }
   if (!input.viewerIsAdmin && !isModelAllowedForViewer(resolvedModel, false)) {
     throw new NativeApiError(
       "model_not_allowed",
       `Model "${resolvedModel}" is not available to your account.`,
       403,
-    );
-  }
-  const route = resolveProviderForModel(resolvedModel);
-  if (!route || !route.provider.active) {
-    throw new NativeApiError(
-      "provider_error",
-      `No active provider configured for model "${resolvedModel}".`,
-      503,
     );
   }
 

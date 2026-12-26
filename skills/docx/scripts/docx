@@ -72,9 +72,22 @@ check_dotnet_status() {
 # Install dotnet
 install_dotnet() {
     echo "  Downloading .NET SDK..."
-    curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-    chmod +x /tmp/dotnet-install.sh
-    /tmp/dotnet-install.sh --channel 8.0 --install-dir "$HOME/.dotnet" 2>/dev/null
+    local installer
+    installer="$(mktemp "${TMPDIR:-/tmp}/dotnet-install.XXXXXX")"
+    if ! curl -sSL https://dot.net/v1/dotnet-install.sh -o "$installer"; then
+        rm -f "$installer"
+        echo "  ✗ Installation failed"
+        echo "    Manual: https://dotnet.microsoft.com/download"
+        exit 1
+    fi
+    chmod +x "$installer"
+    if ! "$installer" --channel 8.0 --install-dir "$HOME/.dotnet" 2>/dev/null; then
+        rm -f "$installer"
+        echo "  ✗ Installation failed"
+        echo "    Manual: https://dotnet.microsoft.com/download"
+        exit 1
+    fi
+    rm -f "$installer"
 
     if [ -x "$HOME/.dotnet/dotnet" ]; then
         export DOTNET="$HOME/.dotnet/dotnet"

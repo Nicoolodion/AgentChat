@@ -640,24 +640,13 @@ pub async fn bootstrap_get(
     Ok(res.body)
 }
 
-#[tauri::command]
-pub async fn cloud_attachment_upload(
-    state: State<'_, AppState>,
-    file_paths: Vec<String>,
+pub async fn upload_attachments(
+    state: &AppState,
+    files: Vec<(String, String, Vec<u8>)>,
 ) -> Result<Vec<Value>, String> {
-    let auth = current_auth(&state).await?;
+    let auth = current_auth(state).await?;
     let mut form = reqwest::multipart::Form::new();
-    for path in &file_paths {
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("read {path}: {e}"))?;
-        let file_name = std::path::Path::new(path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-            .to_string();
-        let mime = agentchat_core::sync::guess_mime(std::path::Path::new(path))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
+    for (file_name, mime, bytes) in files {
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(file_name)
             .mime_str(&mime)
@@ -691,6 +680,28 @@ pub async fn cloud_attachment_upload(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn cloud_attachment_upload(
+    state: State<'_, AppState>,
+    file_paths: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    let mut files = Vec::new();
+    for path in file_paths {
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("read {path}: {e}"))?;
+        let file_name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mime = agentchat_core::sync::guess_mime(std::path::Path::new(&path))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        files.push((file_name, mime, bytes));
+    }
+    upload_attachments(&state, files).await
 }
 
 #[tauri::command]

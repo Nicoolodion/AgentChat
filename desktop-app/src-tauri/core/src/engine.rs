@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -10,7 +11,13 @@ use crate::permissions::{
     ApprovalDecision, EffectivePolicy, PermissionOutcome, ToolCategory, ToolRequest,
 };
 use crate::protocol::{TranscriptSegment, TranscriptToolCall, TranscriptUsage};
-use crate::tools::{local_tool_specs, safe_truncate_boundary, tool_request_for, LocalToolExecutor, ToolResult};
+use crate::tools::{
+    approval_detail, local_tool_specs, safe_truncate_boundary, tool_request_for,
+    LocalToolExecutor, ToolResult,
+};
+
+const MAX_HISTORY_IMAGES: usize = 6;
+const MAX_HISTORY_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineToolCall {
@@ -83,7 +90,19 @@ pub enum EngineEvent {
     ToolStart { tool_call_id: String, tool_name: String, arguments: Value },
     ToolOutput { tool_call_id: String, output: String },
     ToolDone { tool_call_id: String, tool_name: String, ok: bool, duration_ms: u64, #[serde(default)] error: Option<String> },
-    ApprovalRequest { tool_call_id: String, tool_name: String, description: String },
+    ApprovalRequest {
+        tool_call_id: String,
+        tool_name: String,
+        description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Artifact { name: String, size: u64, path: String },
     Error { message: String },
     Done { content: String, #[serde(default)] reasoning: Option<String>, tool_calls: u32, duration_ms: u64 },
@@ -106,6 +125,18 @@ pub trait EngineHost: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnAttachment {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnInput {
     pub chat_id: String,
@@ -116,6 +147,7 @@ pub struct TurnInput {
     pub max_iterations: usize,
     pub system_prompt: Option<String>,
     pub workspace_manifest: Option<String>,
+    pub attachments: Vec<TurnAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +167,21 @@ pub struct TurnOutcome {
     pub finish_reason: Option<String>,
     pub duration_ms: u64,
 }
+
+#[derive(Debug, Clone)]
+pub struct TurnFailure {
+    pub message: String,
+    pub cancelled: bool,
+    pub partial: TurnOutcome,
+}
+
+impl std::fmt::Display for TurnFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for TurnFailure {}
 
 fn tool_definition(name: &str, description: &str, parameters: Value) -> Value {
     json!({
@@ -166,16 +213,51 @@ fn tool_value_to_text(value: &Value) -> String {
     }
 }
 
+/// Approximate character cost of one message for compaction.
+///
+/// Inline `image_url` data URLs are counted as a small fixed budget instead of
+/// their raw multi-megabyte base64 length. Images are pruned separately by
+/// count/byte budget (`build_prior_messages` and the server-side image policy);
+/// counting base64 here compacted away the entire text history on every
+/// image turn.
+fn message_budget_size(message: &Value) -> usize {
+    fn payload_size(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(payload_size).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| {
+                    if key == "image_url" || key == "input_image" {
+                        2_000
+                    } else {
+                        key.len() + payload_size(value)
+                    }
+                })
+                .sum(),
+            _ => value.to_string().len(),
+        }
+    }
+    let content = message.get("content").map(payload_size).unwrap_or(0);
+    let tool_calls = message
+        .get("tool_calls")
+        .map(|v| v.to_string().len())
+        .unwrap_or(0);
+    content + tool_calls + 64
+}
+
 /// Basic context compaction: keep the leading system message and the newest
-/// messages that fit within a character budget.
+/// messages while dropping the oldest non-system messages when the total
+/// estimated character count exceeds `max_chars`. Image data is accounted for
+/// with a fixed cost (see `message_budget_size`) so it does not evict text.
 pub fn compact_messages(messages: &mut Vec<Value>, max_chars: usize) {
-    let total: usize = messages.iter().map(|m| m.to_string().len()).sum();
+    let total: usize = messages.iter().map(message_budget_size).sum();
     if total <= max_chars || messages.len() <= 4 {
         return;
     }
     let removed = messages.len();
     while messages.len() > 4 {
-        let projected: usize = messages.iter().map(|m| m.to_string().len()).sum();
+        let projected: usize = messages.iter().map(message_budget_size).sum();
         if projected <= max_chars {
             break;
         }
@@ -209,6 +291,279 @@ fn append_segment(segments: &mut Vec<TranscriptSegment>, current: &mut String, t
     }
 }
 
+fn missing_suffix<'a>(streamed: &str, final_text: &'a str) -> Option<&'a str> {
+    if final_text == streamed {
+        return None;
+    }
+    if streamed.is_empty() {
+        return Some(final_text);
+    }
+    match final_text.strip_prefix(streamed) {
+        Some(rest) if !rest.is_empty() => Some(rest),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_outcome(
+    started: &Instant,
+    all_content: &str,
+    all_reasoning: &str,
+    content_segments: &mut Vec<TranscriptSegment>,
+    reasoning_segments: &mut Vec<TranscriptSegment>,
+    current_content_seg: &mut String,
+    current_reasoning_seg: &mut String,
+    tool_index: u32,
+    tool_calls: &[TranscriptToolCall],
+    usage: &Option<TranscriptUsage>,
+    finish_reason: &Option<String>,
+) -> TurnOutcome {
+    append_segment(content_segments, current_content_seg, tool_index);
+    append_segment(reasoning_segments, current_reasoning_seg, tool_index);
+    TurnOutcome {
+        content: all_content.to_string(),
+        reasoning: if all_reasoning.is_empty() {
+            None
+        } else {
+            Some(all_reasoning.to_string())
+        },
+        content_segments: content_segments.clone(),
+        reasoning_segments: reasoning_segments.clone(),
+        tool_calls: tool_calls.to_vec(),
+        usage: usage.clone(),
+        finish_reason: finish_reason.clone(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+pub fn summarize_preamble(content: &str) -> Option<String> {
+    let line = content
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut out: String = normalized.chars().take(240).collect();
+    if normalized.chars().count() > 240 {
+        out.push('…');
+    }
+    Some(out)
+}
+
+pub fn fallback_approval_summary(tool_name: &str, args: &Value) -> String {
+    match tool_name {
+        "shell" => "Run a shell command in the workspace.".into(),
+        "file_read" => "Read a file from the workspace.".into(),
+        "file_write" => "Write a file in the workspace.".into(),
+        "file_edit" => "Edit a file in the workspace.".into(),
+        "file_delete" => "Delete a file or folder in the workspace.".into(),
+        "file_list" => "List files in the workspace.".into(),
+        "file_search" => "Search workspace files.".into(),
+        "computer_use" => match args.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+            "screenshot" => "Take a screenshot of the screen.".into(),
+            "click" => "Click the mouse on the screen.".into(),
+            "move" => "Move the mouse pointer.".into(),
+            "type" => "Type text on the screen.".into(),
+            "key" => "Send a key press.".into(),
+            "scroll" => "Scroll the screen.".into(),
+            _ => "Use computer control.".into(),
+        },
+        "spawn_subagent" => "Run a focused subagent.".into(),
+        _ if tool_name.starts_with("cloud_") => format!("Run the cloud tool {tool_name}."),
+        _ if tool_name.starts_with("mcp__") => format!("Run the MCP tool {tool_name}."),
+        _ => format!("Run the {tool_name} tool."),
+    }
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct AttachmentRef {
+    name: String,
+    path: String,
+    mime_type: String,
+    size: u64,
+}
+
+fn parse_attachment_refs(tool_payload: &str) -> Vec<AttachmentRef> {
+    #[derive(Deserialize)]
+    struct Payload {
+        #[serde(default)]
+        attachments: Vec<RawRef>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawRef {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default, alias = "mime_type")]
+        mime_type: String,
+        #[serde(default)]
+        size: u64,
+    }
+    let Ok(payload) = serde_json::from_str::<Payload>(tool_payload) else {
+        return Vec::new();
+    };
+    payload
+        .attachments
+        .into_iter()
+        .map(|r| AttachmentRef {
+            name: if r.name.is_empty() {
+                r.path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("attachment")
+                    .to_string()
+            } else {
+                r.name
+            },
+            path: r.path,
+            mime_type: r.mime_type,
+            size: r.size,
+        })
+        .collect()
+}
+
+struct PlannedPriorMessage {
+    role: String,
+    content: String,
+    refs: Vec<AttachmentRef>,
+    /// Indexed by attachment position: Some(data_url) means include; None for
+    /// non-images / omitted images.
+    images: Vec<Option<String>>,
+    omitted: Vec<bool>,
+}
+
+fn build_prior_messages(
+    prior_messages: &[Value],
+    tools: &LocalToolExecutor,
+    current_images: usize,
+    current_image_bytes: usize,
+) -> Vec<Value> {
+    let mut planned: Vec<PlannedPriorMessage> = prior_messages
+        .iter()
+        .map(|m| {
+            let role = m
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user")
+                .to_string();
+            let content = m
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let refs = if role == "user" {
+                m.get("tool_payload")
+                    .and_then(|v| v.as_str())
+                    .map(parse_attachment_refs)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let len = refs.len();
+            PlannedPriorMessage {
+                role,
+                content,
+                refs,
+                images: vec![None; len],
+                omitted: vec![false; len],
+            }
+        })
+        .collect();
+
+    // Decide which historical images fit in the recent-image budget, walking
+    // newest -> oldest so older images are replaced with a text placeholder.
+    let mut image_count = current_images;
+    let mut image_bytes = current_image_bytes;
+    for msg in planned.iter_mut().rev() {
+        if msg.refs.is_empty() {
+            continue;
+        }
+        for idx in (0..msg.refs.len()).rev() {
+            let att = &msg.refs[idx];
+            if !is_image_mime(&att.mime_type) {
+                continue;
+            }
+            if image_count >= MAX_HISTORY_IMAGES {
+                msg.omitted[idx] = true;
+                continue;
+            }
+            let Ok(full) = tools.workspace.resolve_existing(&att.path) else {
+                msg.omitted[idx] = true;
+                continue;
+            };
+            if !full.is_file() {
+                msg.omitted[idx] = true;
+                continue;
+            }
+            let meta_size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(att.size);
+            if image_bytes.saturating_add(meta_size as usize) > MAX_HISTORY_IMAGE_BYTES {
+                msg.omitted[idx] = true;
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full) else {
+                msg.omitted[idx] = true;
+                continue;
+            };
+            if image_bytes.saturating_add(bytes.len()) > MAX_HISTORY_IMAGE_BYTES {
+                msg.omitted[idx] = true;
+                continue;
+            }
+            let data_url = format!(
+                "data:{};base64,{}",
+                att.mime_type,
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            );
+            image_count += 1;
+            image_bytes += bytes.len();
+            msg.images[idx] = Some(data_url);
+        }
+    }
+
+    planned
+        .into_iter()
+        .map(|msg| {
+            if msg.role != "user" || msg.refs.is_empty() {
+                return json!({"role": msg.role, "content": msg.content});
+            }
+            let mut text = msg.content;
+            for (idx, att) in msg.refs.iter().enumerate() {
+                if msg.omitted[idx] {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("[Earlier attached image omitted: {}]", att.name));
+                }
+            }
+            let mut parts = Vec::new();
+            let has_images = msg.images.iter().any(|i| i.is_some());
+            if !has_images {
+                return json!({"role": msg.role, "content": text});
+            }
+            if !text.is_empty() {
+                parts.push(json!({"type": "text", "text": text}));
+            }
+            for image in &msg.images {
+                if let Some(url) = image {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                }
+            }
+            json!({"role": msg.role, "content": parts})
+        })
+        .collect()
+}
+
 /// Run one user turn through the agent loop. Emits EngineEvents through `host`
 /// and returns the final assistant message projection.
 #[allow(clippy::too_many_arguments)]
@@ -219,7 +574,7 @@ pub fn run_turn(
     tools: &LocalToolExecutor,
     policy: &mut EffectivePolicy,
     computer: Option<&dyn ComputerUseBackend>,
-) -> Result<TurnOutcome, String> {
+) -> Result<TurnOutcome, TurnFailure> {
     let started = Instant::now();
     host.emit(EngineEvent::Status {
         status: "thinking".into(),
@@ -231,14 +586,43 @@ pub fn run_turn(
         .system_prompt
         .clone()
         .unwrap_or_else(default_local_system_prompt);
-    messages.push(json!({"role": "system", "content": system_prompt}));
-    messages.extend(input.prior_messages.iter().cloned());
-    if let Some(manifest) = &input.workspace_manifest {
-        if !manifest.trim().is_empty() {
-            messages.push(json!({"role": "system", "content": manifest}));
+    let system_content = match &input.workspace_manifest {
+        Some(manifest) if !manifest.trim().is_empty() => {
+            format!("{system_prompt}\n\n{}", manifest.trim())
         }
-    }
-    messages.push(json!({"role": "user", "content": input.user_message}));
+        _ => system_prompt,
+    };
+    messages.push(json!({"role": "system", "content": system_content}));
+
+    let current_images: Vec<&TurnAttachment> = input
+        .attachments
+        .iter()
+        .filter(|a| a.data_url.is_some() && is_image_mime(&a.mime_type))
+        .collect();
+    let current_image_bytes: usize = current_images
+        .iter()
+        .map(|a| a.size as usize)
+        .sum();
+    let prior = build_prior_messages(
+        &input.prior_messages,
+        tools,
+        current_images.len(),
+        current_image_bytes,
+    );
+    messages.extend(prior);
+
+    let current_content = if current_images.is_empty() {
+        json!(input.user_message)
+    } else {
+        let mut parts = vec![json!({"type": "text", "text": input.user_message})];
+        for att in &current_images {
+            if let Some(url) = &att.data_url {
+                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
+        }
+        Value::Array(parts)
+    };
+    messages.push(json!({"role": "user", "content": current_content}));
     compact_messages(&mut messages, 180_000);
 
     let mut tool_defs = local_tool_definitions();
@@ -260,11 +644,36 @@ pub fn run_turn(
     let mut usage: Option<TranscriptUsage> = None;
     let mut finish_reason: Option<String> = None;
 
+    macro_rules! fail_turn {
+        ($message:expr, $cancelled:expr) => {{
+            let message: String = $message;
+            host.emit(EngineEvent::Error {
+                message: message.clone(),
+            });
+            let partial = make_outcome(
+                &started,
+                &all_content,
+                &all_reasoning,
+                &mut content_segments,
+                &mut reasoning_segments,
+                &mut current_content_seg,
+                &mut current_reasoning_seg,
+                total_tool_calls,
+                &transcript_tool_calls,
+                &usage,
+                &finish_reason,
+            );
+            return Err(TurnFailure {
+                message,
+                cancelled: $cancelled,
+                partial,
+            });
+        }};
+    }
+
     for iteration in 0..max_iterations {
         if host.should_abort() {
-            let msg = "Run cancelled by user.".to_string();
-            host.emit(EngineEvent::Error { message: msg.clone() });
-            return Err(msg);
+            fail_turn!("Run cancelled by user.".to_string(), true);
         }
         if iteration > 0 {
             host.emit(EngineEvent::Status {
@@ -279,29 +688,59 @@ pub fn run_turn(
             tools: tool_defs.clone(),
             reasoning_effort: input.reasoning_effort.clone(),
         };
-        let response = match gateway.stream(&request, &mut |delta| match delta {
-            ModelDelta::Content(text) => {
-                if !text.is_empty() {
-                    host.emit(EngineEvent::Content { text });
+        let mut iter_content = String::new();
+        let mut iter_reasoning = String::new();
+        let stream_result = {
+            let mut on_delta = |delta: ModelDelta| match delta {
+                ModelDelta::Content(text) => {
+                    if !text.is_empty() {
+                        iter_content.push_str(&text);
+                        all_content.push_str(&text);
+                        current_content_seg.push_str(&text);
+                        host.emit(EngineEvent::Content { text });
+                    }
                 }
-            }
-            ModelDelta::Reasoning(text) => {
-                if !text.is_empty() {
-                    host.emit(EngineEvent::Reasoning { text });
+                ModelDelta::Reasoning(text) => {
+                    if !text.is_empty() {
+                        iter_reasoning.push_str(&text);
+                        all_reasoning.push_str(&text);
+                        current_reasoning_seg.push_str(&text);
+                        host.emit(EngineEvent::Reasoning { text });
+                    }
                 }
-            }
-            ModelDelta::ToolCallDelta { .. } => {}
-        }) {
+                ModelDelta::ToolCallDelta { .. } => {}
+            };
+            gateway.stream(&request, &mut on_delta)
+        };
+        let response = match stream_result {
             Ok(r) => r,
             Err(e) => {
-                host.emit(EngineEvent::Error { message: e.clone() });
-                return Err(e);
+                let cancelled = host.should_abort() || e.to_ascii_lowercase().contains("cancelled");
+                fail_turn!(e, cancelled);
             }
         };
         if host.should_abort() {
-            let msg = "Run cancelled by user.".to_string();
-            host.emit(EngineEvent::Error { message: msg.clone() });
-            return Err(msg);
+            fail_turn!("Run cancelled by user.".to_string(), true);
+        }
+        if !response.content.is_empty() {
+            if let Some(suffix) = missing_suffix(&iter_content, &response.content) {
+                all_content.push_str(suffix);
+                current_content_seg.push_str(suffix);
+                host.emit(EngineEvent::Content {
+                    text: suffix.to_string(),
+                });
+            }
+        }
+        if let Some(reasoning) = &response.reasoning {
+            if !reasoning.is_empty() {
+                if let Some(suffix) = missing_suffix(&iter_reasoning, reasoning) {
+                    all_reasoning.push_str(suffix);
+                    current_reasoning_seg.push_str(suffix);
+                    host.emit(EngineEvent::Reasoning {
+                        text: suffix.to_string(),
+                    });
+                }
+            }
         }
         if let Some(u) = response.usage.clone() {
             merge_usage(&mut usage, &u);
@@ -309,16 +748,11 @@ pub fn run_turn(
         if response.finish_reason.is_some() {
             finish_reason = response.finish_reason.clone();
         }
-        if let Some(reasoning) = &response.reasoning {
-            if !reasoning.is_empty() {
-                all_reasoning.push_str(reasoning);
-                current_reasoning_seg.push_str(reasoning);
-            }
-        }
-        if !response.content.is_empty() {
-            all_content.push_str(&response.content);
-            current_content_seg.push_str(&response.content);
-        }
+        let assistant_content = if response.content.is_empty() {
+            iter_content.clone()
+        } else {
+            response.content.clone()
+        };
 
         if response.tool_calls.is_empty() {
             append_segment(
@@ -375,15 +809,14 @@ pub fn run_turn(
             .collect();
         messages.push(json!({
             "role": "assistant",
-            "content": response.content.clone(),
+            "content": assistant_content.clone(),
             "tool_calls": assistant_tool_calls
         }));
 
+        let mut followup_user_messages: Vec<Value> = Vec::new();
         for call in &response.tool_calls {
             if host.should_abort() {
-                let msg = "Run cancelled by user.".to_string();
-                host.emit(EngineEvent::Error { message: msg.clone() });
-                return Err(msg);
+                fail_turn!("Run cancelled by user.".to_string(), true);
             }
             total_tool_calls += 1;
             let args = normalize_arguments(&call.arguments);
@@ -450,11 +883,18 @@ pub fn run_turn(
                     });
                     continue;
                 }
-                PermissionOutcome::NeedsApproval { .. } => {
+                PermissionOutcome::NeedsApproval { reason } => {
+                    let detail = approval_detail(&call.name, &args);
+                    let summary = summarize_preamble(&assistant_content)
+                        .unwrap_or_else(|| fallback_approval_summary(&call.name, &args));
                     host.emit(EngineEvent::ApprovalRequest {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         description: request_info.description.clone(),
+                        summary: Some(summary),
+                        detail: Some(detail),
+                        arguments: args.clone(),
+                        reason: Some(reason),
                     });
                     host.request_approval(&call.id, &request_info)
                 }
@@ -490,7 +930,7 @@ pub fn run_turn(
                 policy.grant_computer_use();
             }
 
-            let result: ToolResult = if call.name == "computer_use" {
+            let mut result: ToolResult = if call.name == "computer_use" {
                 match computer {
                     Some(backend) => execute_computer_action(backend, &args),
                     None => ToolResult::err("computer use backend is not available", None),
@@ -512,8 +952,82 @@ pub fn run_turn(
                     Err(e) => ToolResult::err(e, None),
                 }
             } else {
-                tools.execute(&call.name, &args)
+                let abort_check = || host.should_abort();
+                tools.execute_with_abort(&call.name, &args, &abort_check)
             };
+
+            let mut followup_image: Option<Value> = None;
+            if call.name == "computer_use" && result.ok {
+                if let Ok(value) = serde_json::from_str::<Value>(&result.output) {
+                    if let Some(b64) = value.get("imageBase64").and_then(|v| v.as_str()) {
+                        let mime = value
+                            .get("mimeType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let safe_id: String = call
+                            .id
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let safe_id = if safe_id.is_empty() {
+                            "capture".to_string()
+                        } else {
+                            safe_id
+                        };
+                        let rel = format!("temp/computer-screenshot-{safe_id}.png");
+                        let mut saved_path: Option<String> = None;
+                        let mut save_error: Option<String> = None;
+                        match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                            Ok(bytes) => match tools.workspace.resolve_for_write(&rel) {
+                                Ok(path) => {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    match std::fs::write(&path, &bytes) {
+                                        Ok(()) => saved_path = Some(rel.clone()),
+                                        Err(e) => {
+                                            save_error =
+                                                Some(format!("save screenshot failed: {e}"))
+                                        }
+                                    }
+                                }
+                                Err(e) => save_error = Some(e),
+                            },
+                            Err(e) => save_error = Some(format!("decode screenshot failed: {e}")),
+                        }
+                        let mut compact = json!({
+                            "action": value.get("action").cloned().unwrap_or(json!("screenshot")),
+                            "mimeType": mime,
+                            "width": value.get("width").cloned().unwrap_or(Value::Null),
+                            "height": value.get("height").cloned().unwrap_or(Value::Null),
+                            "saved": saved_path.is_some(),
+                        });
+                        if let Some(path) = &saved_path {
+                            compact["path"] = json!(path);
+                        }
+                        if let Some(err) = &save_error {
+                            compact["saveError"] = json!(err);
+                        }
+                        result.output = compact.to_string();
+                        if let Some(path) = saved_path {
+                            followup_image = Some(json!({
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": format!("Screenshot captured from computer_use and saved at {path}.")},
+                                    {"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}
+                                ]
+                            }));
+                        }
+                    }
+                }
+            }
 
             let duration_ms = started_tool.elapsed().as_millis() as u64;
             let content_for_model = if result.ok {
@@ -524,10 +1038,16 @@ pub fn run_turn(
                     result.output.clone()
                 }
             } else {
-                format!(
-                    "Error: {}",
-                    result.error.clone().unwrap_or_else(|| "tool failed".into())
-                )
+                let err = result
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "tool failed".into());
+                match &result.recovery_hint {
+                    Some(hint) if !hint.trim().is_empty() => {
+                        format!("Error: {err}\nHint: {hint}")
+                    }
+                    _ => format!("Error: {err}"),
+                }
             };
             messages.push(json!({
                 "role": "tool",
@@ -535,6 +1055,9 @@ pub fn run_turn(
                 "name": call.name,
                 "content": content_for_model
             }));
+            if let Some(image_message) = followup_image {
+                followup_user_messages.push(image_message);
+            }
             host.emit(EngineEvent::ToolOutput {
                 tool_call_id: call.id.clone(),
                 output: result.output.clone(),
@@ -559,18 +1082,28 @@ pub fn run_turn(
             if !result.ok && transcript_tool_calls.len() > 200 {
                 break;
             }
+            if host.should_abort() {
+                fail_turn!("Run cancelled by user.".to_string(), true);
+            }
+        }
+        messages.extend(followup_user_messages);
+
+        if host.should_abort() {
+            fail_turn!("Run cancelled by user.".to_string(), true);
         }
 
         if transcript_tool_calls.len() > 200 {
-            let msg = "Tool call limit reached for this turn.".to_string();
-            host.emit(EngineEvent::Error { message: msg.clone() });
-            return Err(msg);
+            fail_turn!(
+                "Tool call limit reached for this turn.".to_string(),
+                false
+            );
         }
     }
 
-    let msg = format!("Stopped after {max_iterations} model iterations without a final answer.");
-    host.emit(EngineEvent::Error { message: msg.clone() });
-    Err(msg)
+    fail_turn!(
+        format!("Stopped after {max_iterations} model iterations without a final answer."),
+        false
+    );
 }
 
 fn merge_usage(total: &mut Option<TranscriptUsage>, next: &TranscriptUsage) {
@@ -606,9 +1139,53 @@ fn merge_usage(total: &mut Option<TranscriptUsage>, next: &TranscriptUsage) {
 }
 
 pub fn default_local_system_prompt() -> String {
-    "You are AgentChat running locally on the user's desktop. Work inside the chat workspace \
-(upload/, output/, temp/). Use the provided tools to read, write and run things; all paths are \
-relative to the workspace root. Ask before destructive or external actions when the permission \
-mode requires it. Keep outputs concise and place final deliverables in output/."
+    "You are AgentChat running locally on the user's desktop. The chat workspace root is your \
+current working directory; treat it as a logical workspace root labeled `workspace`. Always use \
+relative POSIX paths such as upload/, output/ and temp/ in tools and in your answers, and never \
+print or rely on absolute host filesystem paths. Put user-provided files in upload/, scratch \
+work in temp/, and final deliverables in output/. Ask before destructive, shell, computer-control \
+or external actions when the permission mode requires approval. Keep outputs concise."
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_preamble;
+
+    #[test]
+    fn compaction_keeps_text_history_when_messages_contain_large_images() {
+        let make = |role: &str, text: &str| {
+            serde_json::json!({"role": role, "content": text})
+        };
+        let image = serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look at this"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(4_000_000))}}
+            ]
+        });
+        let mut messages = vec![
+            make("system", "system"),
+            make("user", "old user message"),
+            make("assistant", "old assistant answer"),
+            image,
+            make("assistant", "current reply"),
+        ];
+        super::compact_messages(&mut messages, 180_000);
+        assert_eq!(messages.len(), 5, "image payload should not compact history");
+        assert!(messages.iter().any(|m| m["content"] == "old user message"));
+    }
+
+    #[test]
+    fn preamble_summary_uses_last_non_empty_line_and_clamps() {
+        assert_eq!(
+            summarize_preamble("First line.\n\nLast line here.  \n"),
+            Some("Last line here.".to_string())
+        );
+        assert_eq!(summarize_preamble("   \n\n "), None);
+        let long = "a".repeat(300);
+        let summary = summarize_preamble(&long).unwrap();
+        assert_eq!(summary.chars().count(), 241);
+        assert!(summary.ends_with('…'));
+    }
 }

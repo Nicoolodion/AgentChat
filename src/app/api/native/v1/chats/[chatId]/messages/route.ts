@@ -217,6 +217,17 @@ export async function POST(
       kind: attachment.kind,
     }));
 
+    // Fetch history BEFORE persisting this turn, then add the current user
+    // message explicitly. (Fetching after appending also works, but this makes
+    // the first-exchange/title detection unambiguous and keeps the model
+    // message list exactly one copy of the current prompt.)
+    const priorConversation = await getConversationForModel({
+      userId: ctx.auth.userId,
+      chatId: chat.id,
+      userKey: ctx.auth.userKey,
+      maxMessages: 30,
+    });
+    const isFirstExchange = priorConversation.filter((m) => m.role === "user").length === 0;
     await appendMessageToChat({
       chatId: chat.id,
       role: "user",
@@ -224,13 +235,10 @@ export async function POST(
       toolPayload: attachmentRefs.length ? encodeUserAttachmentsPayload(attachmentRefs) : undefined,
       userKey: ctx.auth.userKey,
     });
-
-    const priorConversation = await getConversationForModel({
-      userId: ctx.auth.userId,
-      chatId: chat.id,
-      userKey: ctx.auth.userKey,
-      maxMessages: 30,
-    });
+    const modelMessages = [
+      ...priorConversation,
+      { role: "user" as const, content: persistedUserContent },
+    ];
 
     const stream = new ReadableStream({
       start(controller) {
@@ -245,7 +253,7 @@ export async function POST(
                     role: "system",
                     content: buildDefaultSystemPrompt({ extraInstructions: customAgentSystemPrompt }),
                   },
-                  ...priorConversation,
+                  ...modelMessages,
                 ],
                 attachments: preparedAttachments,
                 latestUserPrompt: parsed.data.content,
@@ -327,8 +335,7 @@ export async function POST(
             };
             writeSseSync(controller, doneEvent.type, doneEvent.data);
 
-            const userTurns = priorConversation.filter((m) => m.role === "user").length;
-            if (userTurns <= 1) {
+            if (isFirstExchange) {
               const settings = getAppSettings();
               const titleModel = normalizeDefaultModel(settings.models.title);
               const title = await generateChatTitle({

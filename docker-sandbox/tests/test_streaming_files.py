@@ -608,3 +608,63 @@ def test_file_manifest_handles_concurrent_delete_and_permission_errors(
         assert res.is_json
     finally:
         locked_dir.chmod(0o700)
+
+
+def test_file_manifest_hides_known_internal_work_entries_only(client, tmp_path):
+    base = tmp_path / SID
+    (base / "upload").mkdir(parents=True)
+    (base / "output").mkdir(parents=True)
+    for name in (".docx-work", ".session_images", ".kimi_pptd_runtime"):
+        d = base / name
+        d.mkdir()
+        (d / "state").write_text("internal", encoding="utf-8")
+    for name in (".session_state.pkl", ".session_state", ".session_globals.json"):
+        (base / name).write_text("internal", encoding="utf-8")
+    (base / "upload" / "user.txt").write_text("user", encoding="utf-8")
+    (base / "upload" / ".env").write_text("kept-dotfile", encoding="utf-8")
+    (base / "output" / ".custom").write_text("kept", encoding="utf-8")
+
+    res = client.post("/file/manifest", json={"session_id": SID}, headers=AUTH)
+    assert res.status_code == 200, res.get_json()
+    paths = [item["path"] for item in res.get_json()["files"]]
+    assert paths == ["output/.custom", "upload/.env", "upload/user.txt"]
+
+
+def test_fix_alloc_ownership_heals_session_root_subtree(tmp_path, monkeypatch):
+    base = tmp_path / SID
+    nested = base / "output" / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "report.docx").write_bytes(b"PK")
+    monkeypatch.setattr(sandbox_server, "WORKSPACE_ROOT", tmp_path)
+
+    calls = []
+
+    def fake_repair(session_id, root, **kwargs):
+        calls.append((session_id, Path(root), kwargs))
+
+    monkeypatch.setattr(sandbox_server, "repair_tree_ownership", fake_repair)
+    sandbox_server._fix_alloc_ownership(SID, "/")
+
+    assert calls == [
+        (SID, base.resolve(), {"dir_mode": None, "ensure_file_owner_rw": False})
+    ]
+
+
+def test_fix_alloc_ownership_repairs_nested_dirs_recursively(tmp_path, monkeypatch):
+    if os.geteuid() != 0:
+        pytest.skip("requires root for chown")
+    base = tmp_path / SID
+    nested = base / "output" / "a" / "b"
+    nested.mkdir(parents=True)
+    leaf = nested / "report.docx"
+    leaf.write_bytes(b"PK")
+    for p in (base / "output", base / "output" / "a", nested, leaf):
+        os.chown(p, 1001, 1001)
+    monkeypatch.setattr(sandbox_server, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(isolation, "WORKSPACE_ROOT", tmp_path)
+
+    sandbox_server._fix_alloc_ownership(SID, "/")
+    auid, agid = isolation.alloc_ids(SID)
+    for p in (nested, leaf):
+        st = p.stat()
+        assert (st.st_uid, st.st_gid) == (auid, agid), p

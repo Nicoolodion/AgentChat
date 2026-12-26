@@ -16,7 +16,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import type { NativeHandoff } from "@prisma/client";
+import type { NativeHandoff, Prisma } from "@prisma/client";
 
 import {
   NativeApiError,
@@ -34,9 +34,13 @@ import {
 } from "@native-protocol";
 import { isAdminUsername } from "@/lib/admin";
 import { getAppSettings, getNativeSettings, reloadAppSettings } from "@/lib/app-settings";
-import { appendMessageToChat, getConversationForModel } from "@/lib/chat-store";
+import {
+  appendMessageToChat,
+  getConversationForModel,
+  getConversationForModelFromLeaf,
+} from "@/lib/chat-store";
 import { buildActivePath } from "@/lib/chat-tree";
-import type { ChatToolCall, MessageSegment } from "@/lib/chat-types";
+import { decodeUserAttachmentsPayload, type ChatToolCall, type MessageSegment } from "@/lib/chat-types";
 import {
   decodeKeyFromBase64,
   decryptString,
@@ -65,8 +69,13 @@ import {
 } from "@/lib/agent/sandbox";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
 import {
+  createAgentTurnEventCollector,
+  maybeAutoGenerateChatTitle,
+} from "@/lib/agent/agent-turn-service";
+import {
   agentSignals,
   claimAgentSessionForRun,
+  clearGracefulStop,
 } from "@/lib/agent/runner-store";
 import { endLiveRun } from "@/lib/agent/live-state";
 
@@ -80,13 +89,20 @@ const MAX_TRANSCRIPT_BYTES = 20 * 1024 * 1024;
 const MAX_TRANSCRIPT_MESSAGES = 5000;
 
 type ContinuationState = {
-  state: "pending" | "started" | "done" | "failed";
+  state: "pending" | "started" | "done" | "failed" | "cancelled";
   attempts: number;
   baseline?: string;
   startedAt?: string;
   finishedAt?: string;
+  cancelledAt?: string;
+  /** Per-attempt lease id; lets a stale worker avoid overwriting a newer state. */
+  attemptId?: string;
   error?: string;
 };
+
+const MAX_CONTINUATION_ATTEMPTS = 3;
+const CONTINUATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const CONTINUATION_STARTED_LEASE_MS = 2 * 60 * 1000;
 
 type TransferState = {
   files: Record<string, { size: number; sha256: string; uploadedAt: string }>;
@@ -849,6 +865,7 @@ async function buildServerTranscript(
     if (row.encryptedToolPayload) {
       toolPayload = safeDecrypt(row.encryptedToolPayload, userKey) ?? undefined;
     }
+    const attachments = toolPayload ? decodeUserAttachmentsPayload(toolPayload) : [];
     const toolCalls = mapServerToolCalls(row.encryptedToolCalls, userKey, toolRows);
     const message: TranscriptMessage = {
       id: row.id,
@@ -860,6 +877,7 @@ async function buildServerTranscript(
     if (reasoningSegments) message.reasoningSegments = reasoningSegments;
     if (contentSegments) message.contentSegments = contentSegments;
     if (toolPayload !== undefined) message.toolPayload = toolPayload;
+    if (attachments.length) message.attachments = attachments;
     if (toolCalls) message.toolCalls = toolCalls;
     if (row.providerModel) message.providerModel = row.providerModel;
     if (row.ttftMs !== null) message.ttftMs = row.ttftMs;
@@ -1181,58 +1199,6 @@ function normalizeTranscriptSegmentsForImport(
   return out.length ? out : undefined;
 }
 
-async function importTranscriptMessages(input: {
-  chatId: string;
-  transcript: Transcript;
-  userKey: Buffer;
-}): Promise<void> {
-  for (const message of input.transcript.messages) {
-    if (message.hidden) continue;
-    if (message.role === "tool") continue;
-    await appendMessageToChat({
-      chatId: input.chatId,
-      role: message.role,
-      content: message.content,
-      userKey: input.userKey,
-      ...(message.reasoning ? { reasoning: message.reasoning } : {}),
-      ...(normalizeTranscriptSegmentsForImport(message.reasoningSegments)
-        ? { reasoningSegments: normalizeTranscriptSegmentsForImport(message.reasoningSegments) }
-        : {}),
-      ...(normalizeTranscriptSegmentsForImport(message.contentSegments)
-        ? { contentSegments: normalizeTranscriptSegmentsForImport(message.contentSegments) }
-        : {}),
-      ...(message.toolPayload !== undefined ? { toolPayload: message.toolPayload } : {}),
-      ...(mapTranscriptToolCalls(message.toolCalls)
-        ? { toolCalls: mapTranscriptToolCalls(message.toolCalls) }
-        : {}),
-      ...(message.usage?.promptTokens !== undefined
-        ? { usagePromptTokens: message.usage.promptTokens }
-        : {}),
-      ...(message.usage?.completionTokens !== undefined
-        ? { usageCompletionTokens: message.usage.completionTokens }
-        : {}),
-      ...(message.usage?.totalTokens !== undefined
-        ? { usageTotalTokens: message.usage.totalTokens }
-        : {}),
-      ...(message.usage?.cachedTokens !== undefined
-        ? { usageCachedTokens: message.usage.cachedTokens }
-        : {}),
-      ...(message.usage?.energyJoules !== undefined
-        ? { energyJoules: message.usage.energyJoules }
-        : {}),
-      ...(message.usage?.energyKwh !== undefined ? { energyKwh: message.usage.energyKwh } : {}),
-      ...(message.usage?.energyDurationSeconds !== undefined
-        ? { energyDurationSeconds: message.usage.energyDurationSeconds }
-        : {}),
-      ...(message.providerModel ? { providerModel: message.providerModel } : {}),
-      ...(message.ttftMs !== undefined ? { ttftMs: message.ttftMs } : {}),
-      ...(message.avgTokensPerSecond !== undefined
-        ? { avgTokensPerSecond: message.avgTokensPerSecond }
-        : {}),
-    });
-  }
-}
-
 async function uploadHandoffFilesToWorkspace(input: {
   handoffId: string;
   sessionId: string;
@@ -1272,6 +1238,88 @@ async function uploadHandoffFilesToWorkspace(input: {
   }
   void input.userKey;
   void input.existingPaths;
+}
+
+async function createHandoffAgentSession(chatId: string, userId: string): Promise<string> {
+  const session = await prisma.agentSession.create({
+    data: { chatId, userId, status: "idle", workspacePath: "" },
+  });
+  const workspacePath = await createHostWorkspace(session.id).catch(() => "");
+  if (workspacePath) {
+    await prisma.agentSession
+      .update({ where: { id: session.id }, data: { workspacePath } })
+      .catch(() => undefined);
+  }
+  return session.id;
+}
+
+function transcriptMessageCreateData(input: {
+  chatId: string;
+  parentId: string | null;
+  message: TranscriptMessage;
+  userKey: Buffer;
+}) {
+  const { message, userKey } = input;
+  const reasoningSegments = normalizeTranscriptSegmentsForImport(message.reasoningSegments);
+  const contentSegments = normalizeTranscriptSegmentsForImport(message.contentSegments);
+  const toolCalls = mapTranscriptToolCalls(message.toolCalls);
+  return {
+    chatId: input.chatId,
+    parentId: input.parentId,
+    role: message.role,
+    encryptedContent: encryptString(message.content, userKey),
+    encryptedReasoning: message.reasoning ? encryptString(message.reasoning, userKey) : null,
+    encryptedReasoningSegments: reasoningSegments
+      ? encryptString(JSON.stringify(reasoningSegments), userKey)
+      : null,
+    encryptedContentSegments: contentSegments
+      ? encryptString(JSON.stringify(contentSegments), userKey)
+      : null,
+    encryptedToolPayload: message.toolPayload
+      ? encryptString(message.toolPayload, userKey)
+      : null,
+    encryptedToolCalls: toolCalls ? encryptString(JSON.stringify(toolCalls), userKey) : null,
+    usagePromptTokens: message.usage?.promptTokens ?? null,
+    usageCompletionTokens: message.usage?.completionTokens ?? null,
+    usageTotalTokens: message.usage?.totalTokens ?? null,
+    usageCachedTokens: message.usage?.cachedTokens ?? null,
+    energyJoules: message.usage?.energyJoules ?? null,
+    energyKwh: message.usage?.energyKwh ?? null,
+    energyDurationSeconds: message.usage?.energyDurationSeconds ?? null,
+    providerModel: message.providerModel ?? null,
+    ttftMs: message.ttftMs ?? null,
+    avgTokensPerSecond: message.avgTokensPerSecond ?? null,
+  };
+}
+
+/**
+ * Atomically replace a chat's transcript with the imported one. Runs inside
+ * the caller's transaction so a failure anywhere rolls back to the old
+ * messages/activeLeafId instead of leaving an empty or half-imported chat.
+ */
+async function replaceTranscriptMessagesInTx(
+  tx: Prisma.TransactionClient,
+  input: { chatId: string; transcript: Transcript; userKey: Buffer },
+): Promise<string | null> {
+  await tx.message.deleteMany({ where: { chatId: input.chatId } });
+  let parentId: string | null = null;
+  let lastId: string | null = null;
+  for (const message of input.transcript.messages) {
+    if (message.hidden) continue;
+    if (message.role === "tool") continue;
+    const created: { id: string } = await tx.message.create({
+      data: transcriptMessageCreateData({
+        chatId: input.chatId,
+        parentId,
+        message,
+        userKey: input.userKey,
+      }),
+      select: { id: true },
+    });
+    parentId = created.id;
+    lastId = created.id;
+  }
+  return lastId;
 }
 
 async function commitToCloud(
@@ -1330,6 +1378,9 @@ async function commitToCloud(
     return (fromRow || transcript.title || "Imported from desktop").trim().slice(0, 120) || "New chat";
   })();
 
+  let createdChatId: string | null = null;
+  let createdSessionId: string | null = null;
+  let committed = false;
   try {
     let chat = row.chatId
       ? await prisma.chat.findFirst({
@@ -1337,55 +1388,10 @@ async function commitToCloud(
           include: { agentSession: true },
         })
       : null;
-    let sessionId: string;
+    const wasStaging = chat?.nativeStaging === true;
+    const hadExistingSession = Boolean(chat?.agentSession);
 
-    if (chat) {
-      const wasStaging = chat.nativeStaging;
-      const wasDetached = chat.ownerKind === "desktop";
-      await prisma.chat.update({
-        where: { id: chat.id },
-        data: {
-          nativeStaging: false,
-          clientOrigin: null,
-          ownerKind: "cloud",
-          ownerDeviceId: null,
-          detachedAt: null,
-          encryptedTitle: encryptString(title, ctx.auth.userKey),
-          model: row.model || chat.model,
-          agentModeLocked: true,
-          // The transcript is replaced below; drop the old branch pointer so
-          // the imported first message starts a fresh root chain.
-          activeLeafId: null,
-          updatedAt: new Date(),
-        },
-      });
-      // Promote: remove the old staging link so a migrated chat is no longer
-      // treated as a hidden staging workspace for future cloud tools.
-      if (wasStaging) {
-        await prisma.nativeChatLink.deleteMany({ where: { chatId: chat.id } }).catch(() => undefined);
-      }
-      // Replace frozen/old transcript history with the canonical one (this
-      // also drops any staging-only rows before promoting a hidden workspace).
-      await prisma.message.deleteMany({ where: { chatId: chat.id } });
-      const existingSession = chat.agentSession;
-      if (existingSession && !wasStaging) {
-        sessionId = existingSession.id;
-        await prisma.agentToolCall.deleteMany({ where: { sessionId } });
-        await prisma.agentArtifact.deleteMany({ where: { sessionId } });
-      } else {
-        if (existingSession) {
-          await deleteHostWorkspace(existingSession.id).catch(() => undefined);
-          await prisma.agentSession.delete({ where: { id: existingSession.id } }).catch(() => undefined);
-        }
-        const session = await prisma.agentSession.create({
-          data: { chatId: chat.id, userId: ctx.auth.userId, status: "idle", workspacePath: "" },
-        });
-        const workspacePath = await createHostWorkspace(session.id).catch(() => "");
-        await prisma.agentSession.update({ where: { id: session.id }, data: { workspacePath } });
-        sessionId = session.id;
-      }
-      void wasDetached;
-    } else {
+    if (!chat) {
       chat = await prisma.chat.create({
         data: {
           userId: ctx.auth.userId,
@@ -1397,23 +1403,28 @@ async function commitToCloud(
         },
         include: { agentSession: true },
       });
-      const session = await prisma.agentSession.create({
-        data: { chatId: chat.id, userId: ctx.auth.userId, status: "idle", workspacePath: "" },
-      });
-      const workspacePath = await createHostWorkspace(session.id).catch(() => "");
-      await prisma.agentSession.update({ where: { id: session.id }, data: { workspacePath } });
-      sessionId = session.id;
+      createdChatId = chat.id;
     }
 
+    let sessionId: string;
+    if (chat.agentSession) {
+      sessionId = chat.agentSession.id;
+    } else {
+      sessionId = await createHandoffAgentSession(chat.id, ctx.auth.userId);
+      createdSessionId = sessionId;
+    }
+
+    // Prepare the workspace + upload files BEFORE any destructive DB change.
+    // On failure the old transcript/messages and activeLeafId stay intact.
     const healthy = await sandboxHealthCheck().catch(() => false);
     if (healthy) {
       await sandboxCreateWorkspace(sessionId).catch(() => undefined);
     }
 
-    // Make the workspace match the manifest: cache the files already present
-    // and delete entries that the desktop no longer has (returning detached chat).
+    // Cache the files currently present so stale entries can be removed only
+    // after the transcript commit succeeds.
     let existingPaths: Set<string> | undefined;
-    if (healthy && manifest.files.length > 0) {
+    if (healthy && hadExistingSession) {
       try {
         const current = await sandboxFileManifest(sessionId, {
           maxFiles: Math.max(settings.handoff.maxFiles, manifest.files.length) + 1,
@@ -1432,6 +1443,36 @@ async function commitToCloud(
       existingPaths,
     });
 
+    // Atomic replacement of the transcript + chat metadata/ownership promotion.
+    await prisma.$transaction(async (tx) => {
+      const lastId = await replaceTranscriptMessagesInTx(tx, {
+        chatId: chat.id,
+        transcript,
+        userKey: ctx.auth.userKey,
+      });
+      await tx.chat.update({
+        where: { id: chat.id },
+        data: {
+          nativeStaging: false,
+          clientOrigin: null,
+          ownerKind: "cloud",
+          ownerDeviceId: null,
+          detachedAt: null,
+          encryptedTitle: encryptString(title, ctx.auth.userKey),
+          model: row.model || chat.model,
+          agentModeLocked: true,
+          activeLeafId: lastId,
+          updatedAt: new Date(),
+        },
+      });
+      if (hadExistingSession) {
+        await tx.agentToolCall.deleteMany({ where: { sessionId } });
+        await tx.agentArtifact.deleteMany({ where: { sessionId } });
+      }
+    });
+    committed = true;
+
+    // The transcript is safely persisted; now clean up stale files/link rows.
     if (existingPaths) {
       const wanted = new Set(manifest.files.map((file) => file.path));
       for (const stale of existingPaths) {
@@ -1440,19 +1481,15 @@ async function commitToCloud(
         }
       }
     }
-
-    await importTranscriptMessages({
-      chatId: chat.id,
-      transcript,
-      userKey: ctx.auth.userKey,
-    });
+    if (wasStaging) {
+      await prisma.nativeChatLink.deleteMany({ where: { chatId: chat.id } }).catch(() => undefined);
+    }
 
     const baseline = new Date().toISOString();
     const continuationAllowed =
       row.autoContinue &&
       settings.handoff.allowAutomaticContinuation &&
-      (request.autoContinue === undefined ? true : request.autoContinue) &&
-      settings.handoff.allowAutomaticContinuation;
+      (request.autoContinue === undefined ? true : request.autoContinue);
     let continuationStarted = false;
     if (continuationAllowed) {
       state.continuation = { state: "pending", attempts: 0, baseline };
@@ -1484,7 +1521,18 @@ async function commitToCloud(
       agentSessionId: sessionId,
     };
   } catch (error) {
-    await revertCommit(row.id, "ready", error instanceof Error ? error.message : "Commit failed.");
+    if (!committed) {
+      if (createdSessionId) {
+        await deleteHostWorkspace(createdSessionId).catch(() => undefined);
+        await prisma.agentSession
+          .delete({ where: { id: createdSessionId } })
+          .catch(() => undefined);
+      }
+      if (createdChatId) {
+        await prisma.chat.delete({ where: { id: createdChatId } }).catch(() => undefined);
+      }
+      await revertCommit(row.id, "ready", error instanceof Error ? error.message : "Commit failed.");
+    }
     throw error;
   }
 }
@@ -1573,6 +1621,25 @@ async function commitToDesktop(
       });
     }
 
+    // Move ownership atomically FIRST. Workspace/artifact cleanup runs only
+    // after the ownership transaction succeeds, so a failed commit cannot
+    // delete cloud files while the chat still belongs to the cloud.
+    const completed = await prisma.$transaction(async (tx) => {
+      await tx.chat.update({
+        where: { id: chat.id },
+        data: {
+          ownerKind: "desktop",
+          ownerDeviceId: ctx.device.id,
+          detachedAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      return tx.nativeHandoff.update({
+        where: { id: row.id },
+        data: { status: "completed", completedAt: new Date(), error: null },
+      });
+    });
+
     if (chat.agentSession) {
       const sessionId = chat.agentSession.id;
       for (const file of manifest.files) {
@@ -1593,21 +1660,6 @@ async function commitToDesktop(
       await prisma.agentArtifact.deleteMany({ where: { sessionId } }).catch(() => undefined);
     }
 
-    const completed = await prisma.$transaction(async (tx) => {
-      await tx.chat.update({
-        where: { id: chat.id },
-        data: {
-          ownerKind: "desktop",
-          ownerDeviceId: ctx.device.id,
-          detachedAt: new Date(),
-          updatedAt: new Date(),
-        },
-      });
-      return tx.nativeHandoff.update({
-        where: { id: row.id },
-        data: { status: "completed", completedAt: new Date(), error: null },
-      });
-    });
     await removeNativeHandoffDir(row.id);
     await emitHandoffUpdated(completed, ctx.auth.userKey);
 
@@ -1740,14 +1792,63 @@ function resolveNativeUserKey(userId: string): Promise<Buffer | null> {
 
 const noopAgentEvent = (): void => undefined;
 
+/**
+ * Durably cancel any pending/started auto-continuation for a chat. Called by
+ * the stop route so a stop is terminal even when no live AbortController
+ * exists yet (pending continuation), and so the sweeper never resumes it.
+ */
+export async function cancelHandoffContinuationsForChat(chatId: string): Promise<number> {
+  const rows = await prisma.nativeHandoff.findMany({
+    where: { chatId, direction: "to_cloud", status: "completed" },
+    select: { id: true, transferStateJson: true },
+  });
+  let cancelled = 0;
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    const state = parseTransferState(row.transferStateJson);
+    const cont = state.continuation;
+    if (!cont || cont.state === "done" || cont.state === "failed" || cont.state === "cancelled") {
+      continue;
+    }
+    state.continuation = {
+      ...cont,
+      state: "cancelled",
+      finishedAt: now,
+      cancelledAt: now,
+      error: "Stopped by user",
+    };
+    const updated = await prisma.nativeHandoff
+      .updateMany({
+        where: { id: row.id, status: "completed" },
+        data: { transferStateJson: JSON.stringify(state) },
+      })
+      .catch(() => null);
+    if (updated?.count) cancelled++;
+  }
+  return cancelled;
+}
+
+async function readFreshContinuation(handoffId: string): Promise<ContinuationState | undefined> {
+  const fresh = await prisma.nativeHandoff
+    .findUnique({ where: { id: handoffId }, select: { transferStateJson: true } })
+    .catch(() => null);
+  if (!fresh) return undefined;
+  return parseTransferState(fresh.transferStateJson).continuation;
+}
+
 export async function runHandoffContinuation(handoffId: string): Promise<void> {
   const row = await prisma.nativeHandoff.findUnique({ where: { id: handoffId } });
   if (!row || row.direction !== "to_cloud" || row.status !== "completed" || !row.chatId) return;
   const state = parseTransferState(row.transferStateJson);
   const cont = state.continuation;
-  if (!cont || cont.state === "done" || cont.state === "failed") return;
-  if (cont.attempts >= 3) {
-    state.continuation = { ...cont, state: "failed", finishedAt: new Date().toISOString() };
+  if (!cont || cont.state === "done" || cont.state === "failed" || cont.state === "cancelled") return;
+  if (cont.attempts >= MAX_CONTINUATION_ATTEMPTS) {
+    state.continuation = {
+      ...cont,
+      state: "failed",
+      finishedAt: new Date().toISOString(),
+      error: "Maximum continuation attempts reached",
+    };
     await prisma.nativeHandoff
       .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
       .catch(() => undefined);
@@ -1794,14 +1895,34 @@ export async function runHandoffContinuation(handoffId: string): Promise<void> {
     return;
   }
 
+  // Re-check after winning the claim: the user may have stopped the pending
+  // continuation in the meantime.
+  const freshBeforeStart = await readFreshContinuation(row.id);
+  if (
+    !freshBeforeStart ||
+    freshBeforeStart.state === "cancelled" ||
+    freshBeforeStart.state === "done" ||
+    freshBeforeStart.state === "failed"
+  ) {
+    await prisma.agentSession
+      .updateMany({ where: { id: session.id, status: "thinking" }, data: { status: "idle" } })
+      .catch(() => undefined);
+    return;
+  }
+
+  const attemptId = randomUUID();
   state.continuation = {
-    ...cont,
+    ...freshBeforeStart,
     state: "started",
-    attempts: cont.attempts + 1,
+    attempts: freshBeforeStart.attempts + 1,
     startedAt: new Date().toISOString(),
+    attemptId,
   };
   await prisma.nativeHandoff
-    .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
+    .updateMany({
+      where: { id: row.id, status: "completed" },
+      data: { transferStateJson: JSON.stringify(state) },
+    })
     .catch(() => undefined);
 
   const resumeInstruction = row.resumeInstructionCipher
@@ -1811,14 +1932,67 @@ export async function runHandoffContinuation(handoffId: string): Promise<void> {
     resumeInstruction?.trim() ||
     "Continue from the desktop handoff. Use the imported conversation and workspace as context and carry on with the user's task.";
 
-  const priorConversation = await getConversationForModel({
-    userId: row.userId,
-    chatId: chat.id,
-    userKey,
-    maxMessages: 30,
-  });
-  const ac = new AbortController();
-  agentSignals.set(session.id, ac);
+  // Persist the continuation prompt as a visible user turn (never a hidden
+  // assistant-only run). On a retry after a failed attempt, reuse the already
+  // persisted prompt and build history from before it so it is not duplicated.
+  let priorConversation;
+  const baselineDate = state.continuation.baseline
+    ? new Date(state.continuation.baseline)
+    : null;
+  let existingContinuationUser: { id: string; parentId: string | null } | null = null;
+  if (baselineDate && !Number.isNaN(baselineDate.getTime())) {
+    const candidates = await prisma.message.findMany({
+      where: { chatId: chat.id, role: "user", createdAt: { gt: baselineDate } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      select: { id: true, parentId: true, encryptedContent: true },
+    });
+    for (const candidate of candidates) {
+      try {
+        if (decryptString(candidate.encryptedContent, userKey) === userMessage) {
+          existingContinuationUser = { id: candidate.id, parentId: candidate.parentId };
+          break;
+        }
+      } catch {
+        // ignore undecryptable row
+      }
+    }
+  }
+  if (existingContinuationUser) {
+    priorConversation = existingContinuationUser.parentId
+      ? await getConversationForModelFromLeaf({
+          userId: row.userId,
+          chatId: chat.id,
+          userKey,
+          leafId: existingContinuationUser.parentId,
+          includeLeaf: true,
+          maxMessages: 30,
+        })
+      : [];
+  } else {
+    priorConversation = await getConversationForModel({
+      userId: row.userId,
+      chatId: chat.id,
+      userKey,
+      maxMessages: 30,
+    });
+    await appendMessageToChat({
+      chatId: chat.id,
+      role: "user",
+      content: userMessage,
+      userKey,
+    });
+  }
+
+  const existingAc = agentSignals.get(session.id);
+  const ac = existingAc ?? new AbortController();
+  if (!existingAc) agentSignals.set(session.id, ac);
+  const collector = createAgentTurnEventCollector();
+  const wrappedSendEvent = (event: import("@/lib/agent/types").AgentSseEvent) => {
+    collector.handle(event);
+    noopAgentEvent();
+  };
+  const isAdmin = isAdminUsername(chat.user.username);
+  let stopped = false;
 
   try {
     const completion = await runAgentExecution({
@@ -1827,25 +2001,35 @@ export async function runHandoffContinuation(handoffId: string): Promise<void> {
       userMessage,
       priorConversation,
       model: chat.model,
-      sendEvent: noopAgentEvent,
+      sendEvent: wrappedSendEvent,
       signal: ac.signal,
       taskSource: "native",
-      viewerIsAdmin: isAdminUsername(chat.user.username),
+      viewerIsAdmin: isAdmin,
     });
 
-    if (ac.signal.aborted) {
+    const freshAfter = await readFreshContinuation(row.id);
+    stopped = ac.signal.aborted || freshAfter?.state === "cancelled";
+    if (stopped) {
       state.continuation = {
         ...state.continuation!,
-        state: "failed",
+        state: "cancelled",
         finishedAt: new Date().toISOString(),
-        error: "Aborted",
+        cancelledAt: new Date().toISOString(),
+        error: "Stopped by user",
       };
     } else {
+      collector.flush();
+      const toolCalls = collector.getToolCalls();
+      const contentSegments = completion.contentSegments ?? collector.getContentSegments();
+      const reasoningSegments = completion.reasoningSegments ?? collector.getReasoningSegments();
       await appendMessageToChat({
         chatId: chat.id,
         role: "assistant",
         content: completion.content,
         reasoning: completion.reasoning,
+        reasoningSegments: reasoningSegments.length ? reasoningSegments : undefined,
+        contentSegments: contentSegments.length ? contentSegments : undefined,
+        toolCalls: toolCalls.length ? toolCalls : undefined,
         userKey,
         usagePromptTokens: completion.usagePromptTokens,
         usageCompletionTokens: completion.usageCompletionTokens,
@@ -1864,29 +2048,70 @@ export async function runHandoffContinuation(handoffId: string): Promise<void> {
         finishedAt: new Date().toISOString(),
         error: undefined,
       };
+      await maybeAutoGenerateChatTitle({
+        userId: row.userId,
+        chatId: chat.id,
+        userKey,
+        userMessage,
+        assistantMessage: completion.content,
+        chatModel: chat.model,
+        viewerIsAdmin: isAdmin,
+        providerSessionId: chat.id,
+      }).catch(() => undefined);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Continuation failed.";
-    state.continuation = {
-      ...state.continuation!,
-      state: state.continuation!.attempts >= 3 ? "failed" : "pending",
-      error: message.slice(0, 500),
-    };
+    const freshOnError = await readFreshContinuation(row.id).catch(() => undefined);
+    const wasStopped =
+      ac.signal.aborted ||
+      (error as Error)?.name === "AbortError" ||
+      freshOnError?.state === "cancelled";
+    stopped = wasStopped;
+    if (wasStopped) {
+      state.continuation = {
+        ...state.continuation!,
+        state: "cancelled",
+        finishedAt: new Date().toISOString(),
+        cancelledAt: new Date().toISOString(),
+        error: "Stopped by user",
+      };
+    } else if (freshOnError?.state === "cancelled") {
+      state.continuation = freshOnError;
+    } else {
+      state.continuation = {
+        ...state.continuation!,
+        state:
+          state.continuation!.attempts >= MAX_CONTINUATION_ATTEMPTS ? "failed" : "pending",
+        error: message.slice(0, 500),
+      };
+    }
     await prisma.agentSession
       .updateMany({
         where: { id: session.id, status: { in: ["thinking", "executing"] } },
         data: {
-          status: (error as Error)?.name === "AbortError" ? "idle" : "error",
-          errorMessage: message.slice(0, 500),
+          status: wasStopped ? "idle" : "error",
+          errorMessage: wasStopped ? "Stopped by user" : message.slice(0, 500),
         },
       })
       .catch(() => undefined);
   } finally {
-    agentSignals.delete(session.id);
+    if (agentSignals.get(session.id) === ac) agentSignals.delete(session.id);
+    clearGracefulStop(session.id);
     endLiveRun(session.id);
-    await prisma.nativeHandoff
-      .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
-      .catch(() => undefined);
+    // A stop route may have durably marked the continuation cancelled while
+    // this worker was running; never overwrite that terminal state.
+    const latestCont = await readFreshContinuation(row.id).catch(() => undefined);
+    const localAttemptId = state.continuation?.attemptId;
+    const supersededByNewAttempt =
+      latestCont?.state === "started" &&
+      Boolean(latestCont.attemptId) &&
+      latestCont.attemptId !== localAttemptId;
+    if (latestCont?.state !== "cancelled" && !supersededByNewAttempt) {
+      await prisma.nativeHandoff
+        .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
+        .catch(() => undefined);
+    }
+    void stopped;
   }
 }
 
@@ -1899,18 +2124,50 @@ export async function resumePendingHandoffContinuations(): Promise<number> {
       autoContinue: true,
       chatId: { not: null },
     },
-    select: { id: true, transferStateJson: true },
+    select: { id: true, transferStateJson: true, completedAt: true, createdAt: true },
     orderBy: { completedAt: "desc" },
     take: 100,
   });
   let scheduled = 0;
+  const now = Date.now();
   for (const row of rows) {
     const state = parseTransferState(row.transferStateJson);
     const cont = state.continuation;
     if (!cont || (cont.state !== "pending" && cont.state !== "started")) continue;
+
+    // Expire stale pending/started continuations (the handoff transfer itself
+    // is long completed; a continuation left behind by a crash must not retry
+    // forever).
+    const referenceMs = cont.baseline
+      ? new Date(cont.baseline).getTime()
+      : (row.completedAt ?? row.createdAt).getTime();
+    if (Number.isFinite(referenceMs) && now - referenceMs > CONTINUATION_MAX_AGE_MS) {
+      state.continuation = {
+        ...cont,
+        state: "failed",
+        finishedAt: new Date().toISOString(),
+        error: "Continuation expired",
+      };
+      await prisma.nativeHandoff
+        .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
+        .catch(() => undefined);
+      continue;
+    }
+    if (cont.attempts >= MAX_CONTINUATION_ATTEMPTS) {
+      state.continuation = {
+        ...cont,
+        state: "failed",
+        finishedAt: new Date().toISOString(),
+        error: "Maximum continuation attempts reached",
+      };
+      await prisma.nativeHandoff
+        .update({ where: { id: row.id }, data: { transferStateJson: JSON.stringify(state) } })
+        .catch(() => undefined);
+      continue;
+    }
     // Avoid racing a run that is literally just starting.
     const startedMs = cont.startedAt ? new Date(cont.startedAt).getTime() : 0;
-    if (cont.state === "started" && Date.now() - startedMs < 2 * 60 * 1000) continue;
+    if (cont.state === "started" && now - startedMs < CONTINUATION_STARTED_LEASE_MS) continue;
     void runHandoffContinuation(row.id).catch(() => undefined);
     scheduled++;
   }

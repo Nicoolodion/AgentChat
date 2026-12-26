@@ -14,6 +14,7 @@ export type AdminProviderView = {
   modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
+  enabled: boolean;
   adminOnly: boolean;
   hasApiKey: boolean;
   active: boolean;
@@ -41,6 +42,7 @@ export async function listProvidersForAdmin(): Promise<AdminProviderView[]> {
       modelFormats: entry.modelFormats ?? {},
       apiKeyEnv: entry.apiKeyEnv ?? "",
       headers: entry.headers ?? {},
+      enabled: entry.enabled !== false,
       adminOnly: entry.adminOnly === true,
       hasApiKey: Boolean(key),
       active: activeById.get(entry.id) ?? false,

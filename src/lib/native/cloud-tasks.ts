@@ -204,7 +204,7 @@ export async function createNativeCloudTask(input: {
         cloudChatId: created.chatId,
         mobileTaskId: created.taskId,
         encryptedTitle: encryptString(title, input.ctx.auth.userKey),
-        wakeOnComplete: input.request.wakeOnComplete !== false,
+        wakeOnComplete: input.request.wakeOnComplete === true,
         status: "queued",
       },
     });
@@ -331,6 +331,7 @@ export async function getNativeCloudTaskResult(input: {
   return {
     taskId: row.id,
     status,
+    parentLocalChatId: row.parentLocalChatId,
     cloudChatId: row.cloudChatId,
     ...(content !== undefined ? { content } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
@@ -377,6 +378,7 @@ async function emitTaskEvent(input: {
       type: "cloud_task.completed",
       payload: {
         task: summary,
+        parentLocalChatId: input.row.parentLocalChatId,
         resultSummary: (input.content ?? "").slice(0, 500),
         artifactCount: input.artifactCount ?? 0,
         cloudChatId: input.row.cloudChatId,
@@ -390,6 +392,7 @@ async function emitTaskEvent(input: {
       type: "cloud_task.failed",
       payload: {
         task: { ...summary, status: "error", errorMessage: input.errorMessage ?? summary.errorMessage },
+        parentLocalChatId: input.row.parentLocalChatId,
         errorMessage: input.errorMessage ?? "Cloud task failed.",
         cloudChatId: input.row.cloudChatId,
       },
@@ -425,7 +428,7 @@ export async function completeNativeCloudTask(input: {
   });
   if (!row) return;
   const updated = await prisma.nativeCloudTask.updateMany({
-    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES } },
+    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES }, wakeDeliveredAt: null },
     data: { status: "done", completedAt: new Date(), errorMessage: null, startedAt: row.startedAt ?? new Date() },
   });
   if (updated.count === 0) return;
@@ -457,7 +460,7 @@ export async function failNativeCloudTask(input: {
   });
   if (!row) return;
   const updated = await prisma.nativeCloudTask.updateMany({
-    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES } },
+    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES }, wakeDeliveredAt: null },
     data: { status: "error", completedAt: new Date(), errorMessage: input.errorMessage.slice(0, 1000) },
   });
   if (updated.count === 0) return;
@@ -480,7 +483,7 @@ export async function stopNativeCloudTask(input: {
   });
   if (!row) return false;
   const updated = await prisma.nativeCloudTask.updateMany({
-    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES } },
+    where: { id: row.id, status: { in: ACTIVE_TASK_STATUSES }, wakeDeliveredAt: null },
     data: { status: "cancelled", completedAt: new Date(), errorMessage: null },
   });
   if (updated.count === 0) return false;

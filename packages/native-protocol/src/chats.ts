@@ -125,6 +125,7 @@ export type NativeAgentSseEvent =
         artifacts: NativeArtifactInfo[];
         meta?: { totalToolCalls: number; totalDurationMs: number };
         assistantMessage?: TranscriptMessage;
+        userMessage?: TranscriptMessage;
         usage?: NativeUsage;
         finishReason?: string;
         zdrFallback?: boolean;

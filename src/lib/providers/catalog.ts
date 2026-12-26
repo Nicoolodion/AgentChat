@@ -171,7 +171,7 @@ export async function fetchProviderModels(
   filter?: string,
 ): Promise<ModelInfo[]> {
   const search = (filter ?? "").trim().toLowerCase();
-  if (!provider.active) return [];
+  if (provider.enabled === false || !provider.active) return [];
 
   const url =
     `${provider.config.baseUrl}/models` +
@@ -224,7 +224,9 @@ export async function fetchProviderModels(
  * caching — callers go through fetchModelCatalog() for the cached list.
  */
 async function fetchCombinedCatalogUncached(): Promise<ModelInfo[]> {
-  const providers = getProvidersSnapshot().filter((p) => p.active);
+  const providers = getProvidersSnapshot().filter(
+    (p) => p.enabled !== false && p.active,
+  );
 
   const lists = await Promise.all(
     providers.map((p) => fetchProviderModels(p).catch(() => [] as ModelInfo[])),
@@ -256,14 +258,28 @@ export async function fetchAllModels(
   const isAdmin = opts?.isAdmin ?? true;
   const catalog = await fetchModelCatalog();
   // The cache holds every provider's catalog; visibility is applied per
-  // request so admin-only providers never leak into another user's picker.
-  const visible = isAdmin
-    ? catalog
-    : catalog.filter((model) => isModelAllowedForViewer(model.id, false));
+  // request (for admins too, so a stale cached list immediately hides models
+  // from a newly disabled provider).
+  const providersById = new Map(getProvidersSnapshot().map((p) => [p.config.id, p]));
+  const visible = catalog.filter((model) => {
+    const source = model.source ? providersById.get(model.source) : undefined;
+    if (source && source.enabled === false) return false;
+    return isModelAllowedForViewer(model.id, isAdmin);
+  });
 
   if (visible.length === 0) {
     const placeholder = normalizeDefaultModel(getAppSettings().models.default);
-    if (!isModelAllowedForViewer(placeholder, isAdmin)) return [];
+    const route = resolveProviderForModel(placeholder);
+    // Never surface a configured default as a sole placeholder when no usable
+    // provider can route it (e.g. its provider was globally disabled).
+    if (
+      !route ||
+      route.provider.enabled === false ||
+      !route.provider.active ||
+      !isModelAllowedForViewer(placeholder, isAdmin)
+    ) {
+      return [];
+    }
     if (filterModelsByQuery([{ id: placeholder, displayName: placeholder }], filter ?? "").length === 0) {
       return [];
     }

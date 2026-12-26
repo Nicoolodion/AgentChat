@@ -176,7 +176,7 @@ pub async fn local_handoff_push(
         store.chat_transcript(&chat_id, file_refs)?
     };
     let idempotency_key = uuid::Uuid::new_v4().to_string();
-    let auto = auto_continue.unwrap_or(true);
+    let auto = auto_continue.unwrap_or(false);
     let mut payload = json!({
         "direction": "to_cloud",
         "localChatId": chat_id,

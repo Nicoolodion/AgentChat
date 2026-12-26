@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use agentchat_core::checkpoint::CheckpointStore;
 use agentchat_core::computer::{execute_computer_action, ComputerUseBackend, Screenshot};
 use agentchat_core::engine::{
-    compact_messages, local_tool_definitions, run_turn, EngineEvent, EngineHost, ModelGateway,
-    ModelRequest, ModelResponse, TurnInput,
+    compact_messages, local_tool_definitions, run_turn, EngineEvent, EngineHost, ModelDelta,
+    ModelGateway, ModelRequest, ModelResponse, TurnAttachment, TurnInput,
 };
 use agentchat_core::mcp::{McpClient, McpServerConfig};
 use agentchat_core::permissions::{
@@ -17,9 +17,13 @@ use agentchat_core::permissions::{
     ToolCategory, ToolRequest,
 };
 use agentchat_core::protocol::*;
-use agentchat_core::store::{now_iso, LocalCloudTaskRecord, LocalHandoffRecord, LocalStore};
+use agentchat_core::store::{
+    now_iso, LocalCloudTaskRecord, LocalHandoffRecord, LocalMessage, LocalStore,
+};
 use agentchat_core::sync::{import_handoff_files, scan_workspace, stage_files};
-use agentchat_core::tools::{tool_request_for, LocalToolExecutor, ToolResult, Workspace};
+use agentchat_core::tools::{
+    approval_detail, tool_request_for, LocalToolExecutor, ToolResult, Workspace,
+};
 use agentchat_core::engine::EngineToolCall;
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -246,6 +250,15 @@ fn store_roundtrips_chats_messages_transcripts_and_handoff_records() {
     assert_eq!(store.event_cursor("events").unwrap(), 0);
     store.set_event_cursor("events", 42).unwrap();
     assert_eq!(store.event_cursor("events").unwrap(), 42);
+    store.set_event_cursor("events", 10).unwrap();
+    assert_eq!(store.event_cursor("events").unwrap(), 42);
+    store.set_event_cursor("events", 50).unwrap();
+    assert_eq!(store.event_cursor("events").unwrap(), 50);
+    store.kv_set("k", "v1").unwrap();
+    assert_eq!(store.kv_get("k").unwrap().as_deref(), Some("v1"));
+    assert!(!store.consume_kv("k", "v2").unwrap());
+    assert!(store.consume_kv("task_wake:t1", "done").unwrap());
+    assert!(!store.consume_kv("task_wake:t1", "done").unwrap());
 
     store.set_meta("settings", "{\"theme\":\"dark\"}").unwrap();
     assert_eq!(store.get_meta("settings").unwrap().unwrap(), "{\"theme\":\"dark\"}");
@@ -362,6 +375,10 @@ fn workspace_tools_confine_paths_and_manipulate_files() {
     assert!(!root.join("output/a.txt").exists());
     let res = tools.execute("shell", &json!({"command": "echo shell-ok"}));
     assert!(res.ok && res.output.contains("shell-ok"));
+    let res = tools.execute("shell", &json!({"command": "pwd"}));
+    assert!(res.ok);
+    assert_eq!(res.output.trim(), "workspace");
+    assert!(!res.output.contains(&root.canonicalize().unwrap().to_string_lossy().to_string()));
     assert_eq!(local_tool_definitions().len(), 9);
     assert!(local_tool_definitions()
         .iter()
@@ -465,6 +482,7 @@ fn engine_runs_tool_loop_respects_permissions_and_emits_events() {
             max_iterations: 5,
             system_prompt: None,
             workspace_manifest: None,
+            attachments: vec![],
         },
         &host,
         &gateway,
@@ -528,6 +546,7 @@ fn engine_runs_tool_loop_respects_permissions_and_emits_events() {
             max_iterations: 5,
             system_prompt: None,
             workspace_manifest: None,
+            attachments: vec![],
         },
         &denied_host,
         &gateway2,
@@ -538,12 +557,27 @@ fn engine_runs_tool_loop_respects_permissions_and_emits_events() {
     .unwrap();
     assert_eq!(outcome2.content, "Could not write.");
     assert!(!root.join("output/denied.txt").exists());
-    assert!(denied_host
-        .events
-        .lock()
-        .unwrap()
+    let denied_events = denied_host.events.lock().unwrap();
+    let approval = denied_events
         .iter()
-        .any(|e| matches!(e, EngineEvent::ApprovalRequest { .. })));
+        .find_map(|e| match e {
+            EngineEvent::ApprovalRequest {
+                summary,
+                detail,
+                arguments,
+                reason,
+                ..
+            } => Some((summary.clone(), detail.clone(), arguments.clone(), reason.clone())),
+            _ => None,
+        })
+        .expect("approval request emitted");
+    assert_eq!(
+        approval.0.as_deref(),
+        Some("Write a file in the workspace.")
+    );
+    assert_eq!(approval.1.as_deref(), Some("path: output/denied.txt"));
+    assert_eq!(approval.2["path"], json!("output/denied.txt"));
+    assert!(approval.3.as_deref().unwrap_or("").contains("approval"));
 
     // Compaction keeps the system message and newest turns.
     let mut messages: Vec<Value> = vec![json!({"role": "system", "content": "sys"})];
@@ -603,7 +637,7 @@ fn checkpoints_snapshot_and_restore_workspace() {
     let ws = Workspace::new(&root).unwrap();
     std::fs::write(root.join("output/file.txt"), "v1").unwrap();
     let store = CheckpointStore::new(&cp_dir).unwrap();
-    let cp = store.create("chat 1", &ws).unwrap();
+    let cp = store.create("chat 1", &ws, &[]).unwrap();
     assert_eq!(store.list("chat 1").unwrap().len(), 1);
     std::fs::write(root.join("output/file.txt"), "v2").unwrap();
     std::fs::write(root.join("upload/new.txt"), "added later").unwrap();
@@ -771,7 +805,7 @@ fn checkpoint_restore_unlinks_workspace_symlinks_safely() {
     let ws = Workspace::new(&root).unwrap();
     std::fs::write(root.join("output/file.txt"), "v1").unwrap();
     let store = CheckpointStore::new(&cp_dir).unwrap();
-    let cp = store.create("chat_symlink", &ws).unwrap();
+    let cp = store.create("chat_symlink", &ws, &[]).unwrap();
 
     let outside = temp_dir("cp-outside");
     std::fs::write(outside.join("victim.txt"), "victim").unwrap();
@@ -990,6 +1024,7 @@ fn engine_tool_call_message_content_is_string_and_unicode_output_is_safely_trunc
             max_iterations: 4,
             system_prompt: None,
             workspace_manifest: None,
+            attachments: vec![],
         },
         &host,
         &gateway,
@@ -1039,7 +1074,7 @@ fn engine_tool_call_message_content_is_string_and_unicode_output_is_safely_trunc
         abort: true,
     };
     let mut p = EffectivePolicy::new(PermissionMode::FullAccess, PolicyCeiling::default());
-    let err = run_turn(
+    let failure = run_turn(
         &TurnInput {
             chat_id: "c-abort".into(),
             model: "test/model".into(),
@@ -1049,6 +1084,7 @@ fn engine_tool_call_message_content_is_string_and_unicode_output_is_safely_trunc
             max_iterations: 4,
             system_prompt: None,
             workspace_manifest: None,
+            attachments: vec![],
         },
         &abort_host,
         &gateway2,
@@ -1057,7 +1093,9 @@ fn engine_tool_call_message_content_is_string_and_unicode_output_is_safely_trunc
         None,
     )
     .unwrap_err();
-    assert!(err.contains("cancelled"));
+    assert!(failure.message.contains("cancelled"));
+    assert!(failure.cancelled);
+    assert!(failure.partial.content.is_empty());
     assert!(!root2.join("output/x.txt").exists());
 }
 
@@ -1095,7 +1133,7 @@ fn engine_gateway_error_emits_error_without_done() {
         events: Mutex::new(Vec::new()),
     };
     let mut policy = EffectivePolicy::new(PermissionMode::Ask, PolicyCeiling::default());
-    let err = run_turn(
+    let failure = run_turn(
         &TurnInput {
             chat_id: "c-gw".into(),
             model: "test/model".into(),
@@ -1105,6 +1143,7 @@ fn engine_gateway_error_emits_error_without_done() {
             max_iterations: 2,
             system_prompt: Some("sys".into()),
             workspace_manifest: None,
+            attachments: vec![],
         },
         &host,
         &FailingGateway,
@@ -1113,7 +1152,8 @@ fn engine_gateway_error_emits_error_without_done() {
         None,
     )
     .unwrap_err();
-    assert_eq!(err, "provider exploded");
+    assert_eq!(failure.message, "provider exploded");
+    assert!(!failure.cancelled);
     let events = host.events.lock().unwrap();
     assert!(events
         .iter()
@@ -1246,4 +1286,509 @@ for line in sys.stdin:
     assert_eq!(client.tools[0].qualified_name, "mcp__demo__echo");
     let out = client.call_tool("echo", json!({"text": "hello"})).unwrap();
     assert_eq!(out, "echo:hello");
+}
+
+#[test]
+fn approval_details_derive_from_tool_arguments() {
+    assert_eq!(
+        approval_detail("shell", &json!({"command": "ls -la", "cwd": "output"})),
+        "command: ls -la\ncwd: output"
+    );
+    assert!(approval_detail("file_read", &json!({"path": "upload/a.txt"}))
+        .contains("upload/a.txt"));
+    assert!(approval_detail("file_edit", &json!({"path": "output/b.txt"}))
+        .contains("output/b.txt"));
+    let cloud = approval_detail("cloud_web_search", &json!({"query": "x".repeat(1000)}));
+    assert!(cloud.chars().count() <= 501);
+    let mcp = approval_detail("mcp__demo__echo", &json!({"text": "hi"}));
+    assert!(mcp.contains("\"text\":\"hi\""));
+    let computer = approval_detail(
+        "computer_use",
+        &json!({"action": "click", "x": 10, "y": 20, "button": "left"}),
+    );
+    assert!(computer.contains("action: click"));
+    assert!(computer.contains("position: 10,20"));
+    assert!(computer.contains("button: left"));
+}
+
+#[test]
+fn store_preserves_segment_columns_and_replaces_messages_atomically() {
+    let store = LocalStore::in_memory().unwrap();
+    let chat = store.create_chat("Segments", "test/model", "local", "ask").unwrap();
+    let reasoning_segment = TranscriptSegment {
+        text: "reasoning-seg".into(),
+        before_tool_index: 0,
+    };
+    let content_segment = TranscriptSegment {
+        text: "content-seg".into(),
+        before_tool_index: 1,
+    };
+    let call = TranscriptToolCall {
+        tool_call_id: "call_1".into(),
+        tool_name: "file_read".into(),
+        status: "success".into(),
+        arguments: Some(json!({"path": "upload/a.txt"})),
+        output: Some("hi".into()),
+        ..Default::default()
+    };
+    let first = store
+        .append_message(
+            &chat.id,
+            "assistant",
+            "answer",
+            Some("reasoning-seg"),
+            &[reasoning_segment.clone()],
+            &[content_segment.clone()],
+            Some("{\"attachments\":[]}"),
+            &[call.clone()],
+            Some(&TranscriptUsage {
+                total_tokens: Some(9),
+                ..Default::default()
+            }),
+            true,
+        )
+        .unwrap();
+    let second = store
+        .append_message(
+            &chat.id,
+            "user",
+            "hello",
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+    let loaded = store.list_messages(&chat.id).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].reasoning_segments, vec![reasoning_segment.clone()]);
+    assert_eq!(loaded[0].content_segments, vec![content_segment.clone()]);
+    assert_eq!(loaded[0].tool_payload.as_deref(), Some("{\"attachments\":[]}"));
+    assert!(loaded[0].hidden);
+
+    let replacement = vec![loaded[1].clone(), loaded[0].clone()];
+    store.replace_messages(&chat.id, &replacement).unwrap();
+    let after = store.list_messages(&chat.id).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].id, second.id);
+    assert_eq!(after[0].role, "user");
+    assert_eq!(after[0].created_at, second.created_at);
+    assert_eq!(after[1].id, first.id);
+    assert_eq!(after[1].role, "assistant");
+    assert_eq!(after[1].reasoning_segments, vec![reasoning_segment]);
+    assert_eq!(after[1].content_segments, vec![content_segment]);
+    assert_eq!(after[1].tool_calls.len(), 1);
+    assert_eq!(after[1].tool_calls[0].tool_name, "file_read");
+    assert_eq!(after[1].usage.as_ref().unwrap().total_tokens, Some(9));
+    assert!(after[1].hidden);
+    assert_eq!(after[1].created_at, first.created_at);
+}
+
+fn msg_for(chat_id: &str, id: &str) -> LocalMessage {
+    LocalMessage {
+        id: id.into(),
+        chat_id: chat_id.into(),
+        role: "user".into(),
+        content: "hello".into(),
+        reasoning: None,
+        reasoning_segments: vec![],
+        content_segments: vec![],
+        tool_payload: None,
+        tool_calls: vec![],
+        usage: None,
+        hidden: false,
+        created_at: "2026-12-26T00:00:00.000Z".into(),
+    }
+}
+
+#[test]
+fn checkpoints_store_messages_metadata_and_restore_reports_legacy() {
+    let root = temp_dir("cp-meta-ws");
+    let cp_dir = temp_dir("cp-meta-store");
+    let ws = Workspace::new(&root).unwrap();
+    std::fs::write(root.join("output/file.txt"), "v1").unwrap();
+    let store = CheckpointStore::new(&cp_dir).unwrap();
+    let msg = msg_for("chat_meta", "msg_1");
+    let cp = store.create("chat_meta", &ws, std::slice::from_ref(&msg)).unwrap();
+
+    let info = store.info(&cp).unwrap();
+    assert!(!info.legacy);
+    assert_eq!(info.message_count, Some(1));
+    assert!(!info.created_at.is_empty());
+    assert_eq!(info.id, cp);
+    let listed = store.list("chat_meta").unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, cp);
+    assert_eq!(listed[0].message_count, Some(1));
+
+    std::fs::write(root.join("output/file.txt"), "v2").unwrap();
+    let restored = store.restore(&ws, &cp).unwrap();
+    assert!(!restored.legacy);
+    let messages = restored.messages.expect("messages snapshot present");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, "msg_1");
+    assert_eq!(std::fs::read_to_string(root.join("output/file.txt")).unwrap(), "v1");
+
+    // Legacy workspace-only checkpoint directory (no checkpoint.json).
+    let legacy_dir = cp_dir.join("chat_meta").join("cp-legacy");
+    std::fs::create_dir_all(legacy_dir.join("output")).unwrap();
+    std::fs::write(legacy_dir.join("output/file.txt"), "legacy-v0").unwrap();
+    let legacy_info = store.info("chat_meta/cp-legacy").unwrap();
+    assert!(legacy_info.legacy);
+    assert_eq!(legacy_info.message_count, None);
+    assert!(!legacy_info.created_at.is_empty());
+    let legacy_restore = store.restore(&ws, "chat_meta/cp-legacy").unwrap();
+    assert!(legacy_restore.legacy);
+    assert!(legacy_restore.messages.is_none());
+    assert_eq!(
+        std::fs::read_to_string(root.join("output/file.txt")).unwrap(),
+        "legacy-v0"
+    );
+}
+
+#[test]
+fn engine_returns_partial_streamed_outcome_on_gateway_error() {
+    struct PartialGateway;
+    impl ModelGateway for PartialGateway {
+        fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, String> {
+            Err("complete should not be called".into())
+        }
+        fn stream(
+            &self,
+            _request: &ModelRequest,
+            on_delta: &mut dyn FnMut(ModelDelta),
+        ) -> Result<ModelResponse, String> {
+            on_delta(ModelDelta::Reasoning("thinking".into()));
+            on_delta(ModelDelta::Content("partial ".into()));
+            on_delta(ModelDelta::Content("answer".into()));
+            Err("stream broke".into())
+        }
+    }
+    struct Host {
+        events: Mutex<Vec<EngineEvent>>,
+    }
+    impl EngineHost for Host {
+        fn emit(&self, event: EngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn request_approval(&self, _id: &str, _request: &ToolRequest) -> ApprovalDecision {
+            ApprovalDecision::AllowOnce
+        }
+        fn execute_cloud(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn computer_use(&self, _args: &Value) -> ToolResult {
+            ToolResult::err("unused", None)
+        }
+        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+    let root = temp_dir("engine-partial");
+    let tools = LocalToolExecutor::new(Workspace::new(&root).unwrap());
+    let host = Host {
+        events: Mutex::new(Vec::new()),
+    };
+    let mut policy = EffectivePolicy::new(PermissionMode::Ask, PolicyCeiling::default());
+    let failure = run_turn(
+        &TurnInput {
+            chat_id: "c-partial".into(),
+            model: "test/model".into(),
+            user_message: "hi".into(),
+            prior_messages: vec![],
+            reasoning_effort: None,
+            max_iterations: 2,
+            system_prompt: Some("sys".into()),
+            workspace_manifest: None,
+            attachments: vec![],
+        },
+        &host,
+        &PartialGateway,
+        &tools,
+        &mut policy,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(failure.message, "stream broke");
+    assert!(!failure.cancelled);
+    assert_eq!(failure.partial.content, "partial answer");
+    assert_eq!(failure.partial.reasoning.as_deref(), Some("thinking"));
+    assert_eq!(
+        failure.partial.content_segments,
+        vec![TranscriptSegment {
+            text: "partial answer".into(),
+            before_tool_index: 0
+        }]
+    );
+    assert_eq!(
+        failure.partial.reasoning_segments,
+        vec![TranscriptSegment {
+            text: "thinking".into(),
+            before_tool_index: 0
+        }]
+    );
+    let events = host.events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Error { message } if message == "stream broke")));
+    assert!(!events.iter().any(|e| matches!(e, EngineEvent::Done { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Content { text } if text == "partial ")));
+}
+
+#[test]
+fn engine_builds_multimodal_messages_and_prunes_old_history_images() {
+    struct CaptureGateway {
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelGateway for CaptureGateway {
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, String> {
+            self.requests.lock().unwrap().push(request.clone());
+            Ok(ModelResponse {
+                content: "done".into(),
+                reasoning: None,
+                tool_calls: vec![],
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+    }
+    struct Host;
+    impl EngineHost for Host {
+        fn emit(&self, _event: EngineEvent) {}
+        fn request_approval(&self, _id: &str, _request: &ToolRequest) -> ApprovalDecision {
+            ApprovalDecision::AllowOnce
+        }
+        fn execute_cloud(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn computer_use(&self, _args: &Value) -> ToolResult {
+            ToolResult::err("unused", None)
+        }
+        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+    let root = temp_dir("engine-images");
+    let ws = Workspace::new(&root).unwrap();
+    let tools = LocalToolExecutor::new(ws);
+    let mut prior_messages = Vec::new();
+    for i in 0..7 {
+        let name = format!("img{i}.png");
+        let path = format!("upload/{name}");
+        std::fs::write(root.join(&path), format!("image-{i}")).unwrap();
+        prior_messages.push(json!({
+            "role": "user",
+            "content": format!("turn {i}"),
+            "tool_payload": json!({
+                "attachments": [{
+                    "name": name,
+                    "path": path,
+                    "mimeType": "image/png",
+                    "size": 7
+                }]
+            }).to_string()
+        }));
+        prior_messages.push(json!({"role": "assistant", "content": format!("reply {i}")}));
+    }
+    let gateway = CaptureGateway {
+        requests: Mutex::new(Vec::new()),
+    };
+    let mut policy = EffectivePolicy::new(PermissionMode::Ask, PolicyCeiling::default());
+    let outcome = run_turn(
+        &TurnInput {
+            chat_id: "c-images".into(),
+            model: "test/model".into(),
+            user_message: "describe this".into(),
+            prior_messages,
+            reasoning_effort: None,
+            max_iterations: 2,
+            system_prompt: Some("sys prompt".into()),
+            workspace_manifest: Some("manifest here".into()),
+            attachments: vec![TurnAttachment {
+                name: "current.png".into(),
+                path: "upload/current.png".into(),
+                mime_type: "image/png".into(),
+                size: 3,
+                data_url: Some("data:image/png;base64,QUFB".into()),
+            }],
+        },
+        &Host,
+        &gateway,
+        &tools,
+        &mut policy,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "done");
+    let requests = gateway.requests.lock().unwrap();
+    let messages = &requests[0].messages;
+    assert_eq!(messages[0]["role"], "system");
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.contains("sys prompt"));
+    assert!(system.contains("manifest here"));
+    assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+
+    let user_messages: Vec<&Value> = messages.iter().filter(|m| m["role"] == "user").collect();
+    // 7 prior user turns + the current user message.
+    assert_eq!(user_messages.len(), 8);
+    let mut image_parts = 0usize;
+    let mut placeholder_messages = 0usize;
+    for msg in &user_messages {
+        assert!(msg.get("tool_payload").is_none());
+        match &msg["content"] {
+            Value::Array(parts) => {
+                for part in parts {
+                    if part["type"] == "image_url" {
+                        image_parts += 1;
+                    }
+                }
+            }
+            Value::String(text) => {
+                if text.contains("[Earlier attached image omitted:") {
+                    placeholder_messages += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Current image + 5 most recent prior images = 6 images total.
+    assert_eq!(image_parts, 6);
+    assert_eq!(placeholder_messages, 2);
+    let current = user_messages.last().unwrap();
+    assert!(current["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+}
+
+#[test]
+fn engine_saves_computer_screenshot_and_sends_followup_user_image() {
+    struct ShotGateway {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelGateway for ShotGateway {
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, String> {
+            self.requests.lock().unwrap().push(request.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "no more fake responses".into())
+        }
+    }
+    struct Host {
+        events: Mutex<Vec<EngineEvent>>,
+    }
+    impl EngineHost for Host {
+        fn emit(&self, event: EngineEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn request_approval(&self, _id: &str, _request: &ToolRequest) -> ApprovalDecision {
+            ApprovalDecision::AllowOnce
+        }
+        fn execute_cloud(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn computer_use(&self, _args: &Value) -> ToolResult {
+            ToolResult::err("unused", None)
+        }
+        fn spawn_subagent(&self, _prompt: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+    let root = temp_dir("engine-shot");
+    let tools = LocalToolExecutor::new(Workspace::new(&root).unwrap());
+    let gateway = ShotGateway {
+        responses: Mutex::new(VecDeque::from(vec![
+            ModelResponse {
+                content: String::new(),
+                reasoning: None,
+                tool_calls: vec![EngineToolCall {
+                    id: "call_shot".into(),
+                    name: "computer_use".into(),
+                    arguments: json!({"action": "screenshot"}).to_string(),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+            },
+            ModelResponse {
+                content: "seen".into(),
+                reasoning: None,
+                tool_calls: vec![],
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ])),
+        requests: Mutex::new(Vec::new()),
+    };
+    let host = Host {
+        events: Mutex::new(Vec::new()),
+    };
+    let mut policy = EffectivePolicy::new(PermissionMode::FullAccess, PolicyCeiling::default());
+    policy.grant_computer_use();
+    let outcome = run_turn(
+        &TurnInput {
+            chat_id: "c-shot".into(),
+            model: "test/model".into(),
+            user_message: "take a screenshot".into(),
+            prior_messages: vec![],
+            reasoning_effort: None,
+            max_iterations: 4,
+            system_prompt: None,
+            workspace_manifest: None,
+            attachments: vec![],
+        },
+        &host,
+        &gateway,
+        &tools,
+        &mut policy,
+        Some(&MockComputer),
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "seen");
+    let saved = root.join("temp/computer-screenshot-call_shot.png");
+    assert!(saved.exists());
+    assert_eq!(std::fs::read(&saved).unwrap(), vec![0u8, 0u8, 0u8]);
+
+    let requests = gateway.requests.lock().unwrap();
+    let second = &requests[1].messages;
+    let tool_msg = second
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_shot")
+        .unwrap();
+    let tool_content = tool_msg["content"].as_str().unwrap();
+    assert!(!tool_content.contains("imageBase64"));
+    assert!(tool_content.contains("temp/computer-screenshot-call_shot.png"));
+    let followup = second
+        .iter()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"].is_array()
+                && m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["type"] == "image_url")
+        })
+        .expect("follow-up user image message");
+    assert!(followup["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+    let events = host.events.lock().unwrap();
+    let tool_output = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolOutput { output, .. } => Some(output.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!tool_output.contains("imageBase64"));
+    assert!(tool_output.contains("temp/computer-screenshot-call_shot.png"));
 }

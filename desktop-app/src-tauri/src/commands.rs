@@ -1,16 +1,22 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tauri::State;
 
-use agentchat_core::checkpoint::CheckpointStore;
+use agentchat_core::checkpoint::{CheckpointInfo, CheckpointStore};
 use agentchat_core::mcp::{McpClient, McpServerConfig};
 use agentchat_core::permissions::PermissionMode;
 use agentchat_core::protocol::NATIVE_PROTOCOL_VERSION;
 use agentchat_core::store::{now_iso, LocalChat, LocalMessage};
+use agentchat_core::sync::guess_mime;
 use agentchat_core::tools::Workspace;
 
+use crate::api::upload_attachments;
 use crate::state::{hostname, platform_name, AppState, DesktopSettings, APP_VERSION};
+
+const MAX_ATTACH_BYTES: usize = 25 * 1024 * 1024;
 
 #[tauri::command]
 pub fn app_info(state: State<'_, AppState>) -> Result<Value, String> {
@@ -213,12 +219,69 @@ pub fn local_chat_delete(state: State<'_, AppState>, chat_id: String) -> Result<
     Ok(())
 }
 
+fn sanitize_file_name(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let safe = base.replace(['/', '\\', '\0'], "_");
+    let trimmed = safe.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn write_upload_unique(
+    workspace: &Workspace,
+    raw_name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    let clean = sanitize_file_name(raw_name);
+    std::fs::create_dir_all(workspace.root.join("upload")).map_err(|e| e.to_string())?;
+    let (stem, ext) = match clean.rfind('.') {
+        Some(idx) if idx > 0 => (clean[..idx].to_string(), clean[idx + 1..].to_string()),
+        _ => (clean.clone(), String::new()),
+    };
+    for n in 1..=10_000 {
+        let candidate = if n == 1 {
+            clean.clone()
+        } else if ext.is_empty() {
+            format!("{stem}-{n}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
+        let rel = format!("upload/{candidate}");
+        let target = match workspace.resolve_for_write(&rel) {
+            Ok(path) => path,
+            Err(e) => return Err(format!("attachment {candidate}: {e}")),
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("write attachment: {e}"));
+                }
+                return Ok((candidate, rel));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("write attachment: {e}")),
+        }
+    }
+    Err("could not allocate a unique attachment name".into())
+}
+
 fn attach_files_blocking(
     workspace_dir: PathBuf,
     file_paths: Vec<String>,
 ) -> Result<Vec<Value>, String> {
     let workspace = Workspace::new(&workspace_dir)?;
-    std::fs::create_dir_all(workspace.root.join("upload")).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for raw in file_paths {
         let src = Path::new(&raw);
@@ -230,13 +293,8 @@ fn attach_files_blocking(
             .and_then(|n| n.to_str())
             .unwrap_or("file")
             .to_string();
-        let safe_name = base.replace(['/', '\\', '\0'], "_");
-        let rel = format!("upload/{safe_name}");
-        let target = workspace
-            .resolve_for_write(&rel)
-            .map_err(|e| format!("attachment {safe_name}: {e}"))?;
         let bytes = std::fs::read(src).map_err(|e| format!("read {raw}: {e}"))?;
-        std::fs::write(&target, &bytes).map_err(|e| format!("write attachment: {e}"))?;
+        let (safe_name, rel) = write_upload_unique(&workspace, &base, &bytes)?;
         out.push(json!({
             "id": format!("local:{}", safe_name),
             "fileName": safe_name,
@@ -245,6 +303,65 @@ fn attach_files_blocking(
         }));
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AttachBytesFile {
+    #[serde(rename = "fileName", alias = "file_name")]
+    pub file_name: String,
+    #[serde(default, rename = "mimeType", alias = "mime_type")]
+    pub mime_type: Option<String>,
+    #[serde(rename = "dataBase64", alias = "data_base64")]
+    pub data_base64: String,
+}
+
+#[tauri::command]
+pub async fn local_attach_bytes(
+    state: State<'_, AppState>,
+    chat_id: String,
+    files: Vec<AttachBytesFile>,
+) -> Result<Vec<Value>, String> {
+    {
+        let store = state.store.lock().unwrap();
+        if store.get_chat(&chat_id)?.is_none() {
+            return Err("Chat not found".into());
+        }
+    }
+    let workspace_dir = state.workspace_dir(&chat_id);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        let workspace = Workspace::new(&workspace_dir)?;
+        let mut out = Vec::new();
+        for file in files {
+            let _ = file.mime_type.as_deref();
+            let encoded = file.data_base64;
+            let payload = match encoded.find(',') {
+                Some(idx) => &encoded[idx + 1..],
+                None => encoded.as_str(),
+            };
+            let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .map_err(|e| format!("attachment {}: invalid base64: {e}", file.file_name))?;
+            if bytes.len() > MAX_ATTACH_BYTES {
+                return Err(format!(
+                    "attachment {} is too large ({} bytes > {} bytes)",
+                    file.file_name,
+                    bytes.len(),
+                    MAX_ATTACH_BYTES
+                ));
+            }
+            let (safe_name, rel) = write_upload_unique(&workspace, &file.file_name, &bytes)?;
+            out.push(json!({
+                "id": format!("local:{}", safe_name),
+                "fileName": safe_name,
+                "path": rel,
+                "size": bytes.len()
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("attach task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -291,7 +408,10 @@ pub async fn local_workspace_files(
 }
 
 #[tauri::command]
-pub fn checkpoint_list(state: State<'_, AppState>, chat_id: String) -> Result<Vec<String>, String> {
+pub fn checkpoint_list(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<CheckpointInfo>, String> {
     {
         let store = state.store.lock().unwrap();
         if store.get_chat(&chat_id)?.is_none() {
@@ -322,14 +442,62 @@ pub async fn checkpoint_restore(
     }
     let cp_dir = state.data_dir.join("checkpoints");
     let workspace_dir = state.workspace_dir(&chat_id);
+    let local_store = state.store.clone();
+    let restore_chat_id = chat_id.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
         let store = CheckpointStore::new(cp_dir)?;
         let workspace = Workspace::new(workspace_dir)?;
-        store.restore(&workspace, &checkpoint)?;
-        Ok(json!({"ok": true}))
+        let restored = store.restore(&workspace, &checkpoint)?;
+        let mut messages_restored = false;
+        let mut message_count = 0usize;
+        if let Some(messages) = &restored.messages {
+            let guard = local_store.lock().unwrap();
+            guard.replace_messages(&restore_chat_id, messages)?;
+            messages_restored = true;
+            message_count = messages.len();
+        }
+        Ok(json!({
+            "ok": true,
+            "messagesRestored": messages_restored,
+            "messageCount": message_count,
+            "legacy": restored.legacy
+        }))
     })
     .await
     .map_err(|e| format!("checkpoint restore failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn cloud_attachment_upload_workspace(
+    state: State<'_, AppState>,
+    chat_id: String,
+    file_paths: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    {
+        let store = state.store.lock().unwrap();
+        if store.get_chat(&chat_id)?.is_none() {
+            return Err("Chat not found".into());
+        }
+    }
+    let workspace = Workspace::new(state.workspace_dir(&chat_id))?;
+    let mut files = Vec::new();
+    for rel in file_paths {
+        let full = workspace.resolve_existing(&rel)?;
+        if !full.is_file() {
+            return Err(format!("{rel} is not a file"));
+        }
+        let bytes = tokio::fs::read(&full)
+            .await
+            .map_err(|e| format!("read {rel}: {e}"))?;
+        let file_name = full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mime = guess_mime(&full).unwrap_or_else(|| "application/octet-stream".to_string());
+        files.push((file_name, mime, bytes));
+    }
+    upload_attachments(&state, files).await
 }
 
 #[tauri::command]
@@ -419,4 +587,39 @@ pub fn log_client(level: String, message: String, state: State<'_, AppState>) ->
         .open(path)
         .map_err(|e| e.to_string())?;
     file.write_all(line.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_upload_unique_never_overwrites_existing_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentchat-attach-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = Workspace::new(&dir).unwrap();
+        let (name1, path1) = write_upload_unique(&ws, "photo.png", b"one").unwrap();
+        let (name2, path2) = write_upload_unique(&ws, "photo.png", b"two").unwrap();
+        let (name3, path3) = write_upload_unique(&ws, "photo.png", b"three").unwrap();
+        assert_eq!(name1, "photo.png");
+        assert_eq!(path1, "upload/photo.png");
+        assert_eq!(name2, "photo-2.png");
+        assert_eq!(path2, "upload/photo-2.png");
+        assert_eq!(name3, "photo-3.png");
+        assert_eq!(path3, "upload/photo-3.png");
+        assert_eq!(std::fs::read(dir.join("upload/photo.png")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("upload/photo-2.png")).unwrap(), b"two");
+        assert_eq!(std::fs::read(dir.join("upload/photo-3.png")).unwrap(), b"three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_file_name_strips_paths_and_controls() {
+        assert_eq!(sanitize_file_name("../evil.txt"), "evil.txt");
+        assert_eq!(sanitize_file_name("a\\b.png"), "a_b.png");
+        assert_eq!(sanitize_file_name(".."), "file");
+        assert_eq!(sanitize_file_name(""), "file");
+    }
 }

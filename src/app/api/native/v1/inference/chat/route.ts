@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 import {
-  NATIVE_INFERENCE_MAX_IMAGE_BYTES,
   NativeApiError,
   REASONING_EFFORTS,
   type NativeInferenceChatRequest,
@@ -11,6 +10,12 @@ import { getNativeSettings, reloadAppSettings } from "@/lib/app-settings";
 import { describeCompletionError, reloadProviders } from "@/lib/providers";
 
 import { streamNativeInference } from "@/lib/native/inference";
+import {
+  NATIVE_INFERENCE_MAX_IMAGE_URL_CHARS,
+  applyNativeImagePolicy,
+  estimateInputCharacters,
+  resolveNativeModelImageCapabilities,
+} from "@/lib/native/image-context";
 import { requireNativeRequest, nativeError, readNativeJson, toNativeErrorResponse } from "@/lib/native/http";
 import {
   acquireInferenceSlot,
@@ -27,7 +32,7 @@ const contentPartSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("image_url"),
     image_url: z.object({
-      url: z.string().min(1).max(16_000_000),
+      url: z.string().min(1).max(NATIVE_INFERENCE_MAX_IMAGE_URL_CHARS),
       detail: z.enum(["auto", "low", "high"]).optional(),
     }),
   }),
@@ -84,58 +89,6 @@ const requestSchema = z
   })
   .strict();
 
-function estimateInputCharacters(request: NativeInferenceChatRequest): number {
-  let chars = 0;
-  for (const message of request.messages) {
-    if (typeof message.content === "string") chars += message.content.length;
-    else {
-      for (const part of message.content) {
-        if (part.type === "text") chars += part.text.length;
-      }
-    }
-    if (message.tool_calls) {
-      for (const call of message.tool_calls) {
-        chars += call.function.name.length + call.function.arguments.length;
-      }
-    }
-  }
-  for (const tool of request.tools ?? []) {
-    chars += (tool.function.description?.length ?? 0) + JSON.stringify(tool.function.parameters ?? {}).length;
-  }
-  return chars;
-}
-
-function validateImages(request: NativeInferenceChatRequest): void {
-  const maxChars = Math.ceil(NATIVE_INFERENCE_MAX_IMAGE_BYTES * 1.4);
-  let images = 0;
-  for (const message of request.messages) {
-    if (typeof message.content === "string") continue;
-    for (const part of message.content) {
-      if (part.type !== "image_url") continue;
-      if (message.role !== "user") {
-        throw new NativeApiError("payload_invalid", "Image parts are only allowed in user messages.", 400);
-      }
-      images += 1;
-      if (images > 20) {
-        throw new NativeApiError("payload_too_large", "Too many image parts in one request (max 20).", 413);
-      }
-      const url = part.image_url.url;
-      const isDataImage = /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url);
-      const isHttp = /^https?:\/\//i.test(url);
-      if (!isDataImage && !isHttp) {
-        throw new NativeApiError("unsupported_media", "Unsupported image URL format.", 400);
-      }
-      if (url.length > maxChars) {
-        throw new NativeApiError(
-          "payload_too_large",
-          `Image exceeds the ${NATIVE_INFERENCE_MAX_IMAGE_BYTES}-byte per-image cap.`,
-          413,
-        );
-      }
-    }
-  }
-}
-
 /**
  * POST /api/native/v1/inference/chat
  *
@@ -155,7 +108,7 @@ export async function POST(request: Request) {
     await reloadProviders();
     const settings = getNativeSettings();
 
-    const parsed = requestSchema.safeParse(await readNativeJson(request, 16 * 1024 * 1024));
+    const parsed = requestSchema.safeParse(await readNativeJson(request, 64 * 1024 * 1024));
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       return nativeError(
@@ -164,9 +117,9 @@ export async function POST(request: Request) {
         400,
       );
     }
-    const body = parsed.data as NativeInferenceChatRequest;
+    const parsedBody = parsed.data as NativeInferenceChatRequest;
 
-    if (body.messages.length > settings.inference.maxMessages) {
+    if (parsedBody.messages.length > settings.inference.maxMessages) {
       return nativeError(
         "payload_too_large",
         `Too many messages (max ${settings.inference.maxMessages}).`,
@@ -174,6 +127,22 @@ export async function POST(request: Request) {
         { details: { maxMessages: settings.inference.maxMessages } },
       );
     }
+
+    // Model-aware image pruning happens BEFORE the character-cap check so old
+    // images dropped to placeholders do not cause a spurious 413. The estimate
+    // still counts the remaining images (approximately).
+    const capabilities = await resolveNativeModelImageCapabilities(parsedBody.model);
+    const imagePolicy = applyNativeImagePolicy({
+      messages: parsedBody.messages,
+      supportsVision: capabilities.supportsVision,
+      maxImages: capabilities.maxImages,
+      contextLength: capabilities.contextLength,
+      tools: parsedBody.tools,
+    });
+    const body: NativeInferenceChatRequest = imagePolicy.changed
+      ? { ...parsedBody, messages: imagePolicy.messages }
+      : parsedBody;
+
     const inputChars = estimateInputCharacters(body);
     if (
       settings.inference.maxInputCharacters > 0 &&
@@ -191,7 +160,6 @@ export async function POST(request: Request) {
         },
       );
     }
-    validateImages(body);
 
     // Quota + concurrency are acquired before the SSE response starts.
     await checkInferenceQuota({ userId: ctx.auth.userId, deviceId: ctx.device.id });

@@ -9,7 +9,7 @@ use agentchat_core::mcp::{McpClient, McpServerConfig};
 use agentchat_core::permissions::ApprovalDecision;
 use agentchat_core::store::LocalStore;
 
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = "0.1.1";
 pub const KEYSERVICE: &str = "agentchat-desktop";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

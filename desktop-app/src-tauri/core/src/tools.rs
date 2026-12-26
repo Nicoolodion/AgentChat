@@ -112,6 +112,21 @@ impl Workspace {
         Ok(())
     }
 
+    /// Replace the host workspace root in tool output/errors with the logical
+    /// label `workspace` so the model never sees absolute host paths.
+    pub fn redact_paths(&self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let root = self.root.to_string_lossy();
+        let mut out = text.replace(root.as_ref(), "workspace");
+        let root_slashed = root.replace('\\', "/");
+        if root_slashed != root.as_ref() {
+            out = out.replace(&root_slashed, "workspace");
+        }
+        out
+    }
+
     pub fn resolve_for_write(&self, rel: &str) -> Result<PathBuf, String> {
         let relative = Self::safe_relative(rel)?;
         // First check existing ancestor cannot be an escaping symlink.
@@ -344,6 +359,73 @@ pub fn tool_request_for(name: &str) -> Option<ToolRequest> {
     None
 }
 
+pub fn approval_detail(tool_name: &str, args: &Value) -> String {
+    let compact_args = || {
+        let raw = serde_json::to_string(args).unwrap_or_else(|_| args.to_string());
+        let clamped = truncate_chars(&raw, 500);
+        clamped
+    };
+    match tool_name {
+        "shell" => {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            if cwd.is_empty() {
+                format!("command: {command}")
+            } else {
+                format!("command: {command}\ncwd: {cwd}")
+            }
+        }
+        "file_read" | "file_write" | "file_edit" | "file_delete" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("path: {path}")
+        }
+        "file_list" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+            format!("path: {path}")
+        }
+        "file_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+            format!("query: {query}\npath: {path}")
+        }
+        "computer_use" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let mut parts = vec![format!("action: {action}")];
+            if let Some(x) = args.get("x").and_then(|v| v.as_i64()) {
+                if let Some(y) = args.get("y").and_then(|v| v.as_i64()) {
+                    parts.push(format!("position: {x},{y}"));
+                } else {
+                    parts.push(format!("x: {x}"));
+                }
+            }
+            if let Some(button) = args.get("button").and_then(|v| v.as_str()) {
+                parts.push(format!("button: {button}"));
+            }
+            if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
+                parts.push(format!("text: {}", truncate_chars(text, 200)));
+            }
+            if let Some(keys) = args.get("keys").and_then(|v| v.as_str()) {
+                parts.push(format!("keys: {keys}"));
+            }
+            if let Some(amount) = args.get("amount").and_then(|v| v.as_i64()) {
+                parts.push(format!("amount: {amount}"));
+            }
+            parts.join(", ")
+        }
+        name if name.starts_with("cloud_") || name.starts_with("mcp__") => compact_args(),
+        _ => compact_args(),
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 pub struct LocalToolExecutor {
     pub workspace: Workspace,
 }
@@ -354,16 +436,33 @@ impl LocalToolExecutor {
     }
 
     pub fn execute(&self, name: &str, args: &Value) -> ToolResult {
-        match name {
+        self.execute_with_abort(name, args, &|| false)
+    }
+
+    pub fn execute_with_abort(
+        &self,
+        name: &str,
+        args: &Value,
+        abort: &dyn Fn() -> bool,
+    ) -> ToolResult {
+        let mut result = match name {
             "file_read" => self.file_read(args),
             "file_write" => self.file_write(args),
             "file_edit" => self.file_edit(args),
             "file_list" => self.file_list(args),
             "file_search" => self.file_search(args),
             "file_delete" => self.file_delete(args),
-            "shell" => self.shell(args),
+            "shell" => self.shell(args, abort),
             other => ToolResult::err(format!("unknown local tool: {other}"), None),
+        };
+        result.output = self.workspace.redact_paths(&result.output);
+        if let Some(error) = &mut result.error {
+            *error = self.workspace.redact_paths(error);
         }
+        if let Some(hint) = &mut result.recovery_hint {
+            *hint = self.workspace.redact_paths(hint);
+        }
+        result
     }
 
     fn file_read(&self, args: &Value) -> ToolResult {
@@ -616,7 +715,7 @@ impl LocalToolExecutor {
         }
     }
 
-    fn shell(&self, args: &Value) -> ToolResult {
+    fn shell(&self, args: &Value, abort: &dyn Fn() -> bool) -> ToolResult {
         let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
             return ToolResult::err("missing 'command'", None);
         };
@@ -659,7 +758,14 @@ impl LocalToolExecutor {
         });
         let deadline = Instant::now() + Duration::from_secs(SHELL_TIMEOUT_SECS);
         let mut timed_out = false;
+        let mut aborted = false;
         let status = loop {
+            if abort() {
+                aborted = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
@@ -693,10 +799,17 @@ impl LocalToolExecutor {
             combined.push_str("[stderr] ");
             combined.push_str(&stderr);
         }
+        let mut combined = self.workspace.redact_paths(&combined);
         if combined.len() > MAX_OUTPUT_BYTES {
             let end = safe_truncate_boundary(&combined, MAX_OUTPUT_BYTES);
             combined.truncate(end);
             combined.push_str("\n...output truncated...");
+        }
+        if aborted {
+            return ToolResult::err(
+                format!("command cancelled by user\n{combined}"),
+                None,
+            );
         }
         if timed_out {
             return ToolResult::err(

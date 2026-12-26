@@ -93,6 +93,16 @@ export type LocalToolCall = {
   durationMs?: number;
 };
 
+export type MessageAttachment = {
+  id?: string;
+  fileName?: string;
+  name?: string;
+  mimeType?: string;
+  size?: number;
+  kind?: string;
+  path?: string;
+};
+
 export type LocalMessage = {
   id: string;
   chatId: string;
@@ -103,9 +113,24 @@ export type LocalMessage = {
   contentSegments: { text: string; beforeToolIndex: number }[];
   toolPayload: string | null;
   toolCalls: LocalToolCall[];
+  attachments?: MessageAttachment[];
   usage: Record<string, number | string | null> | null;
   hidden: boolean;
   createdAt: string;
+};
+
+export type CheckpointInfo = {
+  id: string;
+  createdAt: string;
+  messageCount: number | null;
+  legacy: boolean;
+};
+
+export type CheckpointRestoreResult = {
+  ok: boolean;
+  messagesRestored?: boolean;
+  messageCount?: number;
+  legacy?: boolean;
 };
 
 export type LocalChatDetail = {
@@ -122,7 +147,29 @@ export type LocalChatDetail = {
     createdAt: string;
     updatedAt: string;
   }>;
-  checkpoints: string[];
+  checkpoints: CheckpointInfo[];
+};
+
+export type LocalAttachmentRecord = {
+  id?: string;
+  fileName?: string;
+  path?: string;
+  size?: number;
+  mimeType?: string;
+};
+
+export type CloudAttachmentRecord = {
+  id?: string;
+  fileName?: string;
+  path?: string;
+  size?: number;
+  mimeType?: string;
+};
+
+export type LocalAttachBytesFile = {
+  fileName: string;
+  mimeType?: string;
+  dataBase64: string;
 };
 
 export type EngineEvent =
@@ -132,13 +179,34 @@ export type EngineEvent =
   | { type: "tool_start"; toolCallId: string; toolName: string; arguments: Record<string, unknown> }
   | { type: "tool_output"; toolCallId: string; output: string }
   | { type: "tool_done"; toolCallId: string; toolName: string; ok: boolean; durationMs: number; error?: string }
-  | { type: "approval_request"; toolCallId: string; toolName: string; description: string }
+  | {
+      type: "approval_request";
+      toolCallId: string;
+      toolName: string;
+      description: string;
+      summary?: string;
+      detail?: string;
+      arguments?: Record<string, unknown>;
+    }
   | { type: "artifact"; name: string; size: number; path: string }
   | { type: "error"; message: string }
   | { type: "done"; content: string; reasoning?: string; toolCalls: number; durationMs: number };
 
 export type ApiResponse = { status: number; body: Record<string, unknown> };
 export type SsePayload = { requestId: string; type: string; data: unknown };
+
+export type AgentCompletePayload = {
+  chatId: string;
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  content?: string;
+  reasoning?: string;
+  toolCalls?: LocalToolCall[];
+  usage?: Record<string, unknown>;
+  durationMs?: number;
+  title?: string;
+};
 
 export type AppInfo = {
   version: string;
@@ -189,7 +257,9 @@ export const ipc = {
     invoke<void>("cloud_sse_get", { requestId, path }),
   cloudSseCancel: (requestId: string) => invoke<void>("cloud_sse_cancel", { requestId }),
   cloudAttachmentUpload: (filePaths: string[]) =>
-    invoke<Array<Record<string, unknown>>>("cloud_attachment_upload", { filePaths }),
+    invoke<CloudAttachmentRecord[]>("cloud_attachment_upload", { filePaths }),
+  cloudAttachmentUploadWorkspace: (chatId: string, filePaths: string[]) =>
+    invoke<CloudAttachmentRecord[]>("cloud_attachment_upload_workspace", { chatId, filePaths }),
   cloudAttachmentDownload: (attachmentId: string, destPath: string) =>
     invoke<string>("cloud_attachment_download", { attachmentId, destPath }),
   cloudDownloadFile: (path: string, destPath: string) =>
@@ -222,11 +292,17 @@ export const ipc = {
     }),
   localChatDelete: (chatId: string) => invoke<void>("local_chat_delete", { chatId }),
   localAttachFiles: (chatId: string, filePaths: string[]) =>
-    invoke<Array<Record<string, unknown>>>("local_attach_files", { chatId, filePaths }),
+    invoke<LocalAttachmentRecord[]>("local_attach_files", { chatId, filePaths }),
+  localAttachBytes: (chatId: string, files: LocalAttachBytesFile[]) =>
+    invoke<LocalAttachmentRecord[]>("local_attach_bytes", { chatId, files }),
   localWorkspaceFiles: (chatId: string) =>
     invoke<Record<string, unknown>>("local_workspace_files", { chatId }),
-  localChatSend: (chatId: string, prompt: string) =>
-    invoke<Record<string, unknown>>("local_chat_send", { chatId, prompt }),
+  localChatSend: (chatId: string, prompt: string, attachments?: string[] | null) =>
+    invoke<Record<string, unknown>>("local_chat_send", {
+      chatId,
+      prompt,
+      attachments: attachments && attachments.length ? attachments : null,
+    }),
   localApprove: (chatId: string, toolCallId: string, decision: "allow_once" | "allow_session" | "deny") =>
     invoke<void>("local_approve", { chatId, toolCallId, decision }),
   localCancel: (chatId: string) => invoke<void>("local_cancel", { chatId }),
@@ -248,9 +324,9 @@ export const ipc = {
     invoke<Array<Record<string, unknown>>>("local_handoff_list", { chatId: chatId ?? null }),
   localCloudTasksList: () =>
     invoke<Array<Record<string, unknown>>>("local_cloud_tasks_list"),
-  checkpointList: (chatId: string) => invoke<string[]>("checkpoint_list", { chatId }),
+  checkpointList: (chatId: string) => invoke<CheckpointInfo[]>("checkpoint_list", { chatId }),
   checkpointRestore: (chatId: string, checkpoint: string) =>
-    invoke<Record<string, unknown>>("checkpoint_restore", { chatId, checkpoint }),
+    invoke<CheckpointRestoreResult>("checkpoint_restore", { chatId, checkpoint }),
   nativeEventsCursorGet: () => invoke<number>("native_events_cursor_get"),
   nativeEventsCursorSet: (cursor: number) => invoke<void>("native_events_cursor_set", { cursor }),
   mcpTest: (server: McpServerConfig) => invoke<string[]>("mcp_test", { server }),
@@ -260,18 +336,8 @@ export const ipc = {
 export const events = {
   onAgentEvent: (cb: (payload: { chatId: string; event: EngineEvent; checkpoint?: string }) => void) =>
     listen<{ chatId: string; event: EngineEvent; checkpoint?: string }>("agent://event", (e) => cb(e.payload)),
-  onAgentComplete: (
-    cb: (payload: {
-      chatId: string;
-      ok: boolean;
-      error?: string;
-      content?: string;
-      reasoning?: string;
-      toolCalls?: LocalToolCall[];
-      usage?: Record<string, unknown>;
-      durationMs?: number;
-    }) => void,
-  ) => listen("agent://complete", (e) => cb(e.payload as never)),
+  onAgentComplete: (cb: (payload: AgentCompletePayload) => void) =>
+    listen("agent://complete", (e) => cb(e.payload as AgentCompletePayload)),
   onCloudSse: (cb: (payload: SsePayload) => void) =>
     listen<SsePayload>("cloud://sse", (e) => cb(e.payload)),
   onHandoffUpdated: (cb: (payload: Record<string, unknown>) => void) =>

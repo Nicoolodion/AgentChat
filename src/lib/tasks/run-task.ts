@@ -9,16 +9,19 @@ import {
   stopNativeCloudTask,
 } from "@/lib/native/cloud-tasks";
 
-import { decryptString, encryptString } from "@/lib/crypto";
+import { decryptString } from "@/lib/crypto";
 import {
   appendMessageToChat,
   getConversationForModel,
 } from "@/lib/chat-store";
 import { runAgentExecution } from "@/lib/agent/orchestrator";
+import {
+  createAgentTurnEventCollector,
+  maybeAutoGenerateChatTitle,
+} from "@/lib/agent/agent-turn-service";
 import type { AgentSseEvent } from "@/lib/agent/types";
 import { agentSignals, claimAgentSessionForRun } from "@/lib/agent/runner-store";
 import { endLiveRun } from "@/lib/agent/live-state";
-import { generateChatTitle, isPlaceholderChatTitle } from "@/lib/providers";
 
 import type { TaskSource } from "./types";
 
@@ -183,13 +186,19 @@ export async function runTask(taskId: string): Promise<void> {
       runTimer.unref?.();
     }
 
+    const collector = createAgentTurnEventCollector();
+    const wrappedSendEvent = (event: AgentSseEvent) => {
+      collector.handle(event);
+      noopSendEvent(event);
+    };
+
     const completion = await runAgentExecution({
       sessionId: session.id,
       providerSessionId: session.chatId,
       userMessage: prompt,
       priorConversation,
       model: task.model ?? getAppSettings().models.default,
-      sendEvent: noopSendEvent,
+      sendEvent: wrappedSendEvent,
       signal: ac.signal,
       taskSource: task.source as TaskSource,
       viewerIsAdmin: isAdminUsername(task.user?.username),
@@ -212,11 +221,18 @@ export async function runTask(taskId: string): Promise<void> {
       return;
     }
 
+    collector.flush();
+    const toolCalls = collector.getToolCalls();
+    const contentSegments = completion.contentSegments ?? collector.getContentSegments();
+    const reasoningSegments = completion.reasoningSegments ?? collector.getReasoningSegments();
     await appendMessageToChat({
       chatId: session.chatId,
       role: "assistant",
       content: completion.content,
       reasoning: completion.reasoning,
+      reasoningSegments: reasoningSegments.length ? reasoningSegments : undefined,
+      contentSegments: contentSegments.length ? contentSegments : undefined,
+      toolCalls: toolCalls.length ? toolCalls : undefined,
       userKey,
       usagePromptTokens: completion.usagePromptTokens,
       usageCompletionTokens: completion.usageCompletionTokens,
@@ -232,25 +248,19 @@ export async function runTask(taskId: string): Promise<void> {
 
     // Async title generation (mirrors the desktop chat-send path) so the
     // email subject + sidebar entry are meaningful instead of "New chat".
-    if (priorConversation.length <= 1) {
-      void generateChatTitle({
+    if (priorConversation.filter((m) => m.role === "user").length === 0) {
+      await maybeAutoGenerateChatTitle({
+        userId: task.userId,
+        chatId: session.chatId,
+        userKey,
         userMessage: prompt,
         assistantMessage: completion.content,
-        model: effectiveTaskTitleModel(),
-        fallbackModel: task.model ?? getAppSettings().models.default,
+        chatModel: task.model ?? getAppSettings().models.default,
+        titleModel: effectiveTaskTitleModel(),
+        force: true,
         providerSessionId: session.chatId,
         viewerIsAdmin: isAdminUsername(task.user?.username),
-      })
-        .then((title) =>
-          prisma.chat.update({
-            where: { id: session.chatId },
-            data:
-              title && !isPlaceholderChatTitle(title)
-                ? { encryptedTitle: encryptString(title, userKey) }
-                : {},
-          }),
-        )
-        .catch(() => undefined);
+      }).catch(() => undefined);
     }
 
     const markedDone = await prisma.mobileTask.update({

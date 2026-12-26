@@ -47,7 +47,9 @@ from isolation import (
     alloc_ids,
     as_session_uid,
     drop_to_session,
+    prepare_session_runtime,
     prepare_session_with_migration,
+    repair_tree_ownership,
     session_home,
     session_tmp_dir,
 )
@@ -345,6 +347,14 @@ def resolve_workspace_path(session_id: str, sub_path: str = "") -> Path:
     """Resolve a path within the session workspace, preventing traversal."""
     session_workspace = (WORKSPACE_ROOT / session_id).resolve()
     session_workspace.mkdir(parents=True, exist_ok=True)
+    # A root-created session root (e.g. first access before the sandbox's
+    # prepare_session) must still be traversable by the session's alloc uid.
+    # Best-effort when called inside as_session_uid (already the owner).
+    _chown_alloc(session_workspace, session_id)
+    try:
+        os.chmod(session_workspace, 0o700)
+    except OSError:
+        pass
 
     if sub_path:
         target = (session_workspace / sub_path.lstrip("/")).resolve()
@@ -366,7 +376,7 @@ def _chown_alloc(path: Path, session_id: str) -> None:
     """Best-effort: hand ownership of a server-created path to the session uid."""
     auid, agid = alloc_ids(session_id)
     try:
-        os.chown(path, auid, agid)
+        os.lchown(path, auid, agid)
     except OSError:
         pass
 
@@ -387,15 +397,20 @@ def _fix_alloc_ownership(session_id: str, sub_path: str) -> None:
     Runs as root (called before the ``as_session_uid`` block), so ownership is
     fixed regardless of who created the entries. Only the owner is changed —
     existing modes are preserved (an alloc-owned 0700 dir is still traversable
-    by its owner, and the 0700 ``<sid>`` root keeps sibling isolation). No-op
-    when the path does not (yet) exist or lies outside the session workspace.
+    by its owner, and the 0700 ``<sid>`` root keeps sibling isolation). For a
+    directory target the whole subtree is repaired (skipping symlinks); the
+    session root itself is accepted (``path="/"``), so root-level manifests
+    heal nested host/root-owned dirs. No-op when the path does not (yet) exist
+    or lies outside the session workspace.
     """
-    if not sub_path:
-        return
     auid, agid = alloc_ids(session_id)
     try:
         session_workspace = (WORKSPACE_ROOT / session_id).resolve()
-        target = (session_workspace / sub_path.lstrip("/")).resolve(strict=False)
+        raw = (sub_path or "").lstrip("/")
+        if raw:
+            target = (session_workspace / raw).resolve(strict=False)
+        else:
+            target = session_workspace
     except Exception:
         return
     # Security/containment: never chown outside the session workspace. This
@@ -405,34 +420,34 @@ def _fix_alloc_ownership(session_id: str, sub_path: str) -> None:
         target.relative_to(session_workspace)
     except ValueError:
         return
-    if target == session_workspace:
-        return
-    # Climb parent dirs until we reach the session workspace. relative_to
-    # guarantees we terminate there (no infinite climb past filesystem root).
+    # Climb parent dirs up to and including the session workspace.
     chain: list[Path] = []
     cur = target
-    while cur != session_workspace:
+    while cur not in chain:
         chain.append(cur)
-        if cur.parent == cur:
-            return
+        if cur == session_workspace or cur.parent == cur:
+            break
         cur = cur.parent
+    if chain and chain[-1] != session_workspace:
+        # Target resolved outside the session (containment already checked);
+        # keep the whole chain untouched rather than chowning a stray parent.
+        return
     # Top-down so traversable ownership is established from the root downwards.
     for p in reversed(chain):
         try:
-            os.chown(p, auid, agid)
+            os.lchown(p, auid, agid)
         except OSError:
             pass
-    # If the target is a directory, also fix its immediate children so
-    # listing/reading them (file_list, docx images, pptd project files) works.
+    # If the target is a directory, repair the entire subtree (symlink-safe) so
+    # list/read/delete of nested host-owned entries works — and root path "/"
+    # heals root-level nested dirs instead of early-returning.
     if target.is_dir():
-        try:
-            for child in target.iterdir():
-                try:
-                    os.chown(child, auid, agid)
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        repair_tree_ownership(
+            session_id,
+            target,
+            dir_mode=None,
+            ensure_file_owner_rw=False,
+        )
 
 
 def _session_home(session_id: str) -> Path:
@@ -454,8 +469,7 @@ def _alloc_run_env(session_id: str, *, base: Optional[dict] = None) -> dict:
     root-owned 0600 and every session build then fails with
     "The system cannot open the device or file specified. : 'NuGet-Migrations'".
     """
-    home = _session_home(session_id)
-    tmp = session_tmp_dir(session_id)
+    home, tmp = prepare_session_runtime(session_id)
     env = build_sanitized_env(base)
     env["HOME"] = str(home)
     env["XDG_CACHE_HOME"] = str(home / ".cache")
@@ -490,8 +504,18 @@ def ensure_session_dirs(session_id: str) -> Path:
         logger.warning("[isolation] prepare error for %s: %s", session_id, e)
         session_workspace = WORKSPACE_ROOT / session_id
         session_workspace.mkdir(parents=True, exist_ok=True)
-        for sub in ("upload", "output", "temp"):
-            (session_workspace / sub).mkdir(parents=True, exist_ok=True)
+        for path in (
+            session_workspace,
+            session_workspace / "upload",
+            session_workspace / "output",
+            session_workspace / "temp",
+        ):
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+                _chown_alloc(path, session_id)
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
         return session_workspace
 
 
@@ -1127,7 +1151,17 @@ SANDBOX_MAX_STREAM_BYTES = int(
 )
 SANDBOX_MANIFEST_MAX_FILES = int(os.environ.get("SANDBOX_MANIFEST_MAX_FILES", "5000"))
 _STREAM_CHUNK_BYTES = 256 * 1024
-_WORKSPACE_INTERNAL_NAMES = frozenset({".home", ".tmp", ".iso_migrated"})
+_WORKSPACE_INTERNAL_NAMES = frozenset({
+    ".home",
+    ".tmp",
+    ".iso_migrated",
+    ".session_state.pkl",
+    ".session_globals.json",
+    ".session_state",
+    ".session_images",
+    ".docx-work",
+    ".kimi_pptd_runtime",
+})
 _BASE64_WHITESPACE = b" \t\r\n\v\f"
 
 
@@ -3590,6 +3624,20 @@ def docx_template_fill() -> Response:
     
     session_workspace = ensure_session_dirs(session_id)
 
+    # Heal the full parent chain for every input/output/image before doing any
+    # work: nested host-owned dirs (output/a/b/report.docx) would otherwise
+    # block the dropped alloc uid later and a root mkdir would leave 0700.
+    _fix_alloc_ownership(session_id, template_path)
+    _fix_alloc_ownership(session_id, output_path)
+    for section in sections if isinstance(sections, list) else []:
+        if not isinstance(section, dict):
+            continue
+        for img in section.get("images", []) or []:
+            if isinstance(img, dict):
+                img_path = img.get("path", "")
+                if img_path:
+                    _fix_alloc_ownership(session_id, img_path)
+
     try:
         template_file = resolve_workspace_path(session_id, template_path)
     except ValueError:
@@ -3603,8 +3651,9 @@ def docx_template_fill() -> Response:
     except ValueError:
         return make_error("Invalid output_path", 400)
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    _chown_alloc(out_file.parent, session_id)
+    with as_session_uid(session_id):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+    _fix_alloc_ownership(session_id, output_path)
     
     try:
         from docx import Document
@@ -3766,7 +3815,7 @@ def docx_template_fill() -> Response:
                     doc.add_paragraph(f"[Image: {img_path} — failed to insert: {e}]")
         
         doc.save(str(out_file))
-        _chown_alloc(out_file, session_id)
+        _fix_alloc_ownership(session_id, output_path)
 
         result_size = out_file.stat().st_size
         
@@ -3786,6 +3835,7 @@ def docx_template_fill() -> Response:
         })
     
     except Exception as e:
+        _fix_alloc_ownership(session_id, output_path)
         import traceback
         return make_error(f"Template fill failed: {traceback.format_exc()}", 500)
 
@@ -4048,45 +4098,57 @@ def docx_build() -> Response:
 
     session_workspace = ensure_session_dirs(session_id)
 
+    _fix_alloc_ownership(session_id, output_path)
     try:
         out_file = resolve_workspace_path(session_id, output_path)
     except ValueError:
         return make_error("Invalid output_path", 400)
 
-    # Surface-level setup (mkdir of parent + work dir + template copies) runs
-    # under the session's alloc uid so the dotnet subprocess (which drops to the
-    # same uid) can read/write these files.
-    with as_session_uid(session_id):
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        work_dir = session_workspace / ".docx-work"
-        work_dir.mkdir(parents=True, exist_ok=True)
-
-        if program_cs:
-            skill_dir = SKILLS_ROOT / "docx"
-            csproj_src = skill_dir / "assets" / "templates" / "Docx.csproj"
-            program_src = skill_dir / "assets" / "templates" / "Program.cs"
-            csproj_dst = work_dir / "Docx.csproj"
-            program_dst = work_dir / "Program.cs"
-            if csproj_src.exists() and not csproj_dst.exists():
-                csproj_dst.write_text(csproj_src.read_text(encoding="utf-8"), encoding="utf-8")
-            if program_src.exists() and not program_dst.exists():
-                program_dst.write_text(program_src.read_text(encoding="utf-8"), encoding="utf-8")
-            program_dst.write_text(program_cs, encoding="utf-8")
-
-    # Determine absolute output path for the script
-    abs_output = str(out_file)
-
     docx_script = SKILLS_ROOT / "docx" / "scripts" / "docx"
     if not docx_script.exists():
         return make_error("docx skill script not found at /app/skills/docx/scripts/docx", 500)
 
-    cmd = ["bash", str(docx_script), "build", abs_output]
+    # Per-invocation work dir under the session TMPDIR: concurrent docx builds
+    # in the same session must not overwrite each other's Program.cs/csproj.
+    tmp_root = session_tmp_dir(session_id)
+    work_dir = tmp_root / f"docx-work-{uuid.uuid4().hex[:12]}"
+    try:
+        work_dir_rel = work_dir.relative_to(session_workspace).as_posix()
+    except ValueError:
+        work_dir_rel = f".tmp/{work_dir.name}"
 
-    env = _alloc_run_env(session_id)
-    env["DOCX_WORK_DIR"] = str(work_dir)
+    # Determine absolute output path for the script
+    abs_output = str(out_file)
+
+    cmd = ["bash", str(docx_script), "build", abs_output]
 
     start = time.time()
     try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        _fix_alloc_ownership(session_id, work_dir_rel)
+
+        env = _alloc_run_env(session_id)
+        env["DOCX_WORK_DIR"] = str(work_dir)
+
+        # Surface-level setup (mkdir of parent + template copies) runs under
+        # the session's alloc uid so the dotnet subprocess (which drops to the
+        # same uid) can read/write these files.
+        with as_session_uid(session_id):
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            if program_cs:
+                skill_dir = SKILLS_ROOT / "docx"
+                csproj_src = skill_dir / "assets" / "templates" / "Docx.csproj"
+                program_src = skill_dir / "assets" / "templates" / "Program.cs"
+                csproj_dst = work_dir / "Docx.csproj"
+                program_dst = work_dir / "Program.cs"
+                if csproj_src.exists() and not csproj_dst.exists():
+                    csproj_dst.write_text(csproj_src.read_text(encoding="utf-8"), encoding="utf-8")
+                if program_src.exists() and not program_dst.exists():
+                    program_dst.write_text(program_src.read_text(encoding="utf-8"), encoding="utf-8")
+                program_dst.write_text(program_cs, encoding="utf-8")
+
         jr = _run_as_alloc(session_id, cmd, env, str(work_dir), 300)
         duration_ms = int((time.time() - start) * 1000)
 
@@ -4110,6 +4172,8 @@ def docx_build() -> Response:
         return make_error("DOCX build timed out", 504)
     except Exception as e:
         return make_error(f"DOCX build error: {e}", 500)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -5020,6 +5084,7 @@ def convert_html_to_pdf() -> Response:
 
     ensure_session_dirs(session_id)
     _fix_alloc_ownership(session_id, input_path)
+    _fix_alloc_ownership(session_id, output_path)
     try:
         in_file = resolve_workspace_path(session_id, input_path)
         out_file = resolve_workspace_path(session_id, output_path)
@@ -5123,6 +5188,7 @@ def inspect_pdf() -> Response:
         return make_error("Missing 'input_path' field", 400)
 
     ensure_session_dirs(session_id)
+    _fix_alloc_ownership(session_id, input_path)
     try:
         in_file = resolve_workspace_path(session_id, input_path)
         workspace = resolve_workspace_path(session_id)
@@ -5170,6 +5236,7 @@ def convert_docx_to_pdf() -> Response:
 
     ensure_session_dirs(session_id)
     _fix_alloc_ownership(session_id, input_path)
+    _fix_alloc_ownership(session_id, output_path)
     try:
         in_file = resolve_workspace_path(session_id, input_path)
         out_file = resolve_workspace_path(session_id, output_path)

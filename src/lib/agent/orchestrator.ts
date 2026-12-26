@@ -546,6 +546,13 @@ export async function runAgentExecution(input: {
    * agent session id is used, which is also stable per conversation.
    */
   providerSessionId?: string;
+  /**
+   * Optional image data URLs attached to the current user turn (multimodal
+   * content). Callers stage the attachment in upload/ so the agent can also
+   * inspect it with image_analyze, but passing it directly lets vision models
+   * answer about the image without an extra tool round-trip.
+   */
+  userImages?: string[];
 }): Promise<{
   content: string;
   reasoning?: string;
@@ -566,6 +573,8 @@ export async function runAgentExecution(input: {
   avgTokensPerSecond?: number;
   /** Wall-clock duration of the whole agent run (ms). */
   runDurationMs?: number;
+  /** True when the provider retried without the ZDR header. */
+  zdrFallback?: boolean;
 }> {
   const { sessionId, userMessage, priorConversation, model: inputModel, sendEvent, signal, reasoningEffort, modelContextLength } = input;
   // Provider session affinity: reuse one id for every request in this
@@ -724,7 +733,20 @@ export async function runAgentExecution(input: {
     }
   }
 
-  messages.push({ role: "user", content: userMessage });
+  const userImageParts = (input.userImages ?? [])
+    .filter((url): url is string => typeof url === "string" && url.length > 0)
+    .map((url) => ({
+      type: "image_url" as const,
+      image_url: { url, detail: "auto" as const },
+    }));
+  if (userImageParts.length > 0) {
+    messages.push({
+      role: "user",
+      content: [{ type: "text", text: userMessage }, ...userImageParts],
+    } as ChatCompletionMessageParam);
+  } else {
+    messages.push({ role: "user", content: userMessage });
+  }
 
   let finalContent = "";
   let finalReasoning = "";
@@ -754,6 +776,7 @@ export async function runAgentExecution(input: {
   let energyKwh = 0;
   let energyDurationSeconds = 0;
   let providerModel: string | undefined;
+  let zdrFallback = false;
   const runStartMs = Date.now();
   let ttftMs: number | undefined;
   let ttftEmitted = false;
@@ -854,6 +877,7 @@ export async function runAgentExecution(input: {
       ttftMs,
       avgTokensPerSecond,
       runDurationMs: Date.now() - runStartMs,
+      ...(zdrFallback ? { zdrFallback: true } : {}),
     };
   };
 
@@ -999,7 +1023,10 @@ export async function runAgentExecution(input: {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
           )) as any;
         }
-      }, { wireFormat }).then(({ result }) => result);
+      }, { wireFormat }).then(({ result, zdrFallback: fallback }) => {
+        if (fallback) zdrFallback = true;
+        return result;
+      });
     } catch (streamErr) {
       if ((streamErr as Error).name === "AbortError") throw streamErr;
       consecutiveStreamErrors++;
@@ -1257,32 +1284,31 @@ export async function runAgentExecution(input: {
     // Each tool is isolated: a failure in one never aborts its siblings. The
     // `role: "tool"` result messages are pushed in the ORIGINAL call order
     // afterwards so the conversation/compaction stays deterministic.
-    const execOne = async (
-      tc: (typeof validToolCalls)[number],
-    ): Promise<{ llmToolCallId: string; cappedResult: string } | null> => {
+    //
+    // Tool rows + `tool_start` events are reserved/emitted in CALL ORDER
+    // BEFORE the concurrent workers execute, so ordered content segments
+    // (beforeToolIndex) and the persisted tool-call list line up even when
+    // calls finish out of order.
+    type PreparedTool = {
+      llmToolCallId: string;
+      toolCallId: string;
+      toolName: string;
+      toolArgs: Record<string, unknown>;
+      toolArgsResult: ReturnType<typeof parseToolArgs>;
+    };
+    const preparedTools: PreparedTool[] = [];
+    for (const tc of validToolCalls) {
       // Wall-clock budget: check before every tool so a long LLM turn that
       // returned tool calls cannot start an expensive tool after the deadline.
-      if (signal?.aborted) return null;
+      if (signal?.aborted) break;
       if (runDeadlineMs > 0 && Date.now() >= runDeadlineMs) {
         budgetExceeded = true;
-        return null;
+        break;
       }
-      if (!tc?.function?.name) return null;
+      if (!tc?.function?.name) continue;
       toolCallsCount++;
-      if (toolCallsCount > maxToolCalls) return null;
+      if (toolCallsCount > maxToolCalls) continue;
 
-      // Persist a DB row for this tool call right before executing it. The
-      // toolCallId carried in live SSE events is the DB row id, which matches
-      // the id used by the stream route's replay-after-refresh (otherwise the
-      // same logical tool call would have a different id before vs after a
-      // refresh, breaking client-side grouping). The row is created here
-      // (rather than up-front for all tools) so an early loop exit (e.g.
-      // maxToolCalls) cannot orphan a "running" row. The LLM-generated id is
-      // kept separately for the conversation's tool_call_id, which the provider
-      // requires to round-trip unchanged.
-      //
-      // A transient DB hiccup (e.g. SQLite briefly locked) must NOT abort the
-      // whole run — fall back to an ephemeral id and keep going.
       const llmToolCallId = tc.id;
       const toolName = tc.function.name;
       const toolArgsResult = parseToolArgs(tc.function.arguments ?? "{}");
@@ -1309,6 +1335,20 @@ export async function runAgentExecution(input: {
       });
       startedToolCount++;
       markLiveToolStarted(sessionId);
+
+      preparedTools.push({ llmToolCallId, toolCallId, toolName, toolArgs, toolArgsResult });
+    }
+
+    const execOne = async (
+      prepared: PreparedTool | undefined,
+    ): Promise<{ llmToolCallId: string; cappedResult: string } | null> => {
+      if (!prepared) return null;
+      if (signal?.aborted) return null;
+      if (runDeadlineMs > 0 && Date.now() >= runDeadlineMs) {
+        budgetExceeded = true;
+        return null;
+      }
+      const { llmToolCallId, toolCallId, toolName, toolArgs, toolArgsResult } = prepared;
 
       // Duplicate read-only call: serve the cached result instead of re-running.
       let cacheKey: string | null = null;
@@ -1505,19 +1545,21 @@ export async function runAgentExecution(input: {
     // writing into the shared results array at the original index so ordering
     // is preserved regardless of completion order.
     cacheHitsThisRound = 0;
-    const concurrency = Math.min(parallelToolConcurrency(), validToolCalls.length);
-    const results: (Awaited<ReturnType<typeof execOne>>)[] = new Array(validToolCalls.length);
+    const concurrency = Math.min(parallelToolConcurrency(), Math.max(1, preparedTools.length));
+    const results: (Awaited<ReturnType<typeof execOne>>)[] = new Array(preparedTools.length);
     let nextIndex = 0;
     const runWorker = async (): Promise<void> => {
       for (;;) {
         const i = nextIndex++;
-        if (i >= validToolCalls.length) return;
-        results[i] = await execOne(validToolCalls[i]);
+        if (i >= preparedTools.length) return;
+        results[i] = await execOne(preparedTools[i]);
       }
     };
-    await Promise.all(
-      Array.from({ length: Math.max(1, concurrency) }, () => runWorker()),
-    );
+    if (preparedTools.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.max(1, concurrency) }, () => runWorker()),
+      );
+    }
 
     // Register artifacts once the WHOLE round has finished. Scanning inside the
     // workers raced siblings and only ever scanned the first file-producing tool

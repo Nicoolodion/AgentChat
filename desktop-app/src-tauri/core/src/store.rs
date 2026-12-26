@@ -432,6 +432,85 @@ impl LocalStore {
         })
     }
 
+    pub fn is_chat_archived(&self, id: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT archived FROM chats WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| format!("is_chat_archived: {e}"))
+            .map(|v| v.unwrap_or(0) != 0)
+    }
+
+    /// Replace all messages of a chat atomically, preserving original ids,
+    /// metadata and insertion order.
+    pub fn replace_messages(
+        &self,
+        chat_id: &str,
+        messages: &[LocalMessage],
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("replace_messages begin: {e}"))?;
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id])
+            .map_err(|e| format!("replace_messages delete: {e}"))?;
+        for m in messages {
+            let rs = if m.reasoning_segments.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&m.reasoning_segments)
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+            let cs = if m.content_segments.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&m.content_segments).map_err(|e| e.to_string())?)
+            };
+            let tc = if m.tool_calls.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&m.tool_calls).map_err(|e| e.to_string())?)
+            };
+            let us = match &m.usage {
+                Some(u) => Some(serde_json::to_string(u).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO messages(id, chat_id, role, content, reasoning, reasoning_segments, content_segments,
+                 tool_payload, tool_calls, usage, hidden, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    m.id,
+                    chat_id,
+                    m.role,
+                    m.content,
+                    m.reasoning,
+                    rs,
+                    cs,
+                    m.tool_payload,
+                    tc,
+                    us,
+                    if m.hidden { 1 } else { 0 },
+                    m.created_at
+                ],
+            )
+            .map_err(|e| format!("replace_messages insert: {e}"))?;
+        }
+        tx.execute(
+            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+            params![chat_id, now_iso()],
+        )
+        .map_err(|e| format!("replace_messages touch chat: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("replace_messages commit: {e}"))?;
+        Ok(())
+    }
+
     pub fn list_messages(&self, chat_id: &str) -> Result<Vec<LocalMessage>, String> {
         let mut stmt = self
             .conn
@@ -687,11 +766,47 @@ impl LocalStore {
     pub fn set_event_cursor(&self, key: &str, value: i64) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO kv(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                "INSERT INTO kv(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE CAST(excluded.value AS INTEGER) > CAST(kv.value AS INTEGER)",
                 params![key, value.to_string()],
             )
             .map_err(|e| format!("set_event_cursor: {e}"))?;
         Ok(())
+    }
+
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("kv_get: {e}"))
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO kv(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| format!("kv_set: {e}"))?;
+        Ok(())
+    }
+
+    /// Atomically claim a key; returns true only for the first caller.
+    pub fn consume_kv(&self, key: &str, value: &str) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO kv(key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .map_err(|e| format!("consume_kv: {e}"))?;
+        Ok(changed > 0)
     }
 }
 

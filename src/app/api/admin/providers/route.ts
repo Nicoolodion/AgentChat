@@ -24,6 +24,7 @@ const providerInputSchema = z.object({
   modelFormats: z.record(z.string(), z.enum(["openai", "anthropic"])).optional(),
   apiKeyEnv: z.string().max(80).optional(),
   headers: z.record(z.string(), z.string()).optional(),
+  enabled: z.boolean().optional(),
   adminOnly: z.boolean().optional(),
   // undefined = keep the stored key, null = clear it, string = replace it.
   apiKey: z.string().max(500).nullable().optional(),
@@ -73,6 +74,7 @@ export async function PUT(request: Request) {
       modelFormats: entry.modelFormats,
       apiKeyEnv: entry.apiKeyEnv?.trim() || undefined,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
+      enabled: entry.enabled === false ? false : undefined,
       adminOnly: entry.adminOnly === true ? true : undefined,
       apiKey:
         entry.apiKey === undefined

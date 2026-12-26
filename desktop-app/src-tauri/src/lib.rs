@@ -11,10 +11,11 @@ use api::{
     cloud_attachment_upload, cloud_download_file, cloud_sse_cancel, cloud_sse_get, cloud_sse_post,
 };
 use commands::{
-    app_info, auth_status, checkpoint_list, checkpoint_restore, local_attach_files,
-    local_chat_create, local_chat_delete, local_chat_get, local_chat_link_cloud, local_chat_update, local_chats_list,
-    local_cloud_tasks_list, local_handoff_list, local_workspace_files, log_client, mcp_test,
-    native_events_cursor_get, native_events_cursor_set, settings_get, settings_update,
+    app_info, auth_status, checkpoint_list, checkpoint_restore, cloud_attachment_upload_workspace,
+    local_attach_bytes, local_attach_files, local_chat_create, local_chat_delete, local_chat_get,
+    local_chat_link_cloud, local_chat_update, local_chats_list, local_cloud_tasks_list,
+    local_handoff_list, local_workspace_files, log_client, mcp_test, native_events_cursor_get,
+    native_events_cursor_set, settings_get, settings_update,
 };
 use handoff::{local_handoff_pull, local_handoff_push};
 use runtime::{local_approve, local_cancel, local_chat_send, local_task_wake};
@@ -95,6 +96,7 @@ pub fn run() {
             cloud_sse_get,
             cloud_sse_cancel,
             cloud_attachment_upload,
+            cloud_attachment_upload_workspace,
             cloud_attachment_download,
             cloud_download_file,
             local_chats_list,
@@ -104,6 +106,7 @@ pub fn run() {
             local_chat_update,
             local_chat_delete,
             local_attach_files,
+            local_attach_bytes,
             local_workspace_files,
             local_chat_send,
             local_approve,

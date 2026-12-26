@@ -14,12 +14,14 @@ under gunicorn's ``sync`` worker class (one request per worker at a time).
 
 import hashlib
 import os
+import stat
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 WORKSPACE_ROOT = Path(os.environ.get("SANDBOX_WORKSPACE", "/workspace"))
 ALLOC_UID_MIN = 100000  # never collides with 0 (root)
+_ISOLATION_MARKER_VERSION = "2"
 
 
 def alloc_ids(session_id: str) -> tuple[int, int]:
@@ -35,6 +37,158 @@ def _session_dir(session_id: str) -> Path:
     return WORKSPACE_ROOT / session_id
 
 
+def _lchown(path: Path, auid: int, agid: int) -> bool:
+    try:
+        os.lchown(path, auid, agid)
+        return True
+    except OSError:
+        return False
+
+
+def _set_mode(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _own_dir(path: Path, st: os.stat_result, auid: int, agid: int,
+             dir_mode: Optional[int]) -> None:
+    owner_ok = st.st_uid == auid and st.st_gid == agid
+    if not owner_ok:
+        owner_ok = _lchown(path, auid, agid)
+    if owner_ok and dir_mode is not None and stat.S_IMODE(st.st_mode) != dir_mode:
+        _set_mode(path, dir_mode)
+
+
+def _own_file(path: Path, st: os.stat_result, auid: int, agid: int,
+              ensure_owner_rw: bool) -> None:
+    owner_ok = st.st_uid == auid and st.st_gid == agid
+    if not owner_ok:
+        owner_ok = _lchown(path, auid, agid)
+    if owner_ok and ensure_owner_rw:
+        mode = stat.S_IMODE(st.st_mode)
+        wanted = mode | 0o600
+        if wanted != mode:
+            _set_mode(path, wanted)
+
+
+def repair_tree_ownership(
+    session_id: str,
+    root: Path,
+    *,
+    dir_mode: Optional[int] = 0o700,
+    ensure_file_owner_rw: bool = True,
+) -> None:
+    """Recursively hand ownership of *root*'s tree to the session uid.
+
+    Skip symlinks completely (never follow them, never chown their target).
+    Directories get ``dir_mode`` when provided; regular files keep their exec
+    bits and gain owner r/w when ``ensure_file_owner_rw`` is set. Best-effort:
+    permission errors are ignored so non-root test runs and partially repaired
+    trees do not break the request.
+    """
+    auid, agid = alloc_ids(session_id)
+    root = Path(root)
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(root_st.st_mode):
+        return
+    if not stat.S_ISDIR(root_st.st_mode):
+        if stat.S_ISREG(root_st.st_mode):
+            _own_file(root, root_st, auid, agid, ensure_file_owner_rw)
+        return
+    _own_dir(root, root_st, auid, agid, dir_mode)
+    for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        cur_p = Path(cur)
+        kept_dirs: list[str] = []
+        for name in dirs:
+            p = cur_p / name
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            kept_dirs.append(name)
+            _own_dir(p, st, auid, agid, dir_mode)
+        dirs[:] = kept_dirs
+        for name in files:
+            p = cur_p / name
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            _own_file(p, st, auid, agid, ensure_file_owner_rw)
+
+
+def _ensure_session_dir(session_id: str) -> Path:
+    """Create the session root if needed and re-assert its alloc ownership."""
+    session_dir = _session_dir(session_id)
+    try:
+        st = os.lstat(session_dir)
+    except FileNotFoundError:
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+            st = os.lstat(session_dir)
+        except OSError:
+            return session_dir
+    except OSError:
+        return session_dir
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            session_dir.unlink()
+            session_dir.mkdir(parents=True, exist_ok=True)
+            st = os.lstat(session_dir)
+        except OSError:
+            return session_dir
+    auid, agid = alloc_ids(session_id)
+    _own_dir(session_dir, st, auid, agid, 0o700)
+    return session_dir
+
+
+def ensure_alloc_subdir(session_id: str, relative: str | Path) -> Path:
+    """Create one relative directory chain inside the session, alloc-owned.
+
+    Each component is created and re-owned 0700 as root; a symlink or file in
+    the place of a directory is replaced rather than followed. Returns the
+    final path (best-effort if a component cannot be created).
+    """
+    session_dir = _ensure_session_dir(session_id)
+    auid, agid = alloc_ids(session_id)
+    rel = Path(relative)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError("relative path must stay inside the session directory")
+    cur = session_dir
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            try:
+                cur.mkdir()
+                st = os.lstat(cur)
+            except OSError:
+                return cur
+        except OSError:
+            return cur
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            try:
+                cur.unlink()
+                cur.mkdir()
+                st = os.lstat(cur)
+            except OSError:
+                return cur
+        _own_dir(cur, st, auid, agid, 0o700)
+    return cur
+
+
 def session_home(session_id: str) -> Path:
     """A per-session private HOME for external-binary subprocesses.
 
@@ -45,15 +199,17 @@ def session_home(session_id: str) -> Path:
     0700), every alloc uid was blocked from it, which caused LibreOffice/dconf
     fatal errors ("unable to create directory '/tmp/.cache/dconf'"). A
     per-session HOME sidesteps that and keeps each session's caches isolated.
+
+    Nested entries are repaired recursively: the app container's entrypoint may
+    have chowned the bind-mounted workspace to its own uid, and legacy root
+    probes created root-owned subtrees. Both must be handed back to the alloc
+    uid or dotnet/NuGet sees a foreign-owned fixed-name mutex under
+    ``$HOME/.dotnet``.
     """
-    home = _session_dir(session_id) / ".home"
-    auid, agid = alloc_ids(session_id)
-    home.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chown(home, auid, agid)
-        home.chmod(0o700)
-    except OSError:
-        pass
+    home = ensure_alloc_subdir(session_id, ".home")
+    repair_tree_ownership(
+        session_id, home, dir_mode=0o700, ensure_file_owner_rw=True
+    )
     return home
 
 
@@ -73,15 +229,13 @@ def session_tmp_dir(session_id: str) -> Path:
 
     A per-session TMPDIR keeps those fixed-name entries inside the session's own
     uid-owned tree, so probes and sibling sessions can no longer poison them.
+    Nested ownership is repaired recursively for the same reason as
+    :func:`session_home`.
     """
-    tmp = _session_dir(session_id) / ".tmp"
-    auid, agid = alloc_ids(session_id)
-    tmp.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chown(tmp, auid, agid)
-        tmp.chmod(0o700)
-    except OSError:
-        pass
+    tmp = ensure_alloc_subdir(session_id, ".tmp")
+    repair_tree_ownership(
+        session_id, tmp, dir_mode=0o700, ensure_file_owner_rw=True
+    )
     return tmp
 
 
@@ -90,54 +244,97 @@ def prepare_session(session_id: str) -> Path:
 
     Root-owned root permanence is assumed. This must run as root (chown).
     """
-    auid, agid = alloc_ids(session_id)
-    session_dir = _session_dir(session_id)
-    session_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = _ensure_session_dir(session_id)
     for sub in ("upload", "output", "temp"):
-        d = session_dir / sub
-        d.mkdir(parents=True, exist_ok=True)
-        os.chown(d, auid, agid)
-        d.chmod(0o700)
-    os.chown(session_dir, auid, agid)
-    session_dir.chmod(0o700)
+        ensure_alloc_subdir(session_id, sub)
+    _set_mode(session_dir, 0o700)
     return session_dir
 
 
 def _fix_tree_ownership(session_id: str) -> None:
-    """One-time fix-up for files created before isolation existed."""
-    auid, agid = alloc_ids(session_id)
-    session_dir = _session_dir(session_id)
-    if not session_dir.exists():
-        return
-    for cur, dirs, files in os.walk(session_dir):
-        cur_p = Path(cur)
-        try:
-            os.chown(cur_p, auid, agid)
-            cur_p.chmod(0o700)
-        except OSError:
-            pass
-        for name in files:
-            fp = cur_p / name
-            try:
-                os.chown(fp, auid, agid)
-                fp.chmod(0o600)
-            except OSError:
-                pass
+    """Recursively hand the whole session tree back to its alloc uid."""
+    repair_tree_ownership(
+        session_id,
+        _session_dir(session_id),
+        dir_mode=0o700,
+        ensure_file_owner_rw=True,
+    )
 
 
 def prepare_session_with_migration(session_id: str) -> Path:
     session_dir = _session_dir(session_id)
+    auid, agid = alloc_ids(session_id)
+    expected_marker = (
+        f"{_ISOLATION_MARKER_VERSION}:{auid}:{agid}"
+    )
     marker = session_dir / ".iso_migrated"
-    if not marker.exists():
+
+    needs_repair = True
+    try:
+        st = os.lstat(session_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            needs_repair = True
+        else:
+            marker_value = ""
+            try:
+                marker_st = os.lstat(marker)
+                if (
+                    not stat.S_ISLNK(marker_st.st_mode)
+                    and stat.S_ISREG(marker_st.st_mode)
+                    and marker_st.st_uid == auid
+                    and marker_st.st_gid == agid
+                ):
+                    marker_value = marker.read_text(encoding="utf-8").strip()
+            except OSError:
+                marker_value = ""
+            needs_repair = (
+                st.st_uid != auid
+                or st.st_gid != agid
+                or marker_value != expected_marker
+            )
+    except OSError:
+        needs_repair = True
+
+    if needs_repair:
         _fix_tree_ownership(session_id)
     session_dir = prepare_session(session_id)
     try:
-        marker.write_text("1", encoding="utf-8")
-        os.chown(marker, *alloc_ids(session_id))
+        try:
+            marker_st = os.lstat(marker)
+            if (
+                stat.S_ISLNK(marker_st.st_mode)
+                or not stat.S_ISREG(marker_st.st_mode)
+            ):
+                marker.unlink()
+        except FileNotFoundError:
+            pass
+        marker.write_text(expected_marker, encoding="utf-8")
+        os.lchown(marker, auid, agid)
         marker.chmod(0o600)
     except OSError:
         pass
     return session_dir
+
+
+def prepare_session_runtime(session_id: str) -> tuple[Path, Path]:
+    """Create and own the HOME/TMPDIR and XDG/NuGet dirs a tool will write.
+
+    Must run before launching any dropped subprocess so root-created parent
+    dirs (e.g. ``.home/nuget``) are never left root-owned 0700.
+    """
+    home = session_home(session_id)
+    tmp = session_tmp_dir(session_id)
+    for rel in (
+        ".home/.cache",
+        ".home/.config",
+        ".home/.local/share",
+        ".home/nuget/packages",
+        ".home/nuget/http-cache",
+        ".home/nuget/scratch",
+        ".home/.dotnet",
+    ):
+        ensure_alloc_subdir(session_id, rel)
+    return home, tmp
 
 
 @contextmanager

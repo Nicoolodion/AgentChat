@@ -138,6 +138,8 @@ export type CloudTaskArtifact = {
 export type CloudTaskResultResponse = {
   taskId: string;
   status: CloudTaskStatus;
+  /** Desktop-local chat that launched the task (lets the client open it). */
+  parentLocalChatId: string;
   cloudChatId: string | null;
   content?: string;
   reasoning?: string;

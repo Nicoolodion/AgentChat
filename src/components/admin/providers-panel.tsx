@@ -26,6 +26,7 @@ type AdminProviderView = {
   modelFormats: Record<string, "openai" | "anthropic">;
   apiKeyEnv: string;
   headers: Record<string, string>;
+  enabled: boolean;
   adminOnly: boolean;
   hasApiKey: boolean;
   active: boolean;
@@ -49,6 +50,7 @@ type ProviderRow = {
   clearKey: boolean;
   hasApiKey: boolean;
   active: boolean;
+  enabled: boolean;
   adminOnly: boolean;
   headers: HeaderRow[];
   testing?: boolean;
@@ -103,6 +105,7 @@ function toRows(providers: AdminProviderView[]): ProviderRow[] {
     clearKey: false,
     hasApiKey: provider.hasApiKey,
     active: provider.active,
+    enabled: provider.enabled !== false,
     adminOnly: provider.adminOnly,
     headers: Object.entries(provider.headers).map(([key, value]) => ({ key, value })),
   }));
@@ -124,6 +127,7 @@ function blankRow(): ProviderRow {
     clearKey: false,
     hasApiKey: false,
     active: false,
+    enabled: true,
     adminOnly: false,
     headers: [],
   };
@@ -198,6 +202,7 @@ export function ProvidersPanel({
               .filter((h) => h.key.trim() && h.value.trim())
               .map((h) => [h.key.trim(), h.value.trim()]),
           ),
+          enabled: row.enabled,
           adminOnly: row.adminOnly,
           ...(row.clearKey ? { apiKey: null } : row.apiKeyInput ? { apiKey: row.apiKeyInput } : {}),
         })),
@@ -258,7 +263,7 @@ export function ProvidersPanel({
     <div className="space-y-4">
       <AdminCard
         title="Providers"
-        description="OpenAI chat-completions and Anthropic Messages endpoints saved to data/providers.json. Each provider is either available to all users or restricted to the admin account. Edits apply immediately — no restart."
+        description="OpenAI chat-completions and Anthropic Messages endpoints saved to data/providers.json. Each provider can be enabled/disabled globally (for everyone including admins) and optionally restricted to the admin account. Disabling a provider hides all of its models from every model dropdown and prevents their selection for all users. Edits apply immediately — no restart."
         actions={
           <>
             <AdminButton
@@ -276,6 +281,12 @@ export function ProvidersPanel({
         }
       >
         <div className="space-y-3">
+          <p className="text-[11px] text-slate-500">
+            <span className="text-slate-300">Enabled</span> is global: turning it off hides the
+            provider&apos;s models from all model dropdowns and rejects their selection for every
+            user, including admins. <span className="text-slate-300">Admin only</span> is separate
+            and only restricts visibility to non-admin users.
+          </p>
           {rows.length === 0 && (
             <p className="py-6 text-center font-mono text-[11px] text-slate-600">
               No providers configured yet. Add one to enable models.
@@ -285,7 +296,9 @@ export function ProvidersPanel({
           {rows.map((row) => (
             <div key={row.key} className="border border-line bg-surface-soft/40">
               <header className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-                <Badge tone={row.active ? "ok" : "warn"}>{row.active ? "active" : "no key"}</Badge>
+                <Badge tone={!row.enabled ? "danger" : row.active ? "ok" : "warn"}>
+                  {!row.enabled ? "disabled" : row.active ? "active" : "no key"}
+                </Badge>
                 <input
                   value={row.id}
                   onChange={(event) => update(row.key, { id: event.target.value })}
@@ -295,6 +308,17 @@ export function ProvidersPanel({
                   className={cn(adminInputClass, "h-7 w-44")}
                 />
                 <span className="ml-auto flex items-center gap-2">
+                  <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-slate-500">
+                    <span>Global</span>
+                    <Toggle
+                      checked={row.enabled}
+                      onChange={(next) => update(row.key, { enabled: next })}
+                      label={`Enable ${row.id || "provider"} globally (all users including admins)`}
+                    />
+                    <span className={row.enabled ? "text-slate-300" : "text-warn"}>
+                      {row.enabled ? "Enabled" : "Disabled"}
+                    </span>
+                  </span>
                   <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-slate-500">
                     <Toggle
                       checked={row.adminOnly}

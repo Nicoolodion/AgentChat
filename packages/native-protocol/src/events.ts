@@ -14,12 +14,15 @@ export type NativeEventType =
 export type NativeEventPayloads = {
   "cloud_task.completed": {
     task: CloudTaskSummary;
+    /** Present for parity with the task row; lets the client find the parent chat. */
+    parentLocalChatId?: string;
     resultSummary?: string;
     artifactCount: number;
     cloudChatId: string | null;
   };
   "cloud_task.failed": {
     task: CloudTaskSummary;
+    parentLocalChatId?: string;
     errorMessage: string;
     cloudChatId: string | null;
   };
