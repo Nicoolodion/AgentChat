@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use agentchat_core::checkpoint::CheckpointStore;
-use agentchat_core::computer::{X11CommandBackend, ComputerUseBackend};
+use agentchat_core::computer::{default_computer_backend, ComputerUseBackend};
 use agentchat_core::engine::{
     run_turn, EngineEvent, EngineHost, ModelDelta, ModelGateway, ModelRequest, ModelResponse,
     TurnAttachment, TurnFailure, TurnInput,
@@ -1500,7 +1500,7 @@ fn run_local_turn_blocking(
         gateway: gateway.clone(),
         model: model.clone(),
         depth: 0,
-        computer: Arc::new(X11CommandBackend),
+        computer: default_computer_backend(),
         subagent_id: None,
         parent_tool_call_id: None,
         subagent_events: None,

@@ -75,11 +75,59 @@ fn sanitize_name(input: &str) -> String {
 
 // ── `actions` subcommand: direct backend live testing ───────────────────────
 
-fn save_shot(output: &mut Value, shots_dir: Option<&Path>, index: usize) -> Option<PathBuf> {
-    let base64 = output
+fn save_shot(output: &mut Value, shots_dir: Option<&Path>, index: usize) -> Vec<PathBuf> {
+    let mut saved = Vec::new();
+    let dir = shots_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| env::temp_dir().join("agentchat-live-shots"));
+    let _ = fs::create_dir_all(&dir);
+
+    // A batch can carry several screenshots in `screenshots`; save and strip
+    // each one so the CLI output stays readable.
+    if let Some(items) = output.get_mut("screenshots").and_then(Value::as_array_mut) {
+        for (offset, item) in items.iter_mut().enumerate() {
+            let Some(base64) = item
+                .get("imageBase64")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let mime = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png")
+                .to_string();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(base64.as_bytes())
+                .unwrap_or_default();
+            let ext = match mime.as_str() {
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                other => other.rsplit('/').next().unwrap_or("png"),
+            };
+            let n = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{index:02}-batch-{}-{n}.{ext}", offset + 1));
+            let _ = fs::write(&path, &bytes);
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("imageBase64");
+                obj.insert(
+                    "savedPath".into(),
+                    json!(path.canonicalize().unwrap_or(path.clone()).to_string_lossy()),
+                );
+            }
+            saved.push(path);
+        }
+    }
+
+    let Some(base64) = output
         .get("imageBase64")
         .and_then(Value::as_str)
-        .map(str::to_string)?;
+        .map(str::to_string)
+    else {
+        return saved;
+    };
     let mime = output
         .get("mimeType")
         .and_then(Value::as_str)
@@ -99,15 +147,8 @@ fn save_shot(output: &mut Value, shots_dir: Option<&Path>, index: usize) -> Opti
         "image/gif" => "gif",
         other => other.rsplit('/').next().unwrap_or("png"),
     };
-    let dir = shots_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| env::temp_dir().join("agentchat-live-shots"));
-    let _ = fs::create_dir_all(&dir);
     let n = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!(
-        "{index:02}-{}-{n}.{ext}",
-        sanitize_name(&action)
-    ));
+    let path = dir.join(format!("{index:02}-{}-{n}.{ext}", sanitize_name(&action)));
     let _ = fs::write(&path, &bytes);
     if let Some(obj) = output.as_object_mut() {
         obj.remove("imageBase64");
@@ -116,7 +157,8 @@ fn save_shot(output: &mut Value, shots_dir: Option<&Path>, index: usize) -> Opti
             json!(path.canonicalize().unwrap_or(path.clone()).to_string_lossy()),
         );
     }
-    Some(path)
+    saved.push(path);
+    saved
 }
 
 fn run_actions(flags_map: &HashMap<String, String>) -> Result<i32, String> {
@@ -151,7 +193,7 @@ fn run_actions(flags_map: &HashMap<String, String>) -> Result<i32, String> {
         let result = execute_computer_action(&backend, action);
         let mut output: Value = serde_json::from_str(&result.output)
             .unwrap_or_else(|_| json!({"text": result.output}));
-        if let Some(path) = save_shot(&mut output, shots_dir.as_deref(), index + 1) {
+        for path in save_shot(&mut output, shots_dir.as_deref(), index + 1) {
             eprintln!("[shot] {}", path.display());
         }
         let summary = json!({

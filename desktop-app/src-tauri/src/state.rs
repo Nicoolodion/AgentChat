@@ -17,6 +17,12 @@ pub const KEYSERVICE: &str = "agentchat-desktop";
 pub struct DesktopSettings {
     /// "dark" | "light" | "system"
     pub theme: String,
+    /// "minimal" | "classic" | "glass" | "compact" | "editorial"
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
+    /// Collapse tool calls into a single expandable activity block.
+    #[serde(default = "default_true")]
+    pub collapse_tool_calls: bool,
     /// "local" | "mixed" | "cloud"
     pub default_mode: String,
     pub default_model: String,
@@ -42,10 +48,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_style() -> String {
+    "minimal".into()
+}
+
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             theme: "dark".into(),
+            ui_style: default_ui_style(),
+            collapse_tool_calls: true,
             default_mode: "local".into(),
             default_model: String::new(),
             reasoning_effort: "medium".into(),

@@ -8,6 +8,8 @@ export type ReasoningEffort = "low" | "medium" | "high" | "max";
 
 export type DesktopSettings = {
   theme: "dark" | "light" | "system" | string;
+  uiStyle: string;
+  collapseToolCalls: boolean;
   defaultMode: RuntimeMode | string;
   defaultModel: string;
   reasoningEffort: ReasoningEffort | string;

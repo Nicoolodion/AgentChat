@@ -48,6 +48,12 @@ pub fn settings_update(
     if !matches!(settings.theme.as_str(), "light" | "system") {
         settings.theme = "dark".into();
     }
+    if !matches!(
+        settings.ui_style.as_str(),
+        "minimal" | "classic" | "glass" | "compact" | "editorial"
+    ) {
+        settings.ui_style = "minimal".into();
+    }
     let permission_mode = PermissionMode::parse(&settings.permission_mode);
     settings.permission_mode = permission_mode.as_str().into();
     if !matches!(

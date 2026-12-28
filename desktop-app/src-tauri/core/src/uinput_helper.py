@@ -17,6 +17,7 @@ Commands:
   move_rel DX DY
   click X Y BUTTON COUNT MODS_CSV
   drag X1 Y1 X2 Y2 BUTTON STEPS DURATION_MS
+  path BUTTON STEPS DURATION_MS X1 Y1 X2 Y2 ...
   scroll X Y VERTICAL HORIZONTAL      (X/Y may be '-')
   type DELAY_MS BASE64_TEXT
   key BASE64_KEYS
@@ -637,6 +638,34 @@ def handle(line):
             write_abs(pointer, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
             if per_step > 0:
                 time.sleep(per_step)
+        time.sleep(0.04)
+        pointer.write(e.EV_KEY, btn, 0)
+        pointer.syn()
+        time.sleep(0.04)
+        return "OK"
+    if cmd == "path":
+        btn = button_code(a[0]) if len(a) > 0 else e.BTN_LEFT
+        steps = max(1, int(a[1]) if len(a) > 1 else 12)
+        duration_ms = max(0, int(a[2]) if len(a) > 2 else 250)
+        coords = [float(v) for v in a[3:]]
+        points = list(zip(coords[0::2], coords[1::2]))
+        if len(points) < 2:
+            return "ERR path needs at least two points"
+        segments = len(points) - 1
+        per_step = (duration_ms / 1000.0) / segments / steps
+        write_abs(pointer, points[0][0], points[0][1])
+        time.sleep(0.08)
+        pointer.write(e.EV_KEY, btn, 1)
+        pointer.syn()
+        time.sleep(0.04)
+        for idx in range(segments):
+            x1, y1 = points[idx]
+            x2, y2 = points[idx + 1]
+            for i in range(1, steps + 1):
+                t = i / float(steps)
+                write_abs(pointer, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+                if per_step > 0:
+                    time.sleep(per_step)
         time.sleep(0.04)
         pointer.write(e.EV_KEY, btn, 0)
         pointer.syn()

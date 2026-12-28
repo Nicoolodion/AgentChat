@@ -1375,12 +1375,22 @@ pub fn run_turn(
 
             if call.name == "computer_use" {
                 if let Ok(value) = serde_json::from_str::<Value>(&result.output) {
-                    if let Some(b64) = value.get("imageBase64").and_then(|v| v.as_str()) {
-                        let mime = value
-                            .get("mimeType")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("image/png")
-                            .to_string();
+                    // Batches with multiple screenshots carry `screenshots`.
+                    // Single captures keep the top-level imageBase64 shape.
+                    let entries: Vec<Value> = match value
+                        .get("screenshots")
+                        .and_then(|v| v.as_array())
+                    {
+                        Some(items) if !items.is_empty() => items.clone(),
+                        _ => {
+                            if value.get("imageBase64").is_some() {
+                                vec![value.clone()]
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    };
+                    if !entries.is_empty() {
                         let safe_id: String = call
                             .id
                             .chars()
@@ -1397,61 +1407,133 @@ pub fn run_turn(
                         } else {
                             safe_id
                         };
-                        let ext = if mime == "image/jpeg" {
-                            "jpg"
-                        } else if mime == "image/webp" {
-                            "webp"
-                        } else if mime == "image/gif" {
-                            "gif"
-                        } else {
-                            "png"
-                        };
-                        let rel = format!("temp/computer-screenshot-{safe_id}.{ext}");
-                        let mut saved_path: Option<String> = None;
-                        let mut save_error: Option<String> = None;
-                        match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-                            Ok(bytes) => match tools.workspace.resolve_for_write(&rel) {
-                                Ok(path) => {
-                                    if let Some(parent) = path.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    match std::fs::write(&path, &bytes) {
-                                        Ok(()) => saved_path = Some(rel.clone()),
-                                        Err(e) => {
-                                            save_error =
-                                                Some(format!("save screenshot failed: {e}"))
+                        let multi = entries.len() > 1;
+                        let mut image_parts: Vec<Value> = Vec::new();
+                        let mut saved_paths: Vec<String> = Vec::new();
+                        let mut captions: Vec<String> = Vec::new();
+                        let mut save_errors: Vec<String> = Vec::new();
+                        for (index, entry) in entries.iter().enumerate() {
+                            let Some(b64) = entry.get("imageBase64").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let mime = entry
+                                .get("mimeType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("image/png")
+                                .to_string();
+                            let ext = if mime == "image/jpeg" {
+                                "jpg"
+                            } else if mime == "image/webp" {
+                                "webp"
+                            } else if mime == "image/gif" {
+                                "gif"
+                            } else {
+                                "png"
+                            };
+                            let rel = if multi {
+                                format!("temp/computer-screenshot-{safe_id}-{}.{ext}", index + 1)
+                            } else {
+                                format!("temp/computer-screenshot-{safe_id}.{ext}")
+                            };
+                            let mut saved = false;
+                            match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes())
+                            {
+                                Ok(bytes) => match tools.workspace.resolve_for_write(&rel) {
+                                    Ok(path) => {
+                                        if let Some(parent) = path.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        match std::fs::write(&path, &bytes) {
+                                            Ok(()) => saved = true,
+                                            Err(e) => save_errors.push(format!(
+                                                "save screenshot {rel} failed: {e}"
+                                            )),
                                         }
                                     }
+                                    Err(e) => save_errors.push(e),
+                                },
+                                Err(e) => {
+                                    save_errors.push(format!("decode screenshot failed: {e}"))
                                 }
-                                Err(e) => save_error = Some(e),
-                            },
-                            Err(e) => save_error = Some(format!("decode screenshot failed: {e}")),
+                            }
+                            if saved {
+                                let mut meta: Vec<String> = Vec::new();
+                                if let Some(region) = entry.get("region") {
+                                    let x = region.get("x").and_then(Value::as_i64);
+                                    let y = region.get("y").and_then(Value::as_i64);
+                                    let w = region.get("width").and_then(Value::as_i64);
+                                    let h = region.get("height").and_then(Value::as_i64);
+                                    if let (Some(x), Some(y), Some(w), Some(h)) =
+                                        (x, y, w, h)
+                                    {
+                                        meta.push(format!(
+                                            "region x={x} y={y} width={w} height={h}"
+                                        ));
+                                    }
+                                }
+                                if let Some(scale) = entry.get("scale").and_then(Value::as_f64) {
+                                    meta.push(format!("scale={scale}"));
+                                }
+                                if let (Some(iw), Some(ih)) = (
+                                    entry.get("imageWidth").and_then(Value::as_u64),
+                                    entry.get("imageHeight").and_then(Value::as_u64),
+                                ) {
+                                    meta.push(format!("imageSize={iw}x{ih}"));
+                                }
+                                let mut caption =
+                                    format!("saved at {rel}");
+                                if !meta.is_empty() {
+                                    caption.push_str(&format!(" ({})", meta.join(", ")));
+                                }
+                                saved_paths.push(rel.clone());
+                                captions.push(caption);
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                                }));
+                            }
                         }
                         let mut compact = json!({
                             "action": value.get("action").cloned().unwrap_or(json!("screenshot")),
-                            "mimeType": mime,
+                            "mimeType": value.get("mimeType").cloned().unwrap_or(json!("image/png")),
                             "width": value.get("width").cloned().unwrap_or(Value::Null),
                             "height": value.get("height").cloned().unwrap_or(Value::Null),
-                            "saved": saved_path.is_some(),
+                            "saved": !saved_paths.is_empty(),
                         });
-                        if let Some(path) = &saved_path {
-                            compact["path"] = json!(path);
+                        if saved_paths.len() == 1 {
+                            compact["path"] = json!(saved_paths[0]);
+                        } else if !saved_paths.is_empty() {
+                            compact["paths"] = json!(saved_paths);
+                            compact["count"] = json!(saved_paths.len());
                         }
-                        if let Some(err) = &save_error {
-                            compact["saveError"] = json!(err);
+                        for key in ["region", "scale", "imageWidth", "imageHeight"] {
+                            if let Some(item) = value.get(key) {
+                                compact[key] = item.clone();
+                            }
+                        }
+                        if !save_errors.is_empty() {
+                            compact["saveError"] = json!(save_errors[0]);
                         }
                         if let Some(results) = value.get("results") {
                             compact["results"] = results.clone();
                         }
                         result.output = compact.to_string();
-                        if let Some(path) = saved_path {
-                            followup_image = Some(json!({
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": format!("Screenshot captured from computer_use and saved at {path}.")},
-                                    {"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{b64}")}}
-                                ]
-                            }));
+                        if !image_parts.is_empty() {
+                            let header = if captions.len() == 1 {
+                                format!(
+                                    "Screenshot captured from computer_use and {}.",
+                                    captions[0]
+                                )
+                            } else {
+                                format!(
+                                    "{} screenshots captured from computer_use, in order: {}",
+                                    captions.len(),
+                                    captions.join("; ")
+                                )
+                            };
+                            let mut content = vec![json!({"type": "text", "text": header})];
+                            content.extend(image_parts);
+                            followup_image = Some(json!({"role": "user", "content": content}));
                         }
                     }
                 }
@@ -1742,10 +1824,12 @@ Think step-by-step. When you need to act, use a tool. After receiving tool resul
 Older images are also automatically omitted when the context image budget is exceeded; do not pile up screenshots or large images unnecessarily.
 
 ### Computer Control
-- computer_use(action, ...) or computer_use(actions=[{action, ...}, ...]) — control the user's screen and input. Prefer batch mode (`actions` array) to run a sequence in one call; include a final screenshot action when you need to see the result. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch, windows, focus.
-- Screenshot results include `width` and `height`; click/move/drag/scroll coordinates are in that same full-screen logical coordinate space. A region screenshot crops to the requested area but still uses full-screen coordinates — add `region.x`/`region.y` to positions read from the crop. For small targets (sidebar links, menus, dialog buttons), take a region screenshot around the target before clicking rather than estimating from the full screen.
+- computer_use(action, ...) or computer_use(actions=[{action, ...}, ...]) — control the user's screen and input. Prefer batch mode (`actions` array) to run a sequence in one call; every screenshot in the batch is attached, not just the last. Actions: screenshot (optional region), click/double_click/right_click, move/move_relative, drag, path (points: [[x,y],...] — one continuous press-move-release stroke for drawing/freehand/polylines), type, key, key_down/key_up, scroll, wait, clipboard_set/clipboard_get, paste, cursor_position, screen_size, launch, windows, focus.
+- Screenshot results include `width` and `height` (full-screen logical units) plus, for regions, `region {x,y,width,height}`, `scale` and `imageWidth`/`imageHeight`. Small region crops (tool palettes, status bars, menus, dialog buttons) are automatically upscaled so icons and text are readable: to convert a pixel read from the upscaled crop back to click coordinates use `x = region.x + pixel_x / scale`, `y = region.y + pixel_y / scale`. Take one region screenshot around a small target instead of estimating from the full screen, and do not re-crop/zoom screenshots through shell+PIL when a region screenshot already gives you an upscaled view.
+- Fast GUI workflow: after `launch`, take one full screenshot to locate the window/canvas; for toolbars take at most one region screenshot of the palette (the upscaled icons are legible) and click the icon you see; only read a status-bar region if a tool's name/hint matters. Never probe every control one by one or spend many turns mapping an app before acting. Keep batches focused: select a tool, then issue drag/path strokes and clicks in one call; use multiple screenshot regions in one batch when you need several views (all are returned). Undo mistakes with `Ctrl+Z`; save with `Ctrl+S` and type the filename if a dialog appears.
+- Drawing/paint apps (e.g. KolourPaint, Tux Paint, any paint canvas): `drag` draws straight strokes/shapes with the selected line/rectangle/ellipse tool; `path` draws a continuous freehand/polyline stroke through all points in one action. Fill closed regions by selecting the bucket tool and clicking inside. Map the canvas bounds from the full screenshot or a region screenshot, and batch related strokes (e.g. all outline drags for one shape group) before one verification screenshot. Aim to finish orientation in 1–3 tool calls, then draw and verify once.
 - Browser shortcuts work well: `Ctrl+L` focuses the address bar; for long URLs use `clipboard_set` + `Ctrl+V` (or the `paste` action) instead of typing character by character. For image or wallpaper requests, search through the site's GUI search page (or type its search/tag URL into the address bar) and choose from the visible results. To read page text, a link target, or a URL, select/copy in the page (`Ctrl+C`, `Ctrl+A` then `Ctrl+C`, or right-click → Copy link address) and call `clipboard_get`. If `Download` opens the image instead of saving, right-click the image and choose Save image as… rather than retrying.
-- If an action produces no visible change, do not retry the same coordinates blindly: crop/zoom the region, use keyboard navigation/Tab, or try the context menu. Keep each batch focused on one logical step and include a final screenshot when you need to see the result. After `launch`, wait briefly, then take a screenshot or focus/list windows before typing into an app. Old screenshots are evicted as the context fills; you can unload them explicitly with image_unload.
+- If an action produces no visible change, do not retry the same coordinates blindly: take a region screenshot of just that area, use keyboard navigation/Tab, or try the context menu. Keep each batch focused on one logical step and include a final screenshot when you need to see the result. After `launch`, wait briefly, then take a screenshot or focus/list windows before typing into an app. Old screenshots are evicted as the context fills; you can unload them explicitly with image_unload.
 
 ### Subagents
 - spawn_subagent(prompt) — run a focused subagent turn in the same workspace and return its final answer. Use it for parallel, self-contained research/subtasks; its work is visible in the chat's Subagents view. The subagent shares this chat's workspace.

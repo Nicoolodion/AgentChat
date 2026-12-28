@@ -310,11 +310,12 @@ pub fn local_tool_specs() -> Vec<ToolSpec> {
     computer_params["properties"] = json!({
         "action": {"type": "string", "enum": [
             "screenshot", "click", "double_click", "right_click", "move", "move_relative",
-            "drag", "type", "key", "key_down", "key_up", "scroll", "wait",
+            "drag", "path", "type", "key", "key_down", "key_up", "scroll", "wait",
             "clipboard_set", "clipboard_get", "paste", "cursor_position", "screen_size", "launch",
             "windows", "focus"
         ]},
-        "actions": {"type": "array", "items": {"type": "object"}, "description": "Batch: array of action objects executed sequentially in one call. The last screenshot (if any) is attached to the conversation."},
+        "actions": {"type": "array", "items": {"type": "object"}, "description": "Batch: array of action objects executed sequentially in one call. Every screenshot in the batch is attached, not just the last."},
+        "points": {"type": "array", "description": "For path: ordered full-screen [x,y] points of one continuous mouse stroke (press, move through all points, release).", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}},
         "x": {"type": "integer"},
         "y": {"type": "integer"},
         "x1": {"type": "integer"},
@@ -411,7 +412,7 @@ pub fn local_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "computer_use".into(),
-            description: "Control the user's screen and input. Prefer batch mode (actions array) to perform a sequence of actions in one call; add a final screenshot action when you need to see the result. Actions: screenshot (optional region {x,y,width,height}), click/double_click/right_click, move/move_relative, drag (from_x/from_y/to_x/to_y/steps/duration_ms), type, key (chords like 'ctrl+l' or 'ctrl+shift+t'), key_down/key_up, scroll (x,y, amount vertical positive=up/negative=down, h_amount positive=right/negative=left, optional direction), wait, clipboard_set/clipboard_get (read the selection after Ctrl+C / Copy link address), paste, cursor_position, screen_size, launch, windows, focus. Click/move/drag/scroll coordinates are always full-screen logical pixels matching a full screenshot's width and height. A region screenshot returns only the cropped image and includes the requested region in its result; when reading a position inside that crop, add region.x/region.y to get full-screen click coordinates. For small targets (sidebar links, menus), take a region screenshot around the area before clicking. Screenshots are normalized to the screen's logical resolution and older screenshots are automatically pruned from context.".into(),
+            description: "Control the user's screen and input. Prefer batch mode (actions array) to perform a sequence of actions in one call; every screenshot in a batch is attached. Actions: screenshot (optional region {x,y,width,height}; small regions are upscaled for readability and return `scale`, `imageWidth`, `imageHeight` — logical width/height stay in full-screen units), click/double_click/right_click, move/move_relative, drag (from_x/from_y/to_x/to_y/steps/duration_ms), path (points: [[x,y],...] — one continuous press-move-release stroke for freehand drawing, curves and polygon outlines), type, key (chords like 'ctrl+l' or 'ctrl+shift+t'), key_down/key_up, scroll (x,y, amount vertical positive=up/negative=down, h_amount positive=right/negative=left, optional direction), wait, clipboard_set/clipboard_get (read the selection after Ctrl+C / Copy link address), paste, cursor_position, screen_size, launch, windows, focus. Click/move/drag/path/scroll coordinates are always full-screen logical pixels matching a full screenshot's width and height. A region screenshot returns only the cropped image, includes its requested region/scale metadata; to map a pixel inside the crop back to full-screen coordinates use x = region.x + pixel_x / scale, y = region.y + pixel_y / scale. For small targets (tool palette icons, status bars, sidebar links, menus) take one region screenshot around the area instead of probing controls one by one. Screenshots are normalized to the screen's logical resolution and older screenshots are automatically pruned from context.".into(),
             parameters: computer_params,
             category: ToolCategory::ComputerUse,
         },
@@ -878,9 +879,22 @@ impl LocalToolExecutor {
         };
         // Portable timeout: macOS/Windows may not ship coreutils `timeout`,
         // so enforce the deadline in-process while draining both pipes.
-        let mut child = match Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        // Windows has no `sh`; use the native command interpreter there.
+        let mut cmd = if cfg!(windows) {
+            Command::new(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()))
+        } else {
+            Command::new("sh")
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(format!("/C {command}"));
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.arg("-c").arg(command);
+        }
+        let mut child = match cmd
             .current_dir(&dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

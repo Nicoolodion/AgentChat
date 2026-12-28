@@ -400,6 +400,26 @@ to test. Test it live on the host desktop from this workspace:
   drag and scroll events, so input methods can be tested without touching user
   apps. For Vivaldi-specific behavior, use a fresh window/tab and clean up afterward.
 
+## Local desktop build/install (available)
+
+The host now has the Tauri build dependencies installed (`webkit2gtk4.1-devel`,
+`gtk3-devel`, `libsoup3-devel`, `librsvg2-devel`, `libappindicator-gtk3-devel`,
+plus `patchelf`, `rpm-build`, `cargo`, `node`), so full desktop builds can be
+done locally without waiting for GitHub Actions. Run host commands from the
+Flatpak sandbox via `flatpak-spawn --host`:
+
+```bash
+flatpak-spawn --host sh -c 'cd /home/nicoolodion/Nextcloud/Projects/AgentChat/desktop-app && npm run tauri:build -- --bundles rpm'
+```
+
+- Release binary: `desktop-app/src-tauri/target/release/agentchat-desktop`
+  (can be launched directly on the host for testing without installing).
+- RPM: `desktop-app/src-tauri/target/release/bundle/rpm/AgentChat-<version>-1.x86_64.rpm`;
+  install with `sudo rpm -Uvh <rpm>` (sudo may prompt for the user's password).
+- For fast computer-use iteration still prefer `scripts/computer-live.sh`; use
+  the local Tauri build when testing UI/frontend/Tauri-shell changes or when a
+  full app run is needed.
+
 ## Versioning and release tags
 
 Web version lives in `src/lib/version.ts` (`vX.Y.Z`); desktop version lives in

@@ -83,6 +83,15 @@ pub struct Screenshot {
     pub data_base64: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Upscale factor applied to a small region screenshot for readability.
+    /// `width`/`height` stay in logical (full-screen) units; `image_width`/
+    /// `image_height` are the actual pixel dimensions of the encoded image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
 }
 
 /// Platform computer-use backend.
@@ -151,6 +160,34 @@ pub trait ComputerUseBackend: Send + Sync {
     ) -> Result<(), String> {
         let _ = (from_x, from_y, to_x, to_y, button, duration_ms, steps);
         Err("drag unsupported by this backend".into())
+    }
+
+    /// Press, move through every point in order, and release: one continuous
+    /// stroke for drawing poly-lines, freehand curves and shape outlines.
+    fn drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: &str,
+        duration_ms: u32,
+        steps: u32,
+    ) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("path requires at least two points".into());
+        }
+        let segments = (points.len() - 1) as u32;
+        let per_segment = duration_ms / segments.max(1);
+        for pair in points.windows(2) {
+            self.drag(
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1,
+                button,
+                per_segment,
+                steps,
+            )?;
+        }
+        Ok(())
     }
 
     fn type_text_with_delay(&self, text: &str, delay_ms: u32) -> Result<(), String> {
@@ -278,6 +315,7 @@ fn execute_batch(backend: &dyn ComputerUseBackend, actions: &[Value]) -> ToolRes
     let mut results: Vec<Value> = Vec::with_capacity(actions.len());
     let mut failures = 0usize;
     let mut last_shot: Option<Screenshot> = None;
+    let mut screenshots: Vec<Value> = Vec::new();
 
     for item in actions {
         if !item.is_object() {
@@ -305,11 +343,14 @@ fn execute_batch(backend: &dyn ComputerUseBackend, actions: &[Value]) -> ToolRes
                         map
                     }
                 };
-                summary.insert("ok".into(), Value::Bool(true));
-                results.push(Value::Object(summary));
                 if let Some(shot) = outcome.image {
+                    let mut entry = summary.clone();
+                    entry.insert("imageBase64".into(), json!(shot.data_base64));
+                    screenshots.push(Value::Object(entry));
                     last_shot = Some(shot);
                 }
+                summary.insert("ok".into(), Value::Bool(true));
+                results.push(Value::Object(summary));
             }
             Err(error) => {
                 failures += 1;
@@ -322,11 +363,23 @@ fn execute_batch(backend: &dyn ComputerUseBackend, actions: &[Value]) -> ToolRes
     top.insert("action".into(), json!("batch"));
     top.insert("ok".into(), json!(failures == 0));
     top.insert("results".into(), Value::Array(results));
+    if screenshots.len() > 1 {
+        top.insert("screenshots".into(), Value::Array(screenshots));
+    }
     if let Some(shot) = last_shot {
         top.insert("imageBase64".into(), json!(shot.data_base64));
         top.insert("mimeType".into(), json!(shot.mime_type));
         top.insert("width".into(), json!(shot.width));
         top.insert("height".into(), json!(shot.height));
+        if let Some(scale) = shot.scale {
+            top.insert("scale".into(), json!(scale));
+        }
+        if let Some(width) = shot.image_width {
+            top.insert("imageWidth".into(), json!(width));
+        }
+        if let Some(height) = shot.image_height {
+            top.insert("imageHeight".into(), json!(height));
+        }
     }
     let output = Value::Object(top).to_string();
 
@@ -337,12 +390,28 @@ fn execute_batch(backend: &dyn ComputerUseBackend, actions: &[Value]) -> ToolRes
             ok: false,
             output,
             error: Some(format!("{failures} of {} action(s) failed", actions.len())),
-            recovery_hint: Some(INPUT_HINT.to_string()),
+            recovery_hint: Some(
+                if cfg!(windows) {
+                    "Windows input uses Win32 SendInput via PowerShell; ensure powershell.exe is available and the app runs in an interactive desktop session"
+                } else {
+                    INPUT_HINT
+                }
+                .to_string(),
+            ),
         }
     }
 }
 
 fn recovery_hint_for(action: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        return match action {
+            "screenshot" => Some("Windows capture uses PowerShell + System.Drawing; ensure powershell.exe is available and the app runs in an interactive desktop session"),
+            "clipboard_set" | "clipboard_get" | "paste" => Some("Windows clipboard uses PowerShell Set-Clipboard/Get-Clipboard; ensure powershell.exe is available"),
+            "windows" | "focus" => Some("Windows window listing/focusing uses the Win32 API via PowerShell; ensure powershell.exe is available"),
+            "wait" | "launch" => None,
+            _ => Some("Windows input uses Win32 SendInput via PowerShell; ensure powershell.exe is available and the app runs in an interactive desktop session"),
+        };
+    }
     match action {
         "screenshot" => Some(SCREENSHOT_HINT),
         "clipboard_set" | "clipboard_get" => Some(CLIPBOARD_HINT),
@@ -350,7 +419,7 @@ fn recovery_hint_for(action: &str) -> Option<&'static str> {
         "windows" | "focus" => Some(WINDOW_HINT),
         "wait" | "launch" => None,
         "click" | "double_click" | "right_click" | "move" | "move_relative" | "drag"
-        | "type" | "key" | "key_down" | "key_up" | "scroll" | "cursor_position"
+        | "path" | "type" | "key" | "key_down" | "key_up" | "scroll" | "cursor_position"
         | "screen_size" => Some(INPUT_HINT),
         _ => None,
     }
@@ -385,6 +454,15 @@ fn run_action(
                     "width": region.width,
                     "height": region.height
                 });
+            }
+            if let Some(scale) = shot.scale {
+                value["scale"] = json!(scale);
+            }
+            if let Some(width) = shot.image_width {
+                value["imageWidth"] = json!(width);
+            }
+            if let Some(height) = shot.image_height {
+                value["imageHeight"] = json!(height);
             }
             Ok(Outcome {
                 value,
@@ -463,6 +541,36 @@ fn run_action(
                     "fromY": from_y,
                     "toX": to_x,
                     "toY": to_y,
+                    "button": button,
+                    "durationMs": duration_ms,
+                    "steps": steps
+                }),
+                image: None,
+            })
+        }
+        "path" => {
+            let points = parse_path_points(args)?;
+            let button = match args.get("button").and_then(Value::as_str) {
+                Some(button) => normalize_button(button)?,
+                None => "left".to_string(),
+            };
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(value_as_f64)
+                .or_else(|| args.get("duration").and_then(value_as_f64))
+                .unwrap_or(250.0)
+                .clamp(0.0, 5000.0)
+                .round() as u32;
+            let steps = arg_i32(args, "steps", 12).clamp(1, 100) as u32;
+            backend.drag_path(&points, &button, duration_ms, steps)?;
+            Ok(Outcome {
+                value: json!({
+                    "action": "path",
+                    "points": points.len(),
+                    "fromX": points[0].0,
+                    "fromY": points[0].1,
+                    "toX": points[points.len() - 1].0,
+                    "toY": points[points.len() - 1].1,
                     "button": button,
                     "durationMs": duration_ms,
                     "steps": steps
@@ -660,6 +768,65 @@ fn run_action(
         }
         other => Err(format!("unsupported computer_use action: {other}")),
     }
+}
+
+fn parse_path_points(args: &Value) -> Result<Vec<(i32, i32)>, String> {
+    let raw = args
+        .get("points")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "path requires 'points': an array of [x,y] points".to_string())?;
+    if raw.len() < 2 {
+        return Err("path requires at least two points".into());
+    }
+    if raw.len() > 512 {
+        return Err("path supports at most 512 points".into());
+    }
+    // Flat [x1,y1,x2,y2,...] is accepted as well as nested arrays / objects.
+    if raw.iter().all(|item| item.is_number()) {
+        if raw.len() % 2 != 0 {
+            return Err("flat 'points' array must contain an even number of coordinates".into());
+        }
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for pair in raw.chunks_exact(2) {
+            let x = value_as_i32(&pair[0])
+                .ok_or_else(|| "path point coordinates must be integers".to_string())?;
+            let y = value_as_i32(&pair[1])
+                .ok_or_else(|| "path point coordinates must be integers".to_string())?;
+            out.push((x, y));
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let (x, y) = match item {
+            Value::Array(coords) if coords.len() == 2 => {
+                let x = value_as_i32(&coords[0])
+                    .ok_or_else(|| "path point x must be an integer".to_string())?;
+                let y = value_as_i32(&coords[1])
+                    .ok_or_else(|| "path point y must be an integer".to_string())?;
+                (x, y)
+            }
+            Value::Object(map) => {
+                let x = map
+                    .get("x")
+                    .and_then(value_as_i32)
+                    .ok_or_else(|| "path point object requires x".to_string())?;
+                let y = map
+                    .get("y")
+                    .and_then(value_as_i32)
+                    .ok_or_else(|| "path point object requires y".to_string())?;
+                (x, y)
+            }
+            _ => {
+                return Err(
+                    "each path point must be [x,y] or {x,y} (or use a flat coordinate array)".into(),
+                )
+            }
+        };
+        out.push((x, y));
+    }
+    Ok(out)
 }
 
 fn parse_region(args: &Value) -> Result<Option<Region>, String> {
@@ -1613,6 +1780,31 @@ elif op == "drag":
             time.sleep(per_step)
     button(btn, False)
     sync()
+elif op == "path":
+    btn = button_number(a[0])
+    steps = max(1, int(a[1]))
+    duration_ms = max(0, int(a[2]))
+    coords = [int(v) for v in a[3:]]
+    pts = [(coords[i], coords[i + 1]) for i in range(0, len(coords) - 1, 2)]
+    if len(pts) < 2:
+        fail("path needs at least two points")
+    segments = len(pts) - 1
+    per_step = (duration_ms / 1000.0) / segments / steps
+    motion(pts[0][0], pts[0][1])
+    sync()
+    button(btn, True)
+    sync()
+    for idx in range(segments):
+        x1, y1 = pts[idx]
+        x2, y2 = pts[idx + 1]
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            motion(round(x1 + (x2 - x1) * t), round(y1 + (y2 - y1) * t))
+            sync()
+            if per_step > 0:
+                time.sleep(per_step)
+    button(btn, False)
+    sync()
 elif op == "scroll":
     if len(a) > 1 and a[0] != "-" and a[1] != "-":
         motion(int(a[0]), int(a[1]))
@@ -2054,6 +2246,117 @@ fn run_capture_attempt(attempt: &CaptureAttempt, path: &PathBuf) -> Result<Vec<u
 /// injection (xdotool -> python3 XTest -> xte -> ydotool/wtype).
 pub struct X11CommandBackend;
 
+/// Integer upscale factor for a region crop: enlarge small crops so icons and
+/// status-bar text are legible to a vision model, without letting the JPEG grow
+/// beyond what fits comfortably in context.
+fn region_upscale_factor(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    let min_dim = width.min(height).max(1);
+    let mut scale = 1u32;
+    while scale < 4
+        && (max_dim.saturating_mul(scale) < 900 || min_dim.saturating_mul(scale) < 120)
+    {
+        scale += 1;
+    }
+    while scale > 1 && max_dim.saturating_mul(scale) > 2000 {
+        scale -= 1;
+    }
+    scale
+}
+
+/// Normalize, crop, upscale and compress a raw PNG capture into a Screenshot.
+/// Shared by the Linux and Windows backends.
+fn process_screenshot(
+    bytes: Vec<u8>,
+    region: Option<Region>,
+    screen: Option<(u32, u32)>,
+) -> Screenshot {
+    let parsed_dims = parse_png_dimensions(&bytes);
+    let mut out_bytes = bytes;
+    let mut mime = "image/png".to_string();
+    let mut out_dims = parsed_dims;
+    let mut shot_scale: Option<f64> = None;
+    let mut image_dims: Option<(u32, u32)> = None;
+    if let Some((width, height)) = parsed_dims {
+        if let Ok(decoded) =
+            image::load_from_memory_with_format(&out_bytes, image::ImageFormat::Png)
+        {
+            // Normalize HiDPI captures (e.g. 3200x2000 on a 2000x1250 logical
+            // screen) to the logical screen coordinate space so clicks map 1:1
+            // and payloads stay small.
+            let (mut image, coord_scale) = match screen {
+                Some((sw, sh)) if width > sw && height > sh => (
+                    decoded.resize_exact(sw, sh, image::imageops::FilterType::CatmullRom),
+                    (1.0, 1.0),
+                ),
+                Some((sw, sh)) => (
+                    decoded,
+                    (
+                        sw as f64 / width.max(1) as f64,
+                        sh as f64 / height.max(1) as f64,
+                    ),
+                ),
+                None => (decoded, (1.0, 1.0)),
+            };
+            if let Some(region) = region {
+                let full_w = image.width();
+                let full_h = image.height();
+                let x = region.x.max(0).min(full_w as i32) as u32;
+                let y = region.y.max(0).min(full_h as i32) as u32;
+                let w = region.width.min(full_w.saturating_sub(x)).max(1);
+                let h = region.height.min(full_h.saturating_sub(y)).max(1);
+                image = image.crop_imm(x, y, w, h);
+                out_dims = Some((w, h));
+                // Tiny crops (tool palettes, status bars, dialog buttons) are
+                // hard for a vision model to read. Upscale them so icons/text
+                // are legible; the logical crop size stays in width/height and
+                // `scale` tells the model how to map pixels back.
+                let factor = region_upscale_factor(w, h);
+                if factor > 1 {
+                    image = image.resize_exact(
+                        w * factor,
+                        h * factor,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    shot_scale = Some(factor as f64);
+                }
+            } else {
+                // Full capture: width/height are the logical screen coordinates
+                // clicks are expressed in.
+                out_dims = Some((image.width(), image.height()));
+            }
+            set_coord_scale(coord_scale.0, coord_scale.1);
+            let need_compress = region.is_some()
+                || out_bytes.len() > PNG_COMPRESS_THRESHOLD_BYTES
+                || screen.is_some();
+            if need_compress {
+                let mut cursor = std::io::Cursor::new(Vec::new());
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut cursor,
+                    SCREENSHOT_JPEG_QUALITY,
+                );
+                if encoder.encode_image(&image).is_ok() {
+                    let jpeg = cursor.into_inner();
+                    if !jpeg.is_empty() {
+                        out_bytes = jpeg;
+                        mime = "image/jpeg".into();
+                    }
+                }
+            }
+            image_dims = Some((image.width(), image.height()));
+        }
+    }
+    Screenshot {
+        mime_type: mime,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(out_bytes),
+        width: out_dims.map(|(w, _)| w),
+        height: out_dims.map(|(_, h)| h),
+        scale: shot_scale,
+        image_width: image_dims.map(|(w, _)| w),
+        image_height: image_dims.map(|(_, h)| h),
+    }
+}
+
 impl X11CommandBackend {
     fn capture(&self, region: Option<Region>) -> Result<Screenshot, String> {
         let path = unique_shot_path();
@@ -2063,77 +2366,8 @@ impl X11CommandBackend {
             match run_capture_attempt(attempt, &path) {
                 Ok(bytes) => {
                     let _ = std::fs::remove_file(&path);
-                    let parsed_dims = parse_png_dimensions(&bytes);
                     let screen = self.screen_size().ok().filter(|(w, h)| *w > 0 && *h > 0);
-                    let mut out_bytes = bytes;
-                    let mut mime = "image/png".to_string();
-                    let mut out_dims = parsed_dims;
-                    if let Some((width, height)) = parsed_dims {
-                        if let Ok(decoded) = image::load_from_memory_with_format(
-                            &out_bytes,
-                            image::ImageFormat::Png,
-                        ) {
-                            // Normalize HiDPI captures (e.g. 3200x2000 on a
-                            // 2000x1250 logical screen) to the logical screen
-                            // coordinate space so clicks map 1:1 and payloads
-                            // stay small.
-                            let (mut image, coord_scale) = match screen {
-                                Some((sw, sh)) if width > sw && height > sh => (
-                                    decoded.resize_exact(
-                                        sw,
-                                        sh,
-                                        image::imageops::FilterType::CatmullRom,
-                                    ),
-                                    (1.0, 1.0),
-                                ),
-                                Some((sw, sh)) => (
-                                    decoded,
-                                    (
-                                        sw as f64 / width.max(1) as f64,
-                                        sh as f64 / height.max(1) as f64,
-                                    ),
-                                ),
-                                None => (decoded, (1.0, 1.0)),
-                            };
-                            if let Some(region) = region {
-                                let full_w = image.width();
-                                let full_h = image.height();
-                                let x = region.x.max(0).min(full_w as i32) as u32;
-                                let y = region.y.max(0).min(full_h as i32) as u32;
-                                let w = region.width.min(full_w.saturating_sub(x)).max(1);
-                                let h = region.height.min(full_h.saturating_sub(y)).max(1);
-                                image = image.crop_imm(x, y, w, h);
-                                out_dims = Some((w, h));
-                            }
-                            set_coord_scale(coord_scale.0, coord_scale.1);
-                            let need_compress = region.is_some()
-                                || out_bytes.len() > PNG_COMPRESS_THRESHOLD_BYTES
-                                || screen.is_some();
-                            if need_compress {
-                                let mut cursor = std::io::Cursor::new(Vec::new());
-                                let mut encoder =
-                                    image::codecs::jpeg::JpegEncoder::new_with_quality(
-                                        &mut cursor,
-                                        SCREENSHOT_JPEG_QUALITY,
-                                    );
-                                if encoder.encode_image(&image).is_ok() {
-                                    let jpeg = cursor.into_inner();
-                                    if !jpeg.is_empty() {
-                                        out_bytes = jpeg;
-                                        mime = "image/jpeg".into();
-                                        out_dims = Some((image.width(), image.height()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Ok(Screenshot {
-                        mime_type: mime,
-                        data_base64: base64::engine::general_purpose::STANDARD
-                            .encode(out_bytes),
-                        width: out_dims.map(|(w, _)| w),
-                        height: out_dims.map(|(_, h)| h),
-                    });
+                    return Ok(process_screenshot(bytes, region, screen));
                 }
                 Err(error) => {
                     let _ = std::fs::remove_file(&path);
@@ -2473,6 +2707,112 @@ impl ComputerUseBackend for X11CommandBackend {
         }
 
         Err(input_failure("drag", &errors))
+    }
+
+    fn drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: &str,
+        duration_ms: u32,
+        steps: u32,
+    ) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("path requires at least two points".into());
+        }
+        let points: Vec<(i32, i32)> = points
+            .iter()
+            .map(|&(x, y)| to_input_point(x, y))
+            .collect();
+        let button = normalize_button(button)?;
+        let btn = button_number(&button);
+        let segments = (points.len() - 1) as u32;
+        // Keep the total number of injected move events bounded even for long
+        // paths, while still giving each segment a smooth interpolation.
+        let steps = steps.clamp(1, 100).min((2000 / segments.max(1)).max(1));
+        let duration_ms = duration_ms.min(5000);
+        let timeout =
+            Duration::from_millis(8000 + duration_ms as u64 + segments as u64 * 200);
+        let mut errors = Vec::new();
+
+        if wayland_display() {
+            let mut command = format!("path {} {} {}", btn, steps, duration_ms);
+            for (x, y) in &points {
+                command.push_str(&format!(" {x} {y}"));
+            }
+            if record(uinput_call(&command), &mut errors).is_some() {
+                return Ok(());
+            }
+        }
+
+        let per_step_ms = (duration_ms as f64 / segments.max(1) as f64) / steps as f64;
+        let mut args: Vec<String> = vec![
+            "mousemove".into(),
+            "--sync".into(),
+            points[0].0.to_string(),
+            points[0].1.to_string(),
+            "mousedown".into(),
+            btn.to_string(),
+        ];
+        for pair in points.windows(2) {
+            let (from_x, from_y) = pair[0];
+            let (to_x, to_y) = pair[1];
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let x = from_x as f64 + (to_x as f64 - from_x as f64) * t;
+                let y = from_y as f64 + (to_y as f64 - from_y as f64) * t;
+                args.push("mousemove".into());
+                args.push("--sync".into());
+                args.push((x.round() as i32).to_string());
+                args.push((y.round() as i32).to_string());
+                if per_step_ms > 0.0 {
+                    args.push("sleep".into());
+                    args.push(format!("{:.4}", per_step_ms / 1000.0));
+                }
+            }
+        }
+        args.push("mouseup".into());
+        args.push(btn.to_string());
+        if record(try_xdotool(&args, timeout), &mut errors).is_some() {
+            return Ok(());
+        }
+
+        let mut xtest_args = vec![
+            btn.to_string(),
+            steps.to_string(),
+            duration_ms.to_string(),
+        ];
+        for (x, y) in &points {
+            xtest_args.push(x.to_string());
+            xtest_args.push(y.to_string());
+        }
+        if record(try_xtest("path", &xtest_args, None, timeout), &mut errors).is_some() {
+            return Ok(());
+        }
+
+        let per_step_s = (duration_ms as f64 / 1000.0) / segments.max(1) as f64 / steps as f64;
+        let mut commands = vec![
+            format!("mousemove {} {}", points[0].0, points[0].1),
+            format!("mousedown {btn}"),
+        ];
+        for pair in points.windows(2) {
+            let (from_x, from_y) = pair[0];
+            let (to_x, to_y) = pair[1];
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let x = from_x as f64 + (to_x as f64 - from_x as f64) * t;
+                let y = from_y as f64 + (to_y as f64 - from_y as f64) * t;
+                commands.push(format!("mousemove {} {}", x.round() as i32, y.round() as i32));
+                if per_step_s > 0.0 {
+                    commands.push(format!("sleep {per_step_s:.4}"));
+                }
+            }
+        }
+        commands.push(format!("mouseup {btn}"));
+        if record(try_xte(&commands, timeout), &mut errors).is_some() {
+            return Ok(());
+        }
+
+        Err(input_failure("path", &errors))
     }
 
     fn type_text(&self, text: &str) -> Result<(), String> {
@@ -3075,6 +3415,682 @@ impl ComputerUseBackend for X11CommandBackend {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Windows backend (PowerShell + Win32 via Add-Type)
+// ---------------------------------------------------------------------------
+
+/// Windows computer-use backend. Uses Windows PowerShell (present on every
+/// supported Windows install) with a small C# helper compiled via Add-Type
+/// for Win32 input, screen capture, window management and clipboard access.
+pub struct WindowsCommandBackend;
+
+const WINDOWS_HELPER_CS: &str = r##"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class AgentChatWin {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
+
+    static int OriginX() { return GetSystemMetrics(76); }
+    static int OriginY() { return GetSystemMetrics(77); }
+
+    public static void Init() { SetProcessDPIAware(); }
+    public static void MoveTo(int x, int y) { SetCursorPos(x + OriginX(), y + OriginY()); }
+    public static int[] Cursor() { POINT p; GetCursorPos(out p); return new int[] { p.X - OriginX(), p.Y - OriginY() }; }
+    public static int[] Screen() { return new int[] { GetSystemMetrics(78), GetSystemMetrics(79) }; }
+
+    static uint DownFlag(string b) { return b == "right" ? 0x0008u : (b == "middle" ? 0x0020u : 0x0002u); }
+    static uint UpFlag(string b) { return b == "right" ? 0x0010u : (b == "middle" ? 0x0040u : 0x0004u); }
+
+    public static void Click(int x, int y, string button, int count) {
+        MoveTo(x, y);
+        Thread.Sleep(15);
+        for (int i = 0; i < count; i++) {
+            mouse_event(DownFlag(button), 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(20);
+            mouse_event(UpFlag(button), 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(35);
+        }
+    }
+    public static void ClickMods(int x, int y, string button, int count, int[] mods) {
+        if (mods != null) foreach (int m in mods) KeyDown(m);
+        Click(x, y, button, count);
+        if (mods != null) for (int i = mods.Length - 1; i >= 0; i--) KeyUp(mods[i]);
+    }
+    public static void MoveRelative(int dx, int dy) { int[] c = Cursor(); MoveTo(c[0] + dx, c[1] + dy); }
+    public static void Drag(int fx, int fy, int tx, int ty, string button, int durationMs, int steps) {
+        if (steps < 1) steps = 1;
+        MoveTo(fx, fy);
+        Thread.Sleep(15);
+        mouse_event(DownFlag(button), 0, 0, 0, UIntPtr.Zero);
+        int per = durationMs / steps;
+        for (int i = 1; i <= steps; i++) {
+            double t = (double)i / steps;
+            MoveTo((int)Math.Round(fx + (tx - fx) * t), (int)Math.Round(fy + (ty - fy) * t));
+            if (per > 0) Thread.Sleep(per);
+        }
+        mouse_event(UpFlag(button), 0, 0, 0, UIntPtr.Zero);
+    }
+    public static void DragPath(int[] pts, string button, int durationMs, int steps) {
+        if (pts == null || pts.Length < 4) return;
+        if (steps < 1) steps = 1;
+        int segments = (pts.Length / 2) - 1;
+        int per = durationMs / Math.Max(1, segments * steps);
+        MoveTo(pts[0], pts[1]);
+        Thread.Sleep(15);
+        mouse_event(DownFlag(button), 0, 0, 0, UIntPtr.Zero);
+        for (int s = 0; s < segments; s++) {
+            int fx = pts[s * 2], fy = pts[s * 2 + 1];
+            int tx = pts[s * 2 + 2], ty = pts[s * 2 + 3];
+            for (int i = 1; i <= steps; i++) {
+                double t = (double)i / steps;
+                MoveTo((int)Math.Round(fx + (tx - fx) * t), (int)Math.Round(fy + (ty - fy) * t));
+                if (per > 0) Thread.Sleep(per);
+            }
+        }
+        mouse_event(UpFlag(button), 0, 0, 0, UIntPtr.Zero);
+    }
+    public static void Scroll(int x, int y, int vertical, int horizontal) {
+        if (x >= 0 && y >= 0) MoveTo(x, y);
+        for (int i = 0; i < Math.Abs(vertical); i++) {
+            mouse_event(0x0800u, 0, 0, vertical > 0 ? 120u : unchecked((uint)-120), UIntPtr.Zero);
+            Thread.Sleep(15);
+        }
+        for (int i = 0; i < Math.Abs(horizontal); i++) {
+            mouse_event(0x01000u, 0, 0, horizontal > 0 ? 120u : unchecked((uint)-120), UIntPtr.Zero);
+            Thread.Sleep(15);
+        }
+    }
+    static uint ExtFlag(int vk) {
+        switch (vk) {
+            case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+            case 0x2C: case 0x2D: case 0x2E: case 0x5C: case 0x5D: case 0x6F: case 0x90:
+                return 0x0001u;
+            default:
+                return 0u;
+        }
+    }
+    public static void KeyDown(int vk) {
+        byte b = (byte)vk;
+        keybd_event(b, (byte)MapVirtualKey(b, 0), ExtFlag(vk), UIntPtr.Zero);
+    }
+    public static void KeyUp(int vk) {
+        byte b = (byte)vk;
+        keybd_event(b, (byte)MapVirtualKey(b, 0), ExtFlag(vk) | 2u, UIntPtr.Zero);
+    }
+    public static void KeyChord(int[] vks) {
+        if (vks == null) return;
+        foreach (int vk in vks) KeyDown(vk);
+        Thread.Sleep(20);
+        for (int i = vks.Length - 1; i >= 0; i--) KeyUp(vks[i]);
+    }
+    public static void TypeText(string text, int delayMs) {
+        if (text == null) return;
+        foreach (char ch in text) {
+            if (ch == '\r') continue;
+            if (ch == '\n') KeyChord(new int[] { 0x0D });
+            else if (ch == '\t') KeyChord(new int[] { 0x09 });
+            else SendUnicode(ch);
+            if (delayMs > 0) Thread.Sleep(delayMs);
+        }
+    }
+    static void SendUnicode(char ch) {
+        INPUT[] inputs = new INPUT[2];
+        inputs[0].type = 1;
+        inputs[0].u.ki.wVk = 0;
+        inputs[0].u.ki.wScan = (ushort)ch;
+        inputs[0].u.ki.dwFlags = 0x0004;
+        inputs[0].u.ki.time = 0;
+        inputs[0].u.ki.dwExtraInfo = IntPtr.Zero;
+        inputs[1] = inputs[0];
+        inputs[1].u.ki.dwFlags = 0x0006;
+        SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+    }
+    public static string[] Windows() {
+        List<string> list = new List<string>();
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0) return true;
+            StringBuilder sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString().Trim();
+            if (title.Length > 0) list.Add(hWnd.ToInt64().ToString() + " " + title);
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+    public static bool Focus(string title) {
+        IntPtr found = IntPtr.Zero;
+        string needle = (title ?? "").ToLowerInvariant();
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0) return true;
+            StringBuilder sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            if (sb.ToString().ToLowerInvariant().Contains(needle)) { found = hWnd; return false; }
+            return true;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero) return false;
+        if (IsIconic(found)) ShowWindow(found, 9);
+        uint pid;
+        uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        uint curThread = GetCurrentThreadId();
+        AttachThreadInput(curThread, fgThread, true);
+        BringWindowToTop(found);
+        ShowWindow(found, 5);
+        SetForegroundWindow(found);
+        AttachThreadInput(curThread, fgThread, false);
+        return true;
+    }
+}
+"##;
+
+fn windows_powershell(
+    body: &str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<CmdOutput, String> {
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nAdd-Type -AssemblyName System.Windows.Forms\nAdd-Type -AssemblyName System.Drawing\nAdd-Type -TypeDefinition @'\n{helper}\n'@\n[AgentChatWin]::Init()\n$p = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload_b64}')) | ConvertFrom-Json)\n{body}\n",
+        helper = WINDOWS_HELPER_CS,
+        payload_b64 = payload_b64,
+        body = body
+    );
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let n = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "agentchat-ps-{}-{}-{n}.ps1",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::write(&path, script.as_bytes())
+        .map_err(|e| format!("write powershell script: {e}"))?;
+    let args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-Sta".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        path.to_string_lossy().to_string(),
+    ];
+    let program = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|candidate| candidate.is_file())
+        .map(|candidate| candidate.to_string_lossy().to_string())
+        .unwrap_or_else(|| "powershell.exe".to_string());
+    let result = run_command(&program, &args, None, timeout);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+fn windows_vk(token: &str) -> Result<u8, String> {
+    let mapped = match token {
+        "Control_L" | "Control_R" | "Control" => Some(0x11),
+        "Shift_L" | "Shift_R" | "Shift" => Some(0x10),
+        "Alt_L" | "Alt_R" | "Alt" => Some(0x12),
+        "Super_L" | "Super_R" | "Super" => Some(0x5B),
+        "Return" | "Enter" => Some(0x0D),
+        "Escape" | "Esc" => Some(0x1B),
+        "Tab" => Some(0x09),
+        "BackSpace" => Some(0x08),
+        "Delete" => Some(0x2E),
+        "Home" => Some(0x24),
+        "End" => Some(0x23),
+        "Page_Up" => Some(0x21),
+        "Page_Down" => Some(0x22),
+        "Up" => Some(0x26),
+        "Down" => Some(0x28),
+        "Left" => Some(0x25),
+        "Right" => Some(0x27),
+        "space" => Some(0x20),
+        "Insert" => Some(0x2D),
+        "Print" => Some(0x2C),
+        "Menu" => Some(0x5D),
+        "Caps_Lock" => Some(0x14),
+        "minus" | "-" => Some(0xBD),
+        "equal" | "=" | "plus" | "+" => Some(0xBB),
+        "bracketleft" | "[" => Some(0xDB),
+        "bracketright" | "]" => Some(0xDD),
+        "backslash" | "\\" => Some(0xDC),
+        "semicolon" | ";" => Some(0xBA),
+        "apostrophe" | "quote" | "'" | "\"" => Some(0xDE),
+        "comma" | "," => Some(0xBC),
+        "period" | "." => Some(0xBE),
+        "slash" | "/" => Some(0xBF),
+        "grave" | "`" => Some(0xC0),
+        _ => None,
+    };
+    if let Some(vk) = mapped {
+        return Ok(vk);
+    }
+    if let Some(rest) = token.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return Ok(0x70 + (n - 1));
+            }
+        }
+    }
+    let mut chars = token.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii_alphabetic() {
+            return Ok(ch.to_ascii_uppercase() as u8);
+        }
+        if ch.is_ascii_digit() {
+            return Ok(ch as u8);
+        }
+    }
+    Err(format!("unsupported key '{token}' on Windows"))
+}
+
+fn windows_key_chords(keys: &str) -> Result<Vec<Vec<i32>>, String> {
+    let keys = canonical_keys(keys)?;
+    let mut chords = Vec::new();
+    for chord in keys.split_whitespace() {
+        let mut vks = Vec::new();
+        for token in chord.split('+').filter(|token| !token.is_empty()) {
+            vks.push(windows_vk(token)? as i32);
+        }
+        if !vks.is_empty() {
+            chords.push(vks);
+        }
+    }
+    if chords.is_empty() {
+        return Err("keys must not be empty".into());
+    }
+    Ok(chords)
+}
+
+fn windows_key_tokens(keys: &str) -> Result<Vec<i32>, String> {
+    let keys = canonical_keys(keys)?;
+    let mut vks = Vec::new();
+    for token in canonical_tokens(&keys) {
+        vks.push(windows_vk(&token)? as i32);
+    }
+    if vks.is_empty() {
+        return Err("keys must not be empty".into());
+    }
+    Ok(vks)
+}
+
+impl WindowsCommandBackend {
+    fn run(&self, body: &str, payload: Value, timeout: Duration) -> Result<CmdOutput, String> {
+        windows_powershell(body, &payload, timeout)
+    }
+
+    fn run_ok(&self, body: &str, payload: Value, timeout: Duration) -> Result<CmdOutput, String> {
+        let output = self.run(body, payload, timeout)?;
+        if output.success {
+            Ok(output)
+        } else {
+            Err(cmd_failure("powershell", &output))
+        }
+    }
+
+    fn capture(&self, region: Option<Region>) -> Result<Screenshot, String> {
+        let body = r#"
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($vs.Left, $vs.Top, 0, 0, $vs.Size)
+$g.Dispose()
+$ms = New-Object System.IO.MemoryStream
+$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))
+"#;
+        let output = self.run_ok(body, json!({}), Duration::from_secs(20))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|e| format!("screenshot decode failed: {e}"))?;
+        verify_png(&bytes)?;
+        Ok(process_screenshot(bytes, region, None))
+    }
+}
+
+impl ComputerUseBackend for WindowsCommandBackend {
+    fn screenshot(&self) -> Result<Screenshot, String> {
+        self.capture(None)
+    }
+
+    fn screenshot_region(&self, region: Option<Region>) -> Result<Screenshot, String> {
+        self.capture(region)
+    }
+
+    fn click(&self, x: i32, y: i32, button: &str) -> Result<(), String> {
+        self.click_ext(x, y, button, 1, &[])
+    }
+
+    fn click_ext(
+        &self,
+        x: i32,
+        y: i32,
+        button: &str,
+        count: u32,
+        modifiers: &[String],
+    ) -> Result<(), String> {
+        let (x, y) = to_input_point(x, y);
+        let button = normalize_button(button)?;
+        let count = count.clamp(1, 3);
+        let mods: Vec<i32> = canonical_modifiers(modifiers)
+            .iter()
+            .filter_map(|modifier| windows_vk(modifier).ok().map(|vk| vk as i32))
+            .collect();
+        self.run_ok(
+            "[AgentChatWin]::ClickMods([int]$p.x, [int]$p.y, [string]$p.button, [int]$p.count, [int[]]$p.mods)",
+            json!({"x": x, "y": y, "button": button, "count": count, "mods": mods}),
+            Duration::from_secs(10),
+        )?;
+        Ok(())
+    }
+
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+        let (x, y) = to_input_point(x, y);
+        self.run_ok(
+            "[AgentChatWin]::MoveTo([int]$p.x, [int]$p.y)",
+            json!({"x": x, "y": y}),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    fn move_relative(&self, dx: i32, dy: i32) -> Result<(), String> {
+        let (sx, sy) = coord_scale();
+        let dx = (dx as f64 * sx).round() as i32;
+        let dy = (dy as f64 * sy).round() as i32;
+        self.run_ok(
+            "[AgentChatWin]::MoveRelative([int]$p.dx, [int]$p.dy)",
+            json!({"dx": dx, "dy": dy}),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    fn drag(
+        &self,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: &str,
+        duration_ms: u32,
+        steps: u32,
+    ) -> Result<(), String> {
+        let (from_x, from_y) = to_input_point(from_x, from_y);
+        let (to_x, to_y) = to_input_point(to_x, to_y);
+        let button = normalize_button(button)?;
+        let steps = steps.clamp(1, 100);
+        let duration_ms = duration_ms.min(5000);
+        self.run_ok(
+            "[AgentChatWin]::Drag([int]$p.fx, [int]$p.fy, [int]$p.tx, [int]$p.ty, [string]$p.button, [int]$p.duration, [int]$p.steps)",
+            json!({
+                "fx": from_x, "fy": from_y, "tx": to_x, "ty": to_y,
+                "button": button, "duration": duration_ms, "steps": steps
+            }),
+            Duration::from_millis(10_000 + duration_ms as u64),
+        )?;
+        Ok(())
+    }
+
+    fn drag_path(
+        &self,
+        points: &[(i32, i32)],
+        button: &str,
+        duration_ms: u32,
+        steps: u32,
+    ) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("path requires at least two points".into());
+        }
+        let button = normalize_button(button)?;
+        let steps = steps.clamp(1, 100);
+        let duration_ms = duration_ms.min(5000);
+        let mut flat = Vec::with_capacity(points.len() * 2);
+        for &(x, y) in points {
+            let (x, y) = to_input_point(x, y);
+            flat.push(x);
+            flat.push(y);
+        }
+        self.run_ok(
+            "[AgentChatWin]::DragPath([int[]]$p.points, [string]$p.button, [int]$p.duration, [int]$p.steps)",
+            json!({
+                "points": flat, "button": button,
+                "duration": duration_ms, "steps": steps
+            }),
+            Duration::from_millis(10_000 + duration_ms as u64 + points.len() as u64 * 50),
+        )?;
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        self.type_text_with_delay(text, 2)
+    }
+
+    fn type_text_with_delay(&self, text: &str, delay_ms: u32) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let delay_ms = delay_ms.min(1000);
+        self.run_ok(
+            "[AgentChatWin]::TypeText([string]$p.text, [int]$p.delay)",
+            json!({"text": text, "delay": delay_ms}),
+            typing_timeout(delay_ms, text),
+        )?;
+        Ok(())
+    }
+
+    fn key(&self, keys: &str) -> Result<(), String> {
+        let chords = windows_key_chords(keys)?;
+        self.run_ok(
+            "foreach ($chord in $p.chords) { [AgentChatWin]::KeyChord([int[]]$chord) }",
+            json!({"chords": chords}),
+            Duration::from_secs(10),
+        )?;
+        Ok(())
+    }
+
+    fn key_down(&self, keys: &str) -> Result<(), String> {
+        let vks = windows_key_tokens(keys)?;
+        self.run_ok(
+            "foreach ($vk in $p.vks) { [AgentChatWin]::KeyDown([int]$vk) }",
+            json!({"vks": vks}),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    fn key_up(&self, keys: &str) -> Result<(), String> {
+        let mut vks = windows_key_tokens(keys)?;
+        vks.reverse();
+        self.run_ok(
+            "foreach ($vk in $p.vks) { [AgentChatWin]::KeyUp([int]$vk) }",
+            json!({"vks": vks}),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    fn scroll(&self, x: i32, y: i32, amount: i32) -> Result<(), String> {
+        self.scroll_ext(Some(x), Some(y), amount, 0)
+    }
+
+    fn scroll_ext(
+        &self,
+        x: Option<i32>,
+        y: Option<i32>,
+        vertical: i32,
+        horizontal: i32,
+    ) -> Result<(), String> {
+        let vertical = vertical.clamp(-MAX_SCROLL, MAX_SCROLL);
+        let horizontal = horizontal.clamp(-MAX_SCROLL, MAX_SCROLL);
+        if vertical == 0 && horizontal == 0 {
+            return Ok(());
+        }
+        let (x, y) = match (x, y) {
+            (Some(x), Some(y)) => {
+                let (px, py) = to_input_point(x, y);
+                (px, py)
+            }
+            _ => (-1, -1),
+        };
+        self.run_ok(
+            "[AgentChatWin]::Scroll([int]$p.x, [int]$p.y, [int]$p.vertical, [int]$p.horizontal)",
+            json!({"x": x, "y": y, "vertical": vertical, "horizontal": horizontal}),
+            Duration::from_secs(10),
+        )?;
+        Ok(())
+    }
+
+    fn cursor_position(&self) -> Result<(i32, i32), String> {
+        let output = self.run_ok(
+            "[Console]::Out.Write(([AgentChatWin]::Cursor() -join ' '))",
+            json!({}),
+            Duration::from_secs(8),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (x, y) = parse_two_i32(&text)
+            .ok_or_else(|| format!("could not parse cursor position: {}", text.trim()))?;
+        Ok(to_model_point(x, y))
+    }
+
+    fn screen_size(&self) -> Result<(u32, u32), String> {
+        let output = self.run_ok(
+            "[Console]::Out.Write(([AgentChatWin]::Screen() -join ' '))",
+            json!({}),
+            Duration::from_secs(8),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (w, h) = parse_two_i32(&text)
+            .ok_or_else(|| format!("could not parse screen size: {}", text.trim()))?;
+        if w <= 0 || h <= 0 {
+            return Err(format!("invalid screen size: {w}x{h}"));
+        }
+        Ok((w as u32, h as u32))
+    }
+
+    fn clipboard_set(&self, text: &str) -> Result<(), String> {
+        self.run_ok(
+            "Set-Clipboard -Value ([string]$p.text)",
+            json!({"text": text}),
+            Duration::from_secs(8),
+        )?;
+        Ok(())
+    }
+
+    fn clipboard_get(&self) -> Result<String, String> {
+        let output = self.run_ok(
+            "[Console]::Out.Write([string](Get-Clipboard -Raw))",
+            json!({}),
+            Duration::from_secs(8),
+        )?;
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    fn paste(&self, text: Option<&str>) -> Result<(), String> {
+        let body = r#"
+if ($null -ne $p.text) { Set-Clipboard -Value ([string]$p.text) }
+[AgentChatWin]::KeyChord(@(0x11, 0x56))
+"#;
+        self.run_ok(body, json!({"text": text}), Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    fn launch(&self, command: &str) -> Result<u32, String> {
+        let command = command.trim();
+        if command.is_empty() {
+            return Err("launch requires a non-empty 'command'".into());
+        }
+        let body = r#"
+$shell = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+$proc = Start-Process -FilePath $shell -ArgumentList @("/C", [string]$p.command) -PassThru -WindowStyle Hidden
+[Console]::Out.Write([string]$proc.Id)
+"#;
+        let output = self.run_ok(body, json!({"command": command}), Duration::from_secs(10))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.trim()
+            .parse::<u32>()
+            .map_err(|e| format!("launch returned invalid pid '{}': {e}", text.trim()))
+    }
+
+    fn list_windows(&self) -> Result<Vec<String>, String> {
+        let output = self.run_ok(
+            "[Console]::Out.Write(([AgentChatWin]::Windows() -join \"`n\"))",
+            json!({}),
+            Duration::from_secs(10),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn focus_window(&self, title: &str) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("focus requires a non-empty window title".into());
+        }
+        let body = r#"
+if (-not [AgentChatWin]::Focus([string]$p.title)) { throw "no window matched '$($p.title)'" }
+"#;
+        self.run_ok(body, json!({"title": title}), Duration::from_secs(10))?;
+        Ok(())
+    }
+}
+
+/// Platform-appropriate computer-use backend.
+pub fn default_computer_backend() -> std::sync::Arc<dyn ComputerUseBackend> {
+    if cfg!(windows) {
+        std::sync::Arc::new(WindowsCommandBackend)
+    } else {
+        std::sync::Arc::new(X11CommandBackend)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3087,6 +4103,7 @@ mod tests {
         keys: Mutex<Vec<String>>,
         typed: Mutex<Vec<(String, u32)>>,
         scrolls: Mutex<Vec<(i32, i32, i32)>>,
+        paths: Mutex<Vec<Vec<(i32, i32)>>>,
     }
 
     impl ComputerUseBackend for MockBackend {
@@ -3096,6 +4113,9 @@ mod tests {
                 data_base64: "AAAA".into(),
                 width: Some(800),
                 height: Some(600),
+                scale: None,
+                image_width: None,
+                image_height: None,
             })
         }
         fn click(&self, x: i32, y: i32, button: &str) -> Result<(), String> {
@@ -3121,6 +4141,83 @@ mod tests {
             self.scrolls.lock().unwrap().push((x, y, amount));
             Ok(())
         }
+        fn drag_path(
+            &self,
+            points: &[(i32, i32)],
+            _button: &str,
+            _duration_ms: u32,
+            _steps: u32,
+        ) -> Result<(), String> {
+            self.paths.lock().unwrap().push(points.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn region_upscale_factor_enlarges_small_crops() {
+        assert_eq!(region_upscale_factor(80, 420), 3);
+        assert_eq!(region_upscale_factor(600, 32), 3);
+        assert_eq!(region_upscale_factor(950, 500), 1);
+        assert_eq!(region_upscale_factor(20, 20), 4);
+    }
+
+    #[test]
+    fn path_action_parses_points_and_reaches_backend() {
+        let backend = MockBackend::default();
+        let nested = execute_computer_action(
+            &backend,
+            &json!({"action": "path", "points": [[1, 2], [30, 40], [50, 60]], "steps": 8}),
+        );
+        assert!(nested.ok, "{:?}", nested.error);
+        let summary: Value = serde_json::from_str(&nested.output).unwrap();
+        assert_eq!(summary["action"], "path");
+        assert_eq!(summary["points"], 3);
+        assert_eq!(summary["toX"], 50);
+        assert_eq!(summary["toY"], 60);
+
+        let flat = execute_computer_action(
+            &backend,
+            &json!({"action": "path", "points": [5, 6, 7, 8]}),
+        );
+        assert!(flat.ok);
+        let objects = execute_computer_action(
+            &backend,
+            &json!({"action": "path", "points": [{"x": 9, "y": 10}, {"x": 11, "y": 12}]}),
+        );
+        assert!(objects.ok);
+        let recorded = backend.paths.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0], vec![(1, 2), (30, 40), (50, 60)]);
+        assert_eq!(recorded[1], vec![(5, 6), (7, 8)]);
+        assert_eq!(recorded[2], vec![(9, 10), (11, 12)]);
+        let bad = execute_computer_action(
+            &backend,
+            &json!({"action": "path", "points": [[1, 2]]}),
+        );
+        assert!(!bad.ok);
+    }
+
+    #[test]
+    fn batch_exposes_all_screenshots() {
+        let backend = MockBackend::default();
+        let result = execute_computer_action(
+            &backend,
+            &json!({
+                "actions": [
+                    {"action": "screenshot", "region": {"x": 0, "y": 0, "width": 20, "height": 20}},
+                    {"action": "screenshot", "region": {"x": 100, "y": 50, "width": 30, "height": 10}}
+                ]
+            }),
+        );
+        assert!(result.ok);
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        let screenshots = value["screenshots"].as_array().unwrap();
+        assert_eq!(screenshots.len(), 2);
+        assert_eq!(screenshots[0]["imageBase64"], "AAAA");
+        assert_eq!(screenshots[1]["imageBase64"], "AAAA");
+        assert_eq!(screenshots[0]["region"]["x"], 0);
+        assert_eq!(screenshots[1]["region"]["x"], 100);
+        assert_eq!(value["imageBase64"], "AAAA");
     }
 
     #[test]
@@ -3270,6 +4367,24 @@ mod tests {
         let value: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(value["width"], 800);
         assert_eq!(value["height"], 600);
+    }
+
+    #[test]
+    fn windows_key_mapping_handles_chords_and_specials() {
+        assert_eq!(windows_vk("Control_L").unwrap(), 0x11);
+        assert_eq!(windows_vk("Shift_L").unwrap(), 0x10);
+        assert_eq!(windows_vk("Return").unwrap(), 0x0D);
+        assert_eq!(windows_vk("Page_Up").unwrap(), 0x21);
+        assert_eq!(windows_vk("F5").unwrap(), 0x74);
+        assert_eq!(windows_vk("s").unwrap(), 0x53);
+        assert_eq!(
+            windows_key_chords("ctrl+shift+s").unwrap(),
+            vec![vec![0x11, 0x10, 0x53]]
+        );
+        assert_eq!(
+            windows_key_tokens("ctrl+alt").unwrap(),
+            vec![0x11, 0x12]
+        );
     }
 }
 

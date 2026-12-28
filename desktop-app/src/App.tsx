@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent as ReactClipboardEvent,
+  type ReactNode,
 } from "react";
 
 import { CopyButton } from "./components/CopyButton";
@@ -14,6 +15,7 @@ import { Markdown } from "./components/Markdown";
 import { PreviewProvider, usePreview, type PreviewTarget } from "./components/PreviewContext";
 import { PreviewModal } from "./components/PreviewModal";
 import { isPreviewableFile } from "./lib/preview";
+import { UI_STYLES, normalizeUiStyle, type UiStyleId } from "./lib/ui-styles";
 import {
   events,
   ipc,
@@ -797,6 +799,30 @@ export default function App() {
           : "dark"
         : theme;
     document.documentElement.dataset.theme = resolved === "light" ? "light" : "dark";
+  }, []);
+
+  const applyUiStyle = useCallback((style: string) => {
+    const next = normalizeUiStyle(style);
+    const root = document.documentElement;
+    if (normalizeUiStyle(root.dataset.style) === next && root.dataset.style) return;
+    const commit = () => {
+      root.dataset.style = next;
+    };
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const doc = document as Document & {
+      startViewTransition?: (update: () => void) => { finished?: Promise<void> };
+    };
+    if (doc.startViewTransition && !reduced) {
+      doc.startViewTransition(commit);
+      return;
+    }
+    root.classList.remove("style-switching");
+    commit();
+    if (reduced) return;
+    // Force a reflow so the fallback transition restarts on rapid switches.
+    void root.offsetWidth;
+    root.classList.add("style-switching");
+    window.setTimeout(() => root.classList.remove("style-switching"), 650);
   }, []);
 
   const refreshModels = useCallback(async () => {
@@ -2167,6 +2193,7 @@ export default function App() {
         const saved = await ipc.settingsUpdate(next);
         setSettings(saved);
         applyTheme(saved.theme);
+        applyUiStyle(saved.uiStyle);
         if (saved.baseUrl !== settingsRef.current?.baseUrl) {
           const status = await ipc.authStatus();
           authStatusRef.current = status;
@@ -2179,7 +2206,7 @@ export default function App() {
         throw err;
       }
     },
-    [applyTheme, stopEventsStream, toast],
+    [applyTheme, applyUiStyle, stopEventsStream, toast],
   );
 
     const boot = useCallback(async () => {
@@ -2190,6 +2217,7 @@ export default function App() {
       const s = await ipc.settingsGet();
       setSettings(s);
       applyTheme(s.theme);
+      applyUiStyle(s.uiStyle);
       const status = await ipc.authStatus();
       authStatusRef.current = status;
       setAuthStatus(status);
@@ -2223,6 +2251,7 @@ export default function App() {
     }
   }, [
     applyTheme,
+    applyUiStyle,
     loadChats,
     openChat,
     refreshAgents,
@@ -2482,6 +2511,7 @@ export default function App() {
           const nextSettings = await ipc.settingsGet();
           setSettings(nextSettings);
           applyTheme(nextSettings.theme);
+          applyUiStyle(nextSettings.uiStyle);
           const status = await ipc.authStatus();
           authStatusRef.current = status;
           setAuthStatus(status);
@@ -2898,6 +2928,7 @@ export default function App() {
                         message={m}
                         isNewest={index === messages.length - 1}
                         showReasoning={settings.showReasoning}
+                        collapseToolCalls={settings.collapseToolCalls ?? true}
                         onOpenSubagent={(toolCallId) =>
                           activeChatId && openSubagentModal(activeChatId, toolCallId)
                         }
@@ -2937,6 +2968,7 @@ export default function App() {
                     <LiveRunView
                       run={liveRun}
                       showReasoning={settings.showReasoning}
+                      collapseToolCalls={settings.collapseToolCalls ?? true}
                       onOpenSubagent={(toolCallId) =>
                         activeChatId && openSubagentModal(activeChatId, toolCallId)
                       }
@@ -3276,13 +3308,15 @@ export default function App() {
           settings={settings}
           auth={authStatus?.auth ?? null}
           policy={authStatus?.cachedBootstrap?.policy}
+          onPreviewStyle={applyUiStyle}
           onClose={() => setSettingsOpen(false)}
           onSave={async (next) => {
             try {
               await applySettings(next);
               setSettingsOpen(false);
-            } catch {
+            } catch (err) {
               /* error already toasted; keep the dialog open */
+              throw err;
             }
           }}
           onToast={toast}
@@ -3324,6 +3358,7 @@ export default function App() {
           selectedId={subagentSelectedId}
           onSelect={(id) => setSubagentSelectedId(id)}
           showReasoning={settings.showReasoning}
+          collapseToolCalls={settings.collapseToolCalls ?? true}
           onClose={() => setSubagentModalChatId(null)}
         />
       )}
@@ -3393,7 +3428,16 @@ function ReasoningBlock({ text }: { text: string }) {
   );
 }
 
-function PartsView({
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes}m ${rest}s`;
+}
+
+function ToolCallGroup({
   parts,
   showReasoning,
   streaming,
@@ -3404,6 +3448,113 @@ function PartsView({
   streaming?: boolean;
   onOpenSubagent?: (toolCallId: string) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const calls = parts
+    .filter((part): part is Extract<MessagePart, { kind: "tool" }> => part.kind === "tool")
+    .map((part) => part.call);
+  const running = calls.some((call) => call.status === "running");
+  const errors = calls.filter((call) => call.status === "error").length;
+  const totalMs = calls.reduce((sum, call) => sum + (call.durationMs ?? 0), 0);
+  const active = calls.find((call) => call.status === "running") ?? calls[calls.length - 1];
+  const activeLabel = active ? toolCallLabel(active) : "";
+  const preview =
+    streaming && running && active
+      ? `${active.toolName}${activeLabel ? ` · ${activeLabel}` : ""}`
+      : active?.toolName ?? "";
+  const count = calls.length;
+  return (
+    <details
+      className={`tool-group ${streaming ? "live" : ""} ${errors ? "has-error" : ""}`.trim()}
+      open={open}
+      onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
+    >
+      <summary className="tool-group-head">
+        <span className={`tool-group-dot ${errors ? "danger" : running ? "running" : "ok"}`}>
+          {running ? <span className="spinner" style={{ width: 8, height: 8 }} /> : errors ? "!" : "✓"}
+        </span>
+        <span className="tool-group-title">
+          {count} tool{count === 1 ? "" : "s"} used
+        </span>
+        {totalMs > 0 && <span className="tool-group-duration">{formatDuration(totalMs)}</span>}
+        {preview && <span className="tool-group-preview">{preview}</span>}
+        <span className="tool-group-chevron" aria-hidden="true">
+          ›
+        </span>
+      </summary>
+      <div className="tool-group-body">
+        {parts.map((part, index) => {
+          if (part.kind === "reasoning") {
+            if (!showReasoning || !part.text.trim()) return null;
+            return <ReasoningBlock key={`group-reasoning-${index}`} text={part.text} />;
+          }
+          if (part.kind === "tool") {
+            return (
+              <ToolCallView
+                key={`group-tool-${part.call.toolCallId}-${index}`}
+                call={part.call}
+                onOpenSubagent={onOpenSubagent}
+              />
+            );
+          }
+          return null;
+        })}
+      </div>
+    </details>
+  );
+}
+
+function PartsView({
+  parts,
+  showReasoning,
+  collapseToolCalls,
+  streaming,
+  onOpenSubagent,
+}: {
+  parts: MessagePart[];
+  showReasoning: boolean;
+  collapseToolCalls?: boolean;
+  streaming?: boolean;
+  onOpenSubagent?: (toolCallId: string) => void;
+}) {
+  if (collapseToolCalls) {
+    const blocks: ReactNode[] = [];
+    let index = 0;
+    while (index < parts.length) {
+      const part = parts[index];
+      if (part.kind === "content") {
+        if (part.text) {
+          blocks.push(<Markdown key={`content-${index}`} text={part.text} className="msg-body" />);
+        }
+        index += 1;
+        continue;
+      }
+      const start = index;
+      const run: MessagePart[] = [];
+      while (index < parts.length && parts[index].kind !== "content") {
+        run.push(parts[index]);
+        index += 1;
+      }
+      const hasTool = run.some((item) => item.kind === "tool");
+      if (!hasTool) {
+        run.forEach((item, offset) => {
+          if (item.kind === "reasoning" && showReasoning && item.text.trim()) {
+            blocks.push(<ReasoningBlock key={`reasoning-${start + offset}`} text={item.text} />);
+          }
+        });
+        continue;
+      }
+      blocks.push(
+        <ToolCallGroup
+          key={`tool-group-${start}`}
+          parts={run}
+          showReasoning={showReasoning}
+          streaming={streaming}
+          onOpenSubagent={onOpenSubagent}
+        />,
+      );
+    }
+    return <div className="parts">{blocks}</div>;
+  }
   return (
     <div className="parts">
       {parts.map((part, index) => {
@@ -3666,11 +3817,13 @@ function MessageView({
   message,
   isNewest,
   showReasoning,
+  collapseToolCalls,
   onOpenSubagent,
 }: {
   message: LocalMessage | CloudMessage;
   isNewest: boolean;
   showReasoning: boolean;
+  collapseToolCalls?: boolean;
   onOpenSubagent?: (toolCallId: string) => void;
 }) {
   if ((message as LocalMessage).hidden || (message as CloudMessage).hidden) return null;
@@ -3697,6 +3850,7 @@ function MessageView({
         <PartsView
           parts={parts}
           showReasoning={showReasoning}
+          collapseToolCalls={collapseToolCalls}
           streaming={false}
           onOpenSubagent={onOpenSubagent}
         />
@@ -3769,10 +3923,12 @@ function OptimisticMessageView({ message }: { message: OptimisticMessage }) {
 function LiveRunView({
   run,
   showReasoning,
+  collapseToolCalls,
   onOpenSubagent,
 }: {
   run: LiveRun;
   showReasoning: boolean;
+  collapseToolCalls?: boolean;
   onOpenSubagent?: (toolCallId: string) => void;
 }) {
   const approval = run.pendingApproval
@@ -3801,6 +3957,7 @@ function LiveRunView({
         <PartsView
           parts={run.parts}
           showReasoning={showReasoning}
+          collapseToolCalls={collapseToolCalls}
           streaming={streaming}
           onOpenSubagent={onOpenSubagent}
         />
@@ -3868,12 +4025,14 @@ function SubagentModal({
   selectedId,
   onSelect,
   showReasoning,
+  collapseToolCalls,
   onClose,
 }: {
   runs: LocalSubagentRun[];
   selectedId: string | null;
   onSelect: (id: string) => void;
   showReasoning: boolean;
+  collapseToolCalls?: boolean;
   onClose: () => void;
 }) {
   const selected = runs.find((r) => r.id === selectedId) ?? runs[0] ?? null;
@@ -3960,6 +4119,7 @@ function SubagentModal({
                       <PartsView
                         parts={live.parts}
                         showReasoning={showReasoning}
+                        collapseToolCalls={collapseToolCalls}
                         streaming={!terminal}
                       />
                     ) : (
@@ -4101,10 +4261,46 @@ function LoginScreen({
   );
 }
 
+function StylePreview({ style }: { style: UiStyleId }) {
+  return (
+    <div className={`style-preview style-preview-${style}`} aria-hidden="true">
+      <div className="sp-side">
+        <span className="sp-dot" />
+        <span className="sp-line short" />
+        <span className="sp-line" />
+        <span className="sp-line" />
+        <span className="sp-line short" />
+      </div>
+      <div className="sp-main">
+        <div className="sp-top">
+          <span className="sp-pill" />
+          <span className="sp-pill" />
+        </div>
+        <div className="sp-user">
+          <span className="sp-line" />
+        </div>
+        <div className="sp-assistant">
+          <span className="sp-line" />
+          <span className="sp-line short" />
+          <span className="sp-tool">
+            <span className="sp-tool-dot" />
+            <span className="sp-line" />
+          </span>
+        </div>
+        <div className="sp-composer">
+          <span className="sp-line" />
+          <span className="sp-send" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SettingsDialog({
   settings,
   auth,
   policy,
+  onPreviewStyle,
   onClose,
   onSave,
   onToast,
@@ -4112,6 +4308,7 @@ function SettingsDialog({
   settings: DesktopSettings;
   auth: StoredAuth | null;
   policy: AuthStatus["cachedBootstrap"]["policy"];
+  onPreviewStyle?: (style: string) => void;
   onClose: () => void;
   onSave: (next: DesktopSettings) => Promise<void>;
   onToast: (text: string, tone?: Toast["tone"]) => void;
@@ -4120,9 +4317,27 @@ function SettingsDialog({
   const [busy, setBusy] = useState(false);
   const [mcpTestId, setMcpTestId] = useState<string | null>(null);
   const [mcpTools, setMcpTools] = useState<Record<string, string[] | string>>({});
+  const savedRef = useRef(false);
+
+  useEffect(
+    () => () => {
+      if (!savedRef.current) onPreviewStyle?.(settings.uiStyle);
+    },
+    // Revert the live preview only when the dialog closes without saving.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   const set = <K extends keyof DesktopSettings>(key: K, value: DesktopSettings[K]) =>
     setDraft((d) => ({ ...d, [key]: value }));
+
+  const chooseStyle = (style: UiStyleId) => {
+    set("uiStyle", style);
+    onPreviewStyle?.(style);
+  };
+
+  const activeStyle = normalizeUiStyle(draft.uiStyle);
+  const activeStyleMeta = UI_STYLES.find((style) => style.id === activeStyle) ?? UI_STYLES[0];
 
   const setServer = (index: number, patch: Partial<McpServerConfig>) =>
     setDraft((d) => ({
@@ -4166,6 +4381,40 @@ function SettingsDialog({
           <button className="btn ghost small" onClick={onClose}>
             Close
           </button>
+        </div>
+
+        <div className="style-section">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="label" style={{ margin: 0 }}>
+              Interface style
+            </span>
+            <span className="muted" style={{ fontSize: 10 }}>
+              Click to preview live · Save to keep
+            </span>
+          </div>
+          <div className="style-gallery" role="radiogroup" aria-label="Interface style">
+            {UI_STYLES.map((style) => {
+              const active = activeStyle === style.id;
+              return (
+                <button
+                  key={style.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`style-card ${active ? "active" : ""}`}
+                  title={style.detail}
+                  onClick={() => chooseStyle(style.id)}
+                >
+                  <StylePreview style={style.id} />
+                  <span className="style-card-name">{style.name}</span>
+                  <span className="style-card-tagline">{style.tagline}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="style-detail">
+            <strong>{activeStyleMeta.name}</strong> — {activeStyleMeta.detail}
+          </div>
         </div>
 
         <div className="grid2">
@@ -4264,6 +4513,17 @@ function SettingsDialog({
               onChange={(e) => set("autoTitle", e.target.checked)}
             />
             Auto-title chats
+          </label>
+          <label
+            className="row"
+            title="Group consecutive tool calls into one compact, expandable activity block"
+          >
+            <input
+              type="checkbox"
+              checked={draft.collapseToolCalls ?? true}
+              onChange={(e) => set("collapseToolCalls", e.target.checked)}
+            />
+            Collapse tool calls
           </label>
           <label className="row">
             <input
@@ -4404,7 +4664,12 @@ function SettingsDialog({
             disabled={busy}
             onClick={async () => {
               setBusy(true);
-              await onSave(draft);
+              savedRef.current = true;
+              try {
+                await onSave(draft);
+              } catch {
+                savedRef.current = false;
+              }
               setBusy(false);
             }}
           >

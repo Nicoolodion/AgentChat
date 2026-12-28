@@ -611,6 +611,9 @@ impl ComputerUseBackend for MockComputer {
             data_base64: "AAAA".into(),
             width: Some(800),
             height: Some(600),
+            scale: None,
+            image_width: None,
+            image_height: None,
         })
     }
     fn click(&self, _x: i32, _y: i32, _button: &str) -> Result<(), String> {
@@ -1827,6 +1830,125 @@ fn engine_saves_computer_screenshot_and_sends_followup_user_image() {
         .unwrap();
     assert!(!tool_output.contains("imageBase64"));
     assert!(tool_output.contains("temp/computer-screenshot-call_shot.png"));
+}
+
+#[test]
+fn engine_saves_every_screenshot_from_a_batch_and_attaches_them() {
+    struct BatchGateway {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+    impl ModelGateway for BatchGateway {
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, String> {
+            self.requests.lock().unwrap().push(request.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "no more fake responses".into())
+        }
+    }
+    struct Host;
+    impl EngineHost for Host {
+        fn emit(&self, _event: EngineEvent) {}
+        fn request_approval(&self, _id: &str, _request: &ToolRequest) -> ApprovalDecision {
+            ApprovalDecision::AllowOnce
+        }
+        fn execute_cloud(&self, _tool: &str, _args: &Value) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn computer_use(&self, _args: &Value) -> ToolResult {
+            ToolResult::err("unused", None)
+        }
+        fn spawn_subagent(&self, _tool_call_id: &str, _prompt: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+    let root = temp_dir("engine-batch-shots");
+    let tools = LocalToolExecutor::new(Workspace::new(&root).unwrap());
+    let gateway = BatchGateway {
+        responses: Mutex::new(VecDeque::from(vec![
+            ModelResponse {
+                content: String::new(),
+                reasoning: None,
+                tool_calls: vec![EngineToolCall {
+                    id: "call_batch".into(),
+                    name: "computer_use".into(),
+                    arguments: json!({"actions": [
+                        {"action": "screenshot", "region": {"x": 0, "y": 0, "width": 20, "height": 20}},
+                        {"action": "screenshot", "region": {"x": 10, "y": 5, "width": 30, "height": 10}}
+                    ]})
+                    .to_string(),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+            },
+            ModelResponse {
+                content: "seen both".into(),
+                reasoning: None,
+                tool_calls: vec![],
+                finish_reason: Some("stop".into()),
+                usage: None,
+            },
+        ])),
+        requests: Mutex::new(Vec::new()),
+    };
+    let mut policy = EffectivePolicy::new(PermissionMode::FullAccess, PolicyCeiling::default());
+    policy.grant_computer_use();
+    let outcome = run_turn(
+        &TurnInput {
+            chat_id: "c-batch-shots".into(),
+            model: "test/model".into(),
+            user_message: "take two screenshots".into(),
+            prior_messages: vec![],
+            reasoning_effort: None,
+            max_iterations: 4,
+            system_prompt: None,
+            custom_agent_instructions: None,
+            workspace_manifest: None,
+            attachments: vec![],
+        },
+        &Host,
+        &gateway,
+        &tools,
+        &mut policy,
+        Some(&MockComputer),
+    )
+    .unwrap();
+    assert_eq!(outcome.content, "seen both");
+    assert!(root.join("temp/computer-screenshot-call_batch-1.png").exists());
+    assert!(root.join("temp/computer-screenshot-call_batch-2.png").exists());
+
+    let requests = gateway.requests.lock().unwrap();
+    let second = &requests[1].messages;
+    let tool_msg = second
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_batch")
+        .unwrap();
+    let tool_content = tool_msg["content"].as_str().unwrap();
+    assert!(!tool_content.contains("imageBase64"));
+    assert!(tool_content.contains("temp/computer-screenshot-call_batch-1.png"));
+    assert!(tool_content.contains("temp/computer-screenshot-call_batch-2.png"));
+    let followup = second
+        .iter()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"].is_array()
+                && m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["type"] == "image_url")
+        })
+        .expect("follow-up user image message");
+    let parts = followup["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3, "header + two images");
+    assert!(parts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("2 screenshots captured"));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[2]["type"], "image_url");
 }
 
 #[test]
